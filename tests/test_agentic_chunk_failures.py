@@ -485,3 +485,54 @@ def test_response_excerpt_is_bounded_and_single_line():
     excerpt = _response_excerpt("secret\n" + "x" * 1000)
     assert "\n" not in excerpt
     assert len(excerpt) <= 301
+
+
+class _QuotaLLM(_ReviewLLM):
+    """Every agentic call is refused by the provider, as a quota proxy does."""
+
+    async def complete_agentic(self, messages, tools):
+        from mira.exceptions import LLMError
+
+        raise LLMError(
+            "agentic_failed",
+            model="some-model",
+            error='LLM API error 500: {"error":{"message":"quota_reserve_unavailable"}}',
+        )
+
+    async def _complete_with_tools(self, messages, tools, temperature=None, force_tool=None):
+        from mira.exceptions import LLMError
+
+        raise LLMError("tool_call_failed", model="some-model", error="quota_reserve_unavailable")
+
+
+@pytest.mark.asyncio
+async def test_provider_quota_failure_is_not_reported_as_structured_output(monkeypatch, tmp_path):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    engine = _engine(_QuotaLLM(set()))
+    engine._agentic_source_fetcher = _FakeFetcher()
+    engine._agentic_repo_tree = ["src/a.py"]
+
+    result = await engine.review_diff(_diff("src/a.py"))
+
+    assert len(result.failed_chunks) == 1
+    reason = result.failed_chunks[0].reason
+    assert reason == "model provider has no quota available; retry later"
+    notice = engine._format_chunk_failure_notice(result.failed_chunks)
+    assert "structured output failed" not in notice
+    assert "some-model" not in notice  # the user-facing notice names no model
+    assert "quota_reserve_unavailable" in result.failed_chunks[0].excerpt
+
+
+def test_no_review_reason_classifies_loop_errors():
+    from mira.core.engine import _no_review_reason
+
+    assert _no_review_reason("") == "structured output failed"
+    assert _no_review_reason("structured output failed: empty response") == (
+        "structured output failed"
+    )
+    assert _no_review_reason("LLMError: LLM API error 429 Too Many Requests") == (
+        "model provider has no quota available; retry later"
+    )
+    assert _no_review_reason("LLMError: LLM API error 503 upstream down") == (
+        "model provider call failed; retry later"
+    )

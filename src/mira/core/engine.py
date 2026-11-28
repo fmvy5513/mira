@@ -98,6 +98,22 @@ def _response_excerpt(text: object, limit: int = 300) -> str:
     return excerpt[:limit] + ("…" if len(excerpt) > limit else "")
 
 
+def _no_review_reason(loop_error: str) -> str:
+    """User-safe reason for a chunk that returned no review.
+
+    A provider failure (quota, outage) used to be reported as "structured
+    output failed", which sends people looking for a problem in their diff.
+    The reason names the class of failure only — never a model or the
+    provider's own text, which stays in the audit excerpt.
+    """
+    text = (loop_error or "").lower()
+    if not text.startswith("llmerror"):
+        return "structured output failed"
+    if "quota" in text or " 429" in text or "rate limit" in text:
+        return "model provider has no quota available; retry later"
+    return "model provider call failed; retry later"
+
+
 @dataclass
 class _ChunkOutcome:
     comments: list[ReviewComment] = field(default_factory=list)
@@ -1731,6 +1747,7 @@ class ReviewEngine:
             chunk: ReviewChunk,
         ) -> _ChunkOutcome:
             raw_response = ""
+            loop_result = None
             hops: int | None = None
             async with semaphore:
                 logger.info(
@@ -1823,12 +1840,18 @@ class ReviewEngine:
                             idx + 1,
                             len(chunks),
                         )
+                        loop_error = (
+                            ""
+                            if isinstance(loop_result, str) or loop_result is None
+                            else (loop_result.error or "")
+                        )
                         return _ChunkOutcome(
                             failure=_chunk_failure(
                                 idx,
                                 chunk,
-                                "structured output failed",
+                                _no_review_reason(loop_error),
                                 hops=hops,
+                                excerpt=loop_error,
                             )
                         )
 
