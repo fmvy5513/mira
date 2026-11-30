@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from fnmatch import fnmatch
@@ -182,18 +183,29 @@ def _strip_code_fences(raw: str) -> str:
     return text.strip()
 
 
-def _strict_reply_json(raw: str) -> Any:
-    """Decode a reply that is already strict JSON, bare or in a code fence.
+# Reasoning blocks before the payload only; tags inside the JSON stay.
+_LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>.*?</think(?:ing)?>)+", re.DOTALL)
 
-    Tried before ``strip_think_blocks``, which also removes reasoning tags
-    that are literal text inside JSON string values. Raises ValueError
-    when the reply needs that cleanup or a repair.
+
+def _strict_reply_json(raw: str) -> Any:
+    """Decode a reply that is strict JSON once any leading reasoning is gone.
+
+    Bare, in a code fence, or after a leading reasoning block. Tried before
+    ``strip_think_blocks``, which also removes reasoning tags that are
+    literal text inside JSON string values. Raises ValueError when the
+    reply needs that cleanup or a repair.
     """
-    try:
-        return json.loads(raw)
-    except (ValueError, TypeError):
-        pass
-    return json.loads(_strip_code_fences(raw))
+    if not isinstance(raw, str):
+        raise TypeError("reply is not text")
+    error: ValueError | None = None
+    for text in dict.fromkeys((raw, _LEADING_THINK_RE.sub("", raw, count=1))):
+        for candidate in (text, _strip_code_fences(text)):
+            try:
+                return json.loads(candidate)
+            except ValueError as exc:
+                error = exc
+    assert error is not None
+    raise error
 
 
 def _load_reply_json(raw: str) -> Any:

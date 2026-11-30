@@ -684,6 +684,8 @@ def test_summarize_keeps_literal_think_tags_in_valid_json():
         files = _parse_summarize_response(raw)
         assert files[0]["summary"] == "Parses <think>x</think> blocks."
         assert _load_reply_json(raw)["files"][0]["summary"].startswith("Parses <think>")
-    # Reasoning outside the JSON is still removed.
-    files = _parse_summarize_response("<think>plan</think>" + body)
-    assert files[0]["path"] == "parser.py"
+    # A leading reasoning block is removed; the tags inside the JSON stay.
+    for raw in ("<think>plan</think>" + body, "<think>a</think>\n<think>b</think>\n" + body):
+        files = _parse_summarize_response(raw)
+        assert files[0]["summary"] == "Parses <think>x</think> blocks."
+        assert _load_reply_json(raw)["files"][0]["summary"] == "Parses <think>x</think> blocks."
