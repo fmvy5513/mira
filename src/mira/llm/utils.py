@@ -158,49 +158,56 @@ _JSON_LINE_START_RE = re.compile(r"^[ \t]*[\[{]", re.MULTILINE)
 def _fenced_body(text: str, start: int) -> str | None:
     """The block's content from ``start`` to its closing fence, or None.
 
-    The JSON itself decides where it ends: a value decoded at the start of
-    the block, or at the first line that opens an object or array (after a
-    prose sentence), ends the block when a fence or the end of the text
-    follows it. Backticks inside strings, scalar values and a fence on the
-    same line as the last brace all work, and a JSON example quoted inside
-    a sentence is never taken for the answer. Linear in the text.
+    The block never reaches past the first fence on a line of its own (a
+    JSON string cannot hold a raw line break, so that fence is never inside
+    one). Within it, the JSON itself decides where it ends: a value decoded
+    at the block start, or at the first line that opens an object or array
+    (after a prose preamble), ends the block when a fence or the block end
+    follows it. Undecodable JSON (it may need repair) ends at that fence
+    line, or else at the last fence on the opening line. Linear in the text.
     """
-    for begin in _json_starts(text, start):
+    limit = _fence_line_start(text, start)
+    block_end = len(text) if limit is None else limit
+    for begin in _json_starts(text, start, block_end):
         try:
             _, end = _DECODER.raw_decode(text, begin)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        after = text[end:].lstrip(" \t\r\n")
+        if end > block_end:
+            continue
+        after = text[end:block_end].lstrip(" \t\r\n")
         if after.startswith("```") or not after:
             return text[begin:end]
-    # Not decodable JSON (it may need repair): Markdown rules, a fence on
-    # a line of its own closes, and prose before the JSON is dropped.
-    return _skip_prose_preamble(_body_to_fence_line(text, start))
+    if limit is not None:
+        return _skip_prose_preamble(text[start:limit].strip())
+    eol = text.find("\n", start)
+    first_line = text[start:] if eol == -1 else text[start:eol]
+    inline_close = first_line.rfind("```")
+    return first_line[:inline_close].strip() if inline_close != -1 else None
 
 
-def _json_starts(text: str, start: int) -> list[int]:
+def _json_starts(text: str, start: int, end: int) -> list[int]:
     starts = []
     first = len(text) - len(text[start:].lstrip())
-    if first < len(text):
+    if first < end:
         starts.append(first)
-    match = _JSON_LINE_START_RE.search(text, start)
-    if match:
-        brace = match.end() - 1
-        if brace not in starts:
-            starts.append(brace)
+    match = _JSON_LINE_START_RE.search(text, start, end)
+    if match and match.end() - 1 not in starts:
+        starts.append(match.end() - 1)
     return starts
 
 
-def _body_to_fence_line(text: str, start: int) -> str | None:
-    line_start = start
-    while True:
+def _fence_line_start(text: str, start: int) -> int | None:
+    """Start of the first line after the opening one that is only a fence."""
+    line_start = text.find("\n", start)
+    while line_start != -1:
+        line_start += 1
         line_end = text.find("\n", line_start)
         line = text[line_start:] if line_end == -1 else text[line_start:line_end]
-        if line_start > start and line.strip() == "```":
-            return text[start:line_start].strip()
-        if line_end == -1:
-            return None
-        line_start = line_end + 1
+        if line.strip() == "```":
+            return line_start
+        line_start = line_end
+    return None
 
 
 def _skip_prose_preamble(body: str | None) -> str | None:

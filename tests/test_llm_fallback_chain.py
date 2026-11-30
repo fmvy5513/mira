@@ -575,6 +575,26 @@ def test_fenced_json_keeps_literal_backticks_in_strings():
     assert _parse_summarize_response("```json" + nl + body)[0]["summary"] == summary
 
 
+def test_fenced_json_repair_cases_stay_inside_the_fence():
+    from mira.index.indexer import _parse_summarize_response
+    from mira.llm.utils import strip_code_fences
+
+    bs = chr(92)
+    nl = chr(10)
+    # Repairable (lone backslash) JSON in a one-line fence is still unfenced.
+    body = '{"files": [{"path": "m.php", "summary": "Uses ' + bs + 'App."}]}'
+    assert strip_code_fences("```json " + body + "```") == body
+    assert (
+        _parse_summarize_response("```json " + body + "```")[0]["summary"] == "Uses " + bs + "App."
+    )
+    # A JSON line after the closing fence is never taken for the block.
+    later = "```json" + nl + "not json" + nl + "```" + nl + '{"files": []}'
+    assert strip_code_fences(later) == "not json"
+    # Deep nesting does not crash the fence scan.
+    deep = "```json" + nl + "[" * 100000 + nl + "```"
+    assert strip_code_fences(deep) == "[" * 100000
+
+
 def test_strip_code_fences_is_linear_on_unclosed_fences():
     import time
 
