@@ -605,6 +605,40 @@ async def test_anthropic_json_mode_reads_past_an_inline_marker_in_a_preamble(ant
 
 
 @pytest.mark.asyncio
+async def test_anthropic_json_mode_skips_an_inline_example_in_a_preamble(anthropic):
+    import json
+
+    nl = chr(10)
+    real = '{"files": [{"path": "a.py", "summary": "Real."}]}'
+    text = (
+        "```json"
+        + nl
+        + 'The empty result would be ```{"files": []}```, but here are the files:'
+        + nl
+        + real
+        + nl
+        + "```"
+    )
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
+    out = json.loads(await provider.complete([{"role": "user", "content": "q"}]))
+    assert out["files"][0]["summary"] == "Real."
+
+
+def test_fence_cases_that_must_not_cut_the_answer():
+    import json
+
+    from mira.llm.utils import strict_json_payload, strip_code_fences
+
+    nl = chr(10)
+    for value in ("true", "1", "null", '"a```b"'):
+        assert strip_code_fences("```json " + value + "```") == value
+        assert json.loads(strict_json_payload("```json " + value + "```")) == json.loads(value)
+    real = '{"files": []}'
+    labelled = "```json" + nl + "See [example] ```python marker." + nl + real + nl + "```"
+    assert strip_code_fences(labelled) == real
+
+
+@pytest.mark.asyncio
 async def test_anthropic_json_mode_returns_the_validated_body(anthropic):
     import json
 

@@ -142,7 +142,7 @@ def strip_code_fences(text: str | None) -> str:
     if start != -1:
         body = _fenced_body(text, start + len("```json"))
         if body is not None:
-            return body
+            return _skip_prose_preamble(body)
     # Fall back to a generic code fence at the start of the response
     if text.startswith("```"):
         body = _fenced_body(text, 3)
@@ -154,50 +154,45 @@ def strip_code_fences(text: str | None) -> str:
 def _fenced_body(text: str, start: int) -> str | None:
     """Text from ``start`` to its closing fence, or None if unclosed.
 
-    A fence on its own line always closes. A fence inside a line closes
-    only right after a complete JSON value (a one-line block), so an inline
-    marker in a preamble does not. Backticks inside a JSON string never
-    close the block. One linear pass over the text.
+    A block whose opening line also holds a fence is a one-line block and
+    ends at the last fence on that line. Otherwise, as in Markdown, only a
+    fence on a line of its own closes the block: backticks inside the text
+    (an inline marker, a JSON string that quotes a fence) never do, and a
+    JSON string cannot hold a raw line break. Linear in the text.
     """
-    in_json = in_string = False
-    i, n = start, len(text)
-    while i < n:
-        ch = text[i]
-        if in_string:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_string = False
-        elif in_json and ch == '"':
-            in_string = True
-        elif ch in "{[":
-            in_json = True
-        elif text.startswith("```", i) and (
-            _fence_on_own_line(text, start, i) or (in_json and _after_json_value(text, start, i))
-        ):
-            return text[start:i].strip()
-        i += 1
+    eol = text.find("\n", start)
+    first_line = text[start:] if eol == -1 else text[start:eol]
+    inline_close = first_line.rfind("```")
+    if inline_close != -1:
+        return first_line[:inline_close].strip()
+    if eol == -1:
+        return None
+    line_start = eol + 1
+    while line_start <= len(text):
+        line_end = text.find("\n", line_start)
+        line = text[line_start:] if line_end == -1 else text[line_start:line_end]
+        if line.strip() == "```":
+            return text[start:line_start].strip()
+        if line_end == -1:
+            return None
+        line_start = line_end + 1
     return None
 
 
-def _fence_on_own_line(text: str, start: int, i: int) -> bool:
-    j = i - 1
-    while j >= start and text[j] in " \t":
-        j -= 1
-    if j >= start and text[j] != "\n":
-        return False
-    k = i + 3
-    while k < len(text) and text[k] in " \t":
-        k += 1
-    return k == len(text) or text[k] in "\r\n"
+_JSON_LINE_START_RE = re.compile(r"^[ \t]*[[{]", re.MULTILINE)
 
 
-def _after_json_value(text: str, start: int, i: int) -> bool:
-    j = i - 1
-    while j >= start and text[j] in " \t\r\n":
-        j -= 1
-    return j >= start and text[j] in "}]"
+def _skip_prose_preamble(body: str) -> str:
+    """Drop prose lines before the JSON in a ```json block.
+
+    Some models write a sentence first. The payload starts at the first line
+    that opens an object or array, so a JSON example quoted inside the
+    sentence is not taken for the answer.
+    """
+    if body[:1] in "{[":
+        return body
+    match = _JSON_LINE_START_RE.search(body)
+    return body[match.start() :].strip() if match else body
 
 
 _VALID_JSON_ESCAPES = set('"\\/bfnrtu')
