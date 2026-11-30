@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from fnmatch import fnmatch
@@ -29,7 +28,11 @@ from mira.index.store import (
     SymbolInfo,
 )
 from mira.llm import create_llm
-from mira.llm.utils import _escape_lone_backslashes, strip_think_blocks
+from mira.llm.utils import (
+    _escape_lone_backslashes,
+    strict_json_payload,
+    strip_think_blocks,
+)
 from mira.platforms.fetch import RepoFetcher, make_fetcher
 
 logger = logging.getLogger(__name__)
@@ -183,10 +186,6 @@ def _strip_code_fences(raw: str) -> str:
     return text.strip()
 
 
-# Reasoning blocks before the payload only; tags inside the JSON stay.
-_LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>.*?</think(?:ing)?>)+", re.DOTALL)
-
-
 def _strict_reply_json(raw: str) -> Any:
     """Decode a reply that is strict JSON once any leading reasoning is gone.
 
@@ -197,15 +196,10 @@ def _strict_reply_json(raw: str) -> Any:
     """
     if not isinstance(raw, str):
         raise TypeError("reply is not text")
-    error: ValueError | None = None
-    for text in dict.fromkeys((raw, _LEADING_THINK_RE.sub("", raw, count=1))):
-        for candidate in (text, _strip_code_fences(text)):
-            try:
-                return json.loads(candidate)
-            except ValueError as exc:
-                error = exc
-    assert error is not None
-    raise error
+    payload = strict_json_payload(raw, _strip_code_fences)
+    if payload is None:
+        raise ValueError("reply is not strict JSON")
+    return json.loads(payload)
 
 
 def _load_reply_json(raw: str) -> Any:

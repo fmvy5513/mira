@@ -482,6 +482,19 @@ async def test_anthropic_json_mode_keeps_strict_json_untouched(anthropic, fenced
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fenced", [False, True])
+async def test_anthropic_json_mode_keeps_literal_tags_after_leading_reasoning(anthropic, fenced):
+    import json
+
+    body = '{"files": [{"path": "parser.py", "summary": "Parses <think>x</think> blocks."}]}'
+    if fenced:
+        body = "```json" + chr(10) + body + chr(10) + "```"
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": "<think>plan</think>" + body}]))])
+    out = await provider.complete([{"role": "user", "content": "q"}])
+    assert json.loads(out)["files"][0]["summary"] == "Parses <think>x</think> blocks."
+
+
+@pytest.mark.asyncio
 async def test_anthropic_json_mode_returns_the_validated_body(anthropic):
     import json
 

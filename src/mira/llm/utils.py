@@ -4,10 +4,35 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 # Match a full <think>…</think> block. MiniMax has been seen to close with
 # either </think> or </thinking>, so accept both.
 _THINK_RE = re.compile(r"<think>.*?</think(?:ing)?>", re.DOTALL)
+# Reasoning blocks before the payload only; tags inside the JSON stay.
+_LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>.*?</think(?:ing)?>)+", re.DOTALL)
+
+
+def strict_json_payload(text: str, strip_fences: Any = None) -> str | None:
+    """Return the reply's JSON text if it is strict JSON once any leading
+    reasoning and code fence are gone, else None.
+
+    Bare, in a code fence, or after a leading reasoning block. Use before
+    ``strip_think_blocks``, which also removes reasoning tags that are
+    literal text inside JSON string values. ``strip_fences`` defaults to
+    ``strip_code_fences``.
+    """
+    if not isinstance(text, str):
+        return None
+    unfence = strip_fences or strip_code_fences
+    for body in dict.fromkeys((text, _LEADING_THINK_RE.sub("", text, count=1))):
+        for candidate in dict.fromkeys((body, unfence(body))):
+            try:
+                json.loads(candidate)
+            except ValueError:
+                continue
+            return candidate
+    return None
 
 
 # Codex-class Responses API backends reject ``text.format`` of ``json_object``

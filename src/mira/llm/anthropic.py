@@ -27,6 +27,7 @@ from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 from mira.llm.utils import (
     _ensure_json_hint,
     _escape_lone_backslashes,
+    strict_json_payload,
     strip_code_fences,
     strip_think_blocks,
 )
@@ -298,21 +299,13 @@ class AnthropicProvider:
             # The Messages API has no JSON mode, so the hint is only a request.
             # Prose that is not JSON is a failed completion: the caller would
             # otherwise get an answer it cannot parse and no backup is tried.
-            # Strict JSON as sent, or inside a code fence: return it before
-            # any reasoning cleanup, which would also strip tags inside
-            # string values.
-            try:
-                json.loads(text)
-                return text
-            except ValueError:
-                pass
-            unfenced = strip_code_fences(text)
-            try:
-                json.loads(unfenced)
-                return unfenced
-            except ValueError:
-                pass
-            body = strip_think_blocks(unfenced)
+            # Strict JSON as sent, in a code fence, or after leading
+            # reasoning: return it before any reasoning cleanup, which would
+            # also strip tags inside string values.
+            payload = strict_json_payload(text)
+            if payload is not None:
+                return payload
+            body = strip_think_blocks(strip_code_fences(text))
             usable = _usable_json(body)
             if usable is None:
                 raise LLMError(
