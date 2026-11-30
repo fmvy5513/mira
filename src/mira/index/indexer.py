@@ -30,6 +30,7 @@ from mira.index.store import (
 from mira.llm import create_llm
 from mira.llm.utils import (
     _escape_lone_backslashes,
+    reply_json_body,
     strict_json_payload,
     strip_think_blocks,
 )
@@ -207,7 +208,7 @@ def _load_reply_json(raw: str) -> Any:
     try:
         return _strict_reply_json(raw)
     except (ValueError, TypeError):
-        return json.loads(strip_think_blocks(_strip_code_fences(raw)))
+        return json.loads(strip_think_blocks(reply_json_body(raw, _strip_code_fences)))
 
 
 def _parse_summarize_response(raw: str) -> list[dict[str, Any]]:
@@ -217,17 +218,22 @@ def _parse_summarize_response(raw: str) -> list[dict[str, Any]]:
     try:
         data = _strict_reply_json(raw)
     except (ValueError, TypeError):
-        text = strip_think_blocks(_strip_code_fences(raw))
         # strict=False tolerates raw newlines in strings; a repair pass for
         # lone backslashes salvages otherwise-valid responses from models
         # that don't escape paths/namespaces, so one bad string doesn't drop
-        # the whole batch.
-        for candidate in (text, _escape_lone_backslashes(text)):
-            try:
-                data = json.loads(candidate, strict=False)
+        # the whole batch. The reasoning-free body is repaired first, so
+        # literal tags in its strings survive; reasoning is cleaned out of
+        # the strings only when that fails.
+        body = reply_json_body(raw, _strip_code_fences)
+        for text in dict.fromkeys((body, strip_think_blocks(body))):
+            for candidate in (text, _escape_lone_backslashes(text)):
+                try:
+                    data = json.loads(candidate, strict=False)
+                    break
+                except (json.JSONDecodeError, TypeError):
+                    continue
+            if data is not None:
                 break
-            except (json.JSONDecodeError, TypeError):
-                continue
     if data is None:
         logger.warning("Failed to parse summarization response: %s", raw[:300])
         return []

@@ -27,8 +27,8 @@ from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 from mira.llm.utils import (
     _ensure_json_hint,
     _escape_lone_backslashes,
+    reply_json_body,
     strict_json_payload,
-    strip_code_fences,
     strip_think_blocks,
 )
 
@@ -305,8 +305,13 @@ class AnthropicProvider:
             payload = strict_json_payload(text)
             if payload is not None:
                 return payload
-            body = strip_think_blocks(strip_code_fences(text))
+            # Repair the reasoning-free body first, so literal tags in its
+            # strings survive; only then clean reasoning out of the strings.
+            body = reply_json_body(text)
             usable = _usable_json(body)
+            if usable is None:
+                body = strip_think_blocks(body)
+                usable = _usable_json(body)
             if usable is None:
                 raise LLMError(
                     "empty_response",

@@ -495,6 +495,45 @@ async def test_anthropic_json_mode_keeps_literal_tags_after_leading_reasoning(an
 
 
 @pytest.mark.asyncio
+async def test_anthropic_json_mode_ignores_a_fenced_draft_in_reasoning(anthropic):
+    import json
+
+    nl = chr(10)
+    draft = "<think>Draft:" + nl + "```json" + nl + '{"files": []}' + nl + "```</think>"
+    final = '{"files": [{"path": "a.py", "summary": "Final."}]}'
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": draft + final}]))])
+    out = json.loads(await provider.complete([{"role": "user", "content": "q"}]))
+    assert out["files"][0]["summary"] == "Final."
+
+
+@pytest.mark.asyncio
+async def test_anthropic_json_mode_repair_keeps_literal_tags(anthropic):
+    import json
+
+    bs = chr(92)
+    body = (
+        '{"files": [{"path": "parser.py", "summary": "Parses <think>x</think> blocks."}, '
+        '{"path": "m.php", "summary": "Uses ' + bs + "App" + bs + 'Models."}]}'
+    )
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": "<think>plan</think>" + body}]))])
+    files = json.loads(await provider.complete([{"role": "user", "content": "q"}]))["files"]
+    assert files[0]["summary"] == "Parses <think>x</think> blocks."
+    assert files[1]["summary"] == "Uses " + bs + "App" + bs + "Models."
+
+
+def test_strip_code_fences_is_linear_on_unclosed_fences():
+    import time
+
+    from mira.llm.utils import strict_json_payload, strip_code_fences
+
+    text = "```json" + " " * 50000 + "x"
+    started = time.perf_counter()
+    assert strip_code_fences(text) == text
+    assert strict_json_payload(text) is None
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.asyncio
 async def test_anthropic_json_mode_returns_the_validated_body(anthropic):
     import json
 

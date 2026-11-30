@@ -13,25 +13,43 @@ _THINK_RE = re.compile(r"<think>.*?</think(?:ing)?>", re.DOTALL)
 _LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>.*?</think(?:ing)?>)+", re.DOTALL)
 
 
-def strict_json_payload(text: str, strip_fences: Any = None) -> str | None:
-    """Return the reply's JSON text if it is strict JSON once any leading
-    reasoning and code fence are gone, else None.
+def _is_strict_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
 
-    Bare, in a code fence, or after a leading reasoning block. Use before
-    ``strip_think_blocks``, which also removes reasoning tags that are
-    literal text inside JSON string values. ``strip_fences`` defaults to
-    ``strip_code_fences``.
+
+def reply_json_body(text: str, strip_fences: Any = None) -> str:
+    """The reply with any leading reasoning and then its code fence removed.
+
+    Reasoning goes first, so a fenced draft inside it can never be taken for
+    the answer. Tags inside the JSON stay, unlike ``strip_think_blocks``.
+    ``strip_fences`` defaults to ``strip_code_fences``.
+    """
+    unfence = strip_fences or strip_code_fences
+    return unfence(_LEADING_THINK_RE.sub("", text, count=1))
+
+
+def strict_json_payload(text: str, strip_fences: Any = None) -> str | None:
+    """Return the reply's JSON text if it is strict JSON as sent, after a
+    leading reasoning block, or inside a code fence, else None.
+
+    Use before ``strip_think_blocks``, which also removes reasoning tags that
+    are literal text inside JSON string values. Each form is tried only when
+    the one before it is not JSON, so valid JSON is never scanned for fences.
     """
     if not isinstance(text, str):
         return None
-    unfence = strip_fences or strip_code_fences
-    for body in dict.fromkeys((text, _LEADING_THINK_RE.sub("", text, count=1))):
-        for candidate in dict.fromkeys((body, unfence(body))):
-            try:
-                json.loads(candidate)
-            except ValueError:
-                continue
-            return candidate
+    if _is_strict_json(text):
+        return text
+    body = _LEADING_THINK_RE.sub("", text, count=1)
+    if body != text and _is_strict_json(body):
+        return body
+    unfenced = reply_json_body(text, strip_fences)
+    if unfenced != body and _is_strict_json(unfenced):
+        return unfenced
     return None
 
 
@@ -108,14 +126,24 @@ def strip_code_fences(text: str | None) -> str:
     text = text.strip()
     # Prefer an explicitly-tagged ```json block anywhere in the response,
     # so we skip unrelated code blocks (```python, etc.) in LLM analysis.
-    # Note: re.search scans the entire text, which may be slower for very large
-    # responses, but is acceptable for typical LLM output sizes.
-    json_match = re.search(r"```json\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
-    if json_match:
-        return json_match.group(1).strip()
+    # A plain delimiter scan: linear even for malformed or adversarial text.
+    start = text.find("```json")
+    if start != -1:
+        body = _fenced_body(text, start + len("```json"))
+        if body is not None:
+            return body
     # Fall back to a generic code fence at the start of the response
-    match = re.match(r"^```\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
-    return match.group(1).strip() if match else text
+    if text.startswith("```"):
+        body = _fenced_body(text, 3)
+        if body is not None:
+            return body
+    return text
+
+
+def _fenced_body(text: str, start: int) -> str | None:
+    """Text from ``start`` to the next closing fence, or None if unclosed."""
+    end = text.find("```", start)
+    return None if end == -1 else text[start:end].strip()
 
 
 _VALID_JSON_ESCAPES = set('"\\/bfnrtu')
