@@ -26,10 +26,19 @@ def reply_json_body(text: str, strip_fences: Any = None) -> str:
 
     Reasoning goes first, so a fenced draft inside it can never be taken for
     the answer. Tags inside the JSON stay, unlike ``strip_think_blocks``.
-    ``strip_fences`` defaults to ``strip_code_fences``.
+    Reasoning that never closed (the reply was cut off) has no answer
+    after it, so the body is empty. ``strip_fences`` defaults to
+    ``strip_code_fences``.
     """
+    body = _LEADING_THINK_RE.sub("", text, count=1)
+    if _unfinished_reasoning(body):
+        return ""
     unfence = strip_fences or strip_code_fences
-    return unfence(_LEADING_THINK_RE.sub("", text, count=1))
+    return unfence(body)
+
+
+def _unfinished_reasoning(body: str) -> bool:
+    return body.lstrip().startswith("<think>")
 
 
 def strict_json_payload(text: str, strip_fences: Any = None) -> str | None:
@@ -45,6 +54,8 @@ def strict_json_payload(text: str, strip_fences: Any = None) -> str | None:
     if _is_strict_json(text):
         return text
     body = _LEADING_THINK_RE.sub("", text, count=1)
+    if _unfinished_reasoning(body):
+        return None
     if body != text and _is_strict_json(body):
         return body
     unfenced = reply_json_body(text, strip_fences)

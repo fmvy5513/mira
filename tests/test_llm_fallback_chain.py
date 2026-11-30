@@ -521,6 +521,34 @@ async def test_anthropic_json_mode_repair_keeps_literal_tags(anthropic):
     assert files[1]["summary"] == "Uses " + bs + "App" + bs + "Models."
 
 
+@pytest.mark.asyncio
+async def test_anthropic_json_mode_refuses_a_draft_in_unfinished_reasoning(anthropic):
+    from mira.exceptions import LLMError
+
+    nl = chr(10)
+    text = (
+        "<think>Draft:" + nl + "```json" + nl + '{"files": []}' + nl + "```" + nl + "still thinking"
+    )
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
+    with pytest.raises(LLMError):
+        await provider.complete([{"role": "user", "content": "q"}])
+
+
+def test_indexer_repairs_a_prose_prefixed_fence_and_keeps_literal_tags():
+    from mira.index.indexer import _parse_summarize_response
+
+    bs = chr(92)
+    nl = chr(10)
+    body = (
+        '{"files": [{"path": "parser.py", "summary": "Parses <think>x</think> blocks."}, '
+        '{"path": "m.php", "summary": "Uses ' + bs + "App" + bs + 'Models."}]}'
+    )
+    for raw in ("Sure:" + nl + "```json" + nl + body + nl + "```", "```json" + nl + body):
+        files = _parse_summarize_response(raw)
+        assert files[0]["summary"] == "Parses <think>x</think> blocks."
+        assert files[1]["summary"] == "Uses " + bs + "App" + bs + "Models."
+
+
 def test_strip_code_fences_is_linear_on_unclosed_fences():
     import time
 

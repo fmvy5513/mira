@@ -32,6 +32,7 @@ from mira.llm.utils import (
     _escape_lone_backslashes,
     reply_json_body,
     strict_json_payload,
+    strip_code_fences,
     strip_think_blocks,
 )
 from mira.platforms.fetch import RepoFetcher, make_fetcher
@@ -174,8 +175,15 @@ def _safe_call(call: Any) -> tuple[str, str]:
 
 
 def _strip_code_fences(raw: str) -> str:
-    """Strip markdown code fences (```json ... ```) from LLM output."""
+    """Strip markdown code fences (```json ... ```) from LLM output.
+
+    A ```json block anywhere wins, so a prose preamble does not hide it;
+    an opening fence that never closes is still removed.
+    """
     text = raw.strip()
+    fenced = strip_code_fences(text)
+    if fenced != text:
+        return fenced
     if text.startswith("```"):
         # Remove opening fence (```json or ```)
         first_newline = text.find("\n")
