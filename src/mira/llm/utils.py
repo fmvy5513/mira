@@ -152,9 +152,32 @@ def strip_code_fences(text: str | None) -> str:
 
 
 def _fenced_body(text: str, start: int) -> str | None:
-    """Text from ``start`` to the next closing fence, or None if unclosed."""
-    end = text.find("```", start)
-    return None if end == -1 else text[start:end].strip()
+    """Text from ``start`` to its closing fence, or None if unclosed.
+
+    The closing fence is the first one standing on its own line, so three
+    backticks inside a JSON string do not end the block. Without such a
+    line, the last fence closes it (a one-line ```json {...}``` reply).
+    """
+    pos, last = start, -1
+    while (end := text.find("```", pos)) != -1:
+        last = end
+        if _fence_starts_line(text, start, end) and _fence_ends_line(text, end + 3):
+            return text[start:end].strip()
+        pos = end + 3
+    return None if last == -1 else text[start:last].strip()
+
+
+def _fence_starts_line(text: str, start: int, end: int) -> bool:
+    i = end - 1
+    while i >= start and text[i] in " \t":
+        i -= 1
+    return i < start or text[i] == "\n"
+
+
+def _fence_ends_line(text: str, i: int) -> bool:
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    return i == len(text) or text[i] in "\r\n"
 
 
 _VALID_JSON_ESCAPES = set('"\\/bfnrtu')

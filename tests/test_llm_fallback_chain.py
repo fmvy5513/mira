@@ -549,6 +549,24 @@ def test_indexer_repairs_a_prose_prefixed_fence_and_keeps_literal_tags():
         assert files[1]["summary"] == "Uses " + bs + "App" + bs + "Models."
 
 
+def test_fenced_json_keeps_literal_backticks_in_strings():
+    import json
+
+    from mira.index.indexer import _parse_summarize_response
+    from mira.llm.utils import strip_code_fences
+
+    nl = chr(10)
+    summary = "Parses ```python blocks``` in Markdown."
+    body = json.dumps({"files": [{"path": "md.py", "summary": summary}]})
+    for raw in (
+        "```json" + nl + body + nl + "```",
+        "Sure:" + nl + "```json" + nl + body + nl + "```",
+    ):
+        assert json.loads(strip_code_fences(raw))["files"][0]["summary"] == summary
+        assert _parse_summarize_response(raw)[0]["summary"] == summary
+    assert strip_code_fences('```json {"a": 1}```') == '{"a": 1}'
+
+
 def test_strip_code_fences_is_linear_on_unclosed_fences():
     import time
 
