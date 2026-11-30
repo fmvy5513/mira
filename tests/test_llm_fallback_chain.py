@@ -587,6 +587,24 @@ def test_strip_code_fences_is_linear_on_unclosed_fences():
 
 
 @pytest.mark.asyncio
+async def test_anthropic_json_mode_reads_past_an_inline_marker_in_a_preamble(anthropic):
+    import json
+
+    nl = chr(10)
+    text = (
+        "```json"
+        + nl
+        + "Here is the result; no ```python blocks were needed."
+        + nl
+        + '{"files": []}'
+        + nl
+        + "```"
+    )
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
+    assert json.loads(await provider.complete([{"role": "user", "content": "q"}])) == {"files": []}
+
+
+@pytest.mark.asyncio
 async def test_anthropic_json_mode_returns_the_validated_body(anthropic):
     import json
 

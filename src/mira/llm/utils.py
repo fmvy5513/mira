@@ -154,11 +154,12 @@ def strip_code_fences(text: str | None) -> str:
 def _fenced_body(text: str, start: int) -> str | None:
     """Text from ``start`` to its closing fence, or None if unclosed.
 
-    The first fence outside a JSON string closes the block, inline or on its
-    own line, so backticks quoted inside a string never end it. One linear
-    pass over the text.
+    A fence on its own line always closes. A fence inside a line closes
+    only right after a complete JSON value (a one-line block), so an inline
+    marker in a preamble does not. Backticks inside a JSON string never
+    close the block. One linear pass over the text.
     """
-    in_string = False
+    in_json = in_string = False
     i, n = start, len(text)
     while i < n:
         ch = text[i]
@@ -168,12 +169,35 @@ def _fenced_body(text: str, start: int) -> str | None:
                 continue
             if ch == '"':
                 in_string = False
-        elif ch == '"':
+        elif in_json and ch == '"':
             in_string = True
-        elif text.startswith("```", i):
+        elif ch in "{[":
+            in_json = True
+        elif text.startswith("```", i) and (
+            _fence_on_own_line(text, start, i) or (in_json and _after_json_value(text, start, i))
+        ):
             return text[start:i].strip()
         i += 1
     return None
+
+
+def _fence_on_own_line(text: str, start: int, i: int) -> bool:
+    j = i - 1
+    while j >= start and text[j] in " \t":
+        j -= 1
+    if j >= start and text[j] != "\n":
+        return False
+    k = i + 3
+    while k < len(text) and text[k] in " \t":
+        k += 1
+    return k == len(text) or text[k] in "\r\n"
+
+
+def _after_json_value(text: str, start: int, i: int) -> bool:
+    j = i - 1
+    while j >= start and text[j] in " \t\r\n":
+        j -= 1
+    return j >= start and text[j] in "}]"
 
 
 _VALID_JSON_ESCAPES = set('"\\/bfnrtu')
