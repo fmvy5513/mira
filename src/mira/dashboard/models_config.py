@@ -11,7 +11,7 @@ import json
 import logging
 import os
 from typing import Literal, NamedTuple
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -103,7 +103,7 @@ class ApprovedEndpoint(NamedTuple):
 def _split_endpoint(url: str) -> tuple[str, str] | None:
     """(origin, path) of a usable endpoint URL, or None."""
     try:
-        parsed = urlparse(url.strip())
+        parsed = urlsplit(url.strip())
         host, port = parsed.hostname, parsed.port
     except ValueError:
         return None
@@ -112,6 +112,9 @@ def _split_endpoint(url: str) -> tuple[str, str] | None:
     if parsed.username is not None or parsed.password is not None:
         return None
     if parsed.query or parsed.fragment or "?" in url or "#" in url:
+        return None
+    # Path parameters can select a different upstream on some gateways.
+    if ";" in parsed.path:
         return None
     if ":" in host:
         host = f"[{host}]"

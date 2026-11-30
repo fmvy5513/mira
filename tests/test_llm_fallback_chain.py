@@ -464,7 +464,11 @@ async def test_anthropic_json_mode_keeps_repairable_summary(anthropic):
     # A lone backslash (PHP namespace) is repaired by the indexer: not a failure.
     text = '{"files": [{"path": "a.php", "summary": "uses App' + chr(92) + 'Models"}]}'
     provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
-    assert "App" in await provider.complete([{"role": "user", "content": "q"}])
+    reply = await provider.complete([{"role": "user", "content": "q"}])
+    # Returned repaired, so a strict reader (directory summaries) accepts it.
+    import json
+
+    assert json.loads(reply)["files"][0]["summary"] == "uses App" + chr(92) + "Models"
 
 
 @pytest.mark.asyncio
@@ -494,6 +498,43 @@ class TestEndpointUrl:
         with pytest.raises(ValidationError) as err:
             FallbackModelConfig(model="m", base_url=f"https://x.example.com/v1{suffix}")
         assert "topsecret" not in str(err.value)
+
+    def test_load_config_error_hides_bad_key_variable(self, tmp_path):
+        from mira.config import load_config
+        from mira.exceptions import ConfigError
+
+        path = tmp_path / "mira.yaml"
+        path.write_text(
+            "llm:\n  fallbacks:\n    - model: m\n      base_url: https://x.example.com\n"
+            "      api_key_env: sk-live-AbC.123\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError) as err:
+            load_config(path, trust_execution_settings=True, use_dashboard=False)
+        assert "sk-live" not in str(err.value)
+        assert "api_key_env" in str(err.value)
+
+    @pytest.mark.parametrize("key", ["base_url", "api_key_env"])
+    def test_untrusted_endpoint_fails_closed_without_deployment(self, tmp_path, monkeypatch, key):
+        import mira.config as mira_config
+        from mira.config import load_config
+        from mira.exceptions import ConfigError
+
+        monkeypatch.setattr(mira_config, "_global_defaults", {})
+        value = "http://llm-gateway:4000/v1" if key == "base_url" else "GW_KEY"
+        path = tmp_path / "mira.yaml"
+        path.write_text(f"llm:\n  {key}: {value}\n", encoding="utf-8")
+        with pytest.raises(ConfigError) as err:
+            load_config(path, use_dashboard=False)
+        assert "--trust-execution-settings" in str(err.value)
+        assert value not in str(err.value)
+        # Trusted, or under a deployment, the same file loads.
+        assert (
+            getattr(load_config(path, trust_execution_settings=True, use_dashboard=False).llm, key)
+            == value
+        )
+        monkeypatch.setattr(mira_config, "_global_defaults", {"llm": {"model": "m"}})
+        load_config(path, use_dashboard=False)
 
     @pytest.mark.parametrize("where", ["primary", "backup"])
     def test_load_config_error_hides_rejected_url(self, tmp_path, where):

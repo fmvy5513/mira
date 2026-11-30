@@ -261,7 +261,9 @@ llm:
 - A backup base URL may not contain a user name, a password, a query string
   or a fragment.
 - A repository's `.mira.yaml` cannot set `llm.fallbacks`, `llm.base_url` or
-  `llm.api_key_env`.
+  `llm.api_key_env`. A standalone `mira review` whose config sets one of these
+  stops with an error instead of falling back to the default endpoint; pass
+  `--trust-execution-settings` if you trust that config file.
 
 ## Development
 

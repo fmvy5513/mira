@@ -299,7 +299,8 @@ class AnthropicProvider:
             # Prose that is not JSON is a failed completion: the caller would
             # otherwise get an answer it cannot parse and no backup is tried.
             body = strip_think_blocks(strip_code_fences(text))
-            if not _parses_as_json(body):
+            usable = _usable_json(body)
+            if usable is None:
                 raise LLMError(
                     "empty_response",
                     detail=(
@@ -307,6 +308,9 @@ class AnthropicProvider:
                         f"(stop_reason={data.get('stop_reason')})"
                     ),
                 ) from None
+            # A reply that needed repair is returned repaired, so callers
+            # that parse strictly read the same JSON this check accepted.
+            return text if usable is True else usable
         return text
 
     async def complete_with_tools(
@@ -406,16 +410,23 @@ class AnthropicProvider:
         }
 
 
-def _parses_as_json(body: str) -> bool:
-    """Whether a JSON-mode reply is usable by the callers' own lenient reading.
+def _usable_json(body: str) -> bool | str | None:
+    """Judge a JSON-mode reply.
 
-    Raw newlines in strings and lone backslashes (paths, namespaces) are
-    repaired by the indexer, so they must not count as a failure here.
+    True: already strict JSON, return the reply as it came. A string: the
+    reply parsed only after repair (raw newlines in strings, lone
+    backslashes in paths or namespaces), re-serialized as strict JSON.
+    None: not JSON at all.
     """
+    try:
+        json.loads(body)
+        return True
+    except ValueError:
+        pass
     for candidate in (body, _escape_lone_backslashes(body)):
         try:
-            json.loads(candidate, strict=False)
-            return True
+            parsed = json.loads(candidate, strict=False)
         except ValueError:
             continue
-    return False
+        return json.dumps(parsed, ensure_ascii=False)
+    return None

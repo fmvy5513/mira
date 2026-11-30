@@ -520,6 +520,7 @@ class AppDatabase:
         parent = os.path.dirname(db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        self._sqlite_path = db_path
         self._sqlite_conn = sqlite3.connect(db_path, check_same_thread=False)
         self._sqlite_conn.execute("PRAGMA journal_mode=WAL")
         self._sqlite_conn.execute("PRAGMA foreign_keys=ON")
@@ -1387,22 +1388,37 @@ class AppDatabase:
 
         One multi-row statement on both backends: the database applies a
         single statement whole or not at all, so two concurrent saves can
-        never interleave on the shared connection, and a failure is undone
-        without a rollback that could discard another handler's write.
+        never mix. On SQLite it runs on its own autocommit connection, so it
+        neither shares a transaction with other handlers on the shared
+        connection nor leaves one open (holding the write lock) on failure;
+        concurrent saves wait for each other through SQLite's busy timeout.
         """
         if not items:
             return
         pairs = list(items.items())
         params = [v for pair in pairs for v in pair]
         if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
             rows = ", ".join(["(?, ?)"] * len(pairs))
-            self._sqlite_conn.execute(
+            sql = (
                 f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params,
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
             )
-            self._sqlite_conn.commit()
+            if self._sqlite_path == ":memory:":
+                # A private in-memory database exists only on the shared
+                # connection; nobody else can hold its write lock.
+                assert self._sqlite_conn is not None
+                try:
+                    self._sqlite_conn.execute(sql, params)
+                    self._sqlite_conn.commit()
+                except sqlite3.Error:
+                    self._sqlite_conn.rollback()
+                    raise
+                return
+            conn = sqlite3.connect(self._sqlite_path, timeout=30, isolation_level=None)
+            try:
+                conn.execute(sql, params)
+            finally:
+                conn.close()
         else:
             rows = ", ".join(["(%s, %s)"] * len(pairs))
             with self._pg_cursor() as cur:

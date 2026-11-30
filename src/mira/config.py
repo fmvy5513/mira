@@ -8,7 +8,7 @@ import os
 import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -56,7 +56,7 @@ _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 def _check_endpoint_url(v: str, field: str, *, path_only: bool = False) -> str:
     # Error messages never repeat the URL: it may carry credentials.
     try:
-        parsed = urlparse(v)
+        parsed = urlsplit(v)
         host = parsed.hostname
         parsed.port  # noqa: B018 — raises on a malformed port
     except ValueError as exc:
@@ -73,6 +73,8 @@ def _check_endpoint_url(v: str, field: str, *, path_only: bool = False) -> str:
             f"{field} must not contain a query string or fragment; "
             "put any key in an environment variable instead"
         )
+    if path_only and ";" in parsed.path:
+        raise ValueError(f"{field} must not contain path parameters (;)")
     if parsed.scheme == "http" and not _is_local_host(host):
         raise ValueError(
             f"{field} uses plain http to a public host — use https "
@@ -119,7 +121,8 @@ class FallbackModelConfig(BaseModel):
     def _validate_key_env(cls, v: str) -> str:
         v = v.strip()
         if v and not _ENV_NAME_RE.match(v):
-            raise ValueError(f"api_key_env {v!r} is not a valid environment variable name")
+            # Never echo the value: a key pasted here by mistake would leak.
+            raise ValueError("api_key_env is not a valid environment variable name")
         return v
 
 
@@ -542,6 +545,33 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
 )
 
 
+_ENDPOINT_LLM_KEYS = ("base_url", "api_key_env")
+
+
+def _refuse_discarded_endpoint(overlay: dict[str, Any], source: Path) -> None:
+    """Fail closed when an untrusted config names an endpoint and nothing
+    trusted chose one.
+
+    Dropping a repository's endpoint is right, but silently using the
+    built-in default instead could send a private diff to a service the
+    user never picked. With deployment defaults loaded, the deployment's
+    endpoint applies and nothing is refused.
+    """
+    if _global_defaults:
+        return
+    llm = overlay.get("llm")
+    if not isinstance(llm, dict):
+        return
+    named = [k for k in _ENDPOINT_LLM_KEYS if llm.get(k) not in (None, "")]
+    if named:
+        keys = ", ".join(f"llm.{k}" for k in named)
+        raise ConfigError(
+            f"{source} sets {keys}, which only a trusted config may set. "
+            "If you trust this file, rerun with --trust-execution-settings; "
+            "otherwise remove the setting."
+        )
+
+
 def _strip_deployment_only_settings(overlay: dict[str, Any]) -> dict[str, Any]:
     """Remove deployment-only settings from an untrusted per-repo overlay."""
     cleaned = dict(overlay)
@@ -623,6 +653,7 @@ def load_config(
             raise ConfigError(f"Config file not found: {path}")
         overlay = _load_yaml(path)
         if not trust_execution_settings:
+            _refuse_discarded_endpoint(overlay, path)
             overlay = _strip_deployment_only_settings(overlay)
         data = _deep_merge(data, overlay)
     else:
@@ -630,6 +661,7 @@ def load_config(
         if found:
             overlay = _load_yaml(found)
             if not trust_execution_settings:
+                _refuse_discarded_endpoint(overlay, found)
                 overlay = _strip_deployment_only_settings(overlay)
             data = _deep_merge(data, overlay)
 

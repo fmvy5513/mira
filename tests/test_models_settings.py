@@ -14,8 +14,9 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from mira.config import LLMConfig
+from mira.config import FallbackModelConfig, LLMConfig
 from mira.dashboard.api import ModelsUpdate
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.models_config import llm_config_for
@@ -470,19 +471,58 @@ class TestFallbackSettings:
         )
         assert approved_fallback_endpoints() == [("https://gw.example.com/v1", "GW_KEY", False)]
 
+    def test_path_parameters_are_not_the_approved_path(self, monkeypatch):
+        from mira.dashboard.models_config import approved_fallback_endpoints, fallback_approved
+
+        monkeypatch.setenv("MIRA_FALLBACK_ENDPOINTS", "https://gw.example.com/v1=K")
+        approved = approved_fallback_endpoints(LLMConfig())
+        good = FallbackModelConfig(model="m", base_url="https://gw.example.com/v1", api_key_env="K")
+        assert fallback_approved(good, approved)
+        with pytest.raises(ValidationError):
+            FallbackModelConfig(
+                model="m", base_url="https://gw.example.com/v1;tenant=b", api_key_env="K"
+            )
+        bad = FallbackModelConfig.model_construct(
+            model="m",
+            api_style="chat",
+            base_url="https://gw.example.com/v1;tenant=b",
+            api_key_env="K",
+        )
+        assert not fallback_approved(bad, approved)
+
+    @pytest.mark.asyncio
+    async def test_bad_key_variable_is_not_echoed(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        secret = "sk-live-AbC.123"
+        response, _ = await self._put(
+            models_http_app, {"fallbacks": [{**self._ONE, "api_key_env": secret}]}
+        )
+        assert response.status_code in (400, 422)
+        assert secret not in response.text
+        assert "api_key_env" in response.text
+        assert not in_memory_db.get_setting("fallback_models")
+
     def test_set_settings_survives_concurrent_saves(self, in_memory_db):
         import threading
 
         keys = [f"k{i}" for i in range(8)]
         payloads = [dict.fromkeys(keys, "A"), dict.fromkeys(keys, "B")]
+        errors: list[BaseException] = []
+
+        def save(payload):
+            try:
+                in_memory_db.set_settings(payload)
+            except BaseException as exc:  # noqa: BLE001 — reported below
+                errors.append(exc)
+
         for _ in range(50):
-            threads = [
-                threading.Thread(target=in_memory_db.set_settings, args=(p,)) for p in payloads
-            ]
+            threads = [threading.Thread(target=save, args=(p,)) for p in payloads]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
+            assert errors == []
             assert len({in_memory_db.get_setting(k) for k in keys}) == 1
 
     def test_set_settings_is_all_or_nothing(self, in_memory_db):
@@ -490,6 +530,13 @@ class TestFallbackSettings:
         with pytest.raises(sqlite3.Error):
             in_memory_db.set_settings({"review_model": "changed", "api_style": None})
         assert in_memory_db.get_setting("review_model") == "original"
+        # The failed write left no transaction holding the write lock.
+        other = sqlite3.connect(in_memory_db._sqlite_path, timeout=0)
+        try:
+            other.execute("INSERT INTO settings (key, value) VALUES ('probe', 'x')")
+            other.commit()
+        finally:
+            other.close()
 
     @pytest.mark.asyncio
     async def test_refuses_more_than_three(self, in_memory_db, no_catalog_fetch, models_http_app):
