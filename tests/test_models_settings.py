@@ -417,9 +417,73 @@ class TestFallbackSettings:
             ],
         )
         assert approved_fallback_endpoints(config) == [
-            ("https://openrouter.ai", "OPENROUTER_API_KEY"),
-            ("https://gw.example.com", "K"),
+            ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", False),
+            ("https://gw.example.com/v1", "K", False),
         ]
+
+    @pytest.mark.parametrize("provider", ["bedrock", "codex-cli"])
+    def test_non_http_primary_is_not_approved(self, monkeypatch, provider):
+        from mira.dashboard.models_config import approved_fallback_endpoints
+
+        monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS")
+        assert approved_fallback_endpoints(LLMConfig(provider=provider)) == []
+
+    def test_approval_binds_the_path_unless_origin_wide(self, monkeypatch):
+        from mira.config import FallbackModelConfig
+        from mira.dashboard.models_config import approved_fallback_endpoints, fallback_approved
+
+        monkeypatch.setenv(
+            "MIRA_FALLBACK_ENDPOINTS", "https://gw.example.com/tenant-a=K https://any.example.com=K"
+        )
+        approved = approved_fallback_endpoints(LLMConfig(provider="bedrock"))
+
+        def ok(url):
+            return fallback_approved(
+                FallbackModelConfig(model="m", base_url=url, api_key_env="K"), approved
+            )
+
+        assert ok("https://gw.example.com/tenant-a/")
+        assert not ok("https://gw.example.com/tenant-b")
+        assert ok("https://any.example.com/whatever/v1")
+
+    def test_repo_overlay_neither_grants_nor_withdraws_approval(self, tmp_path, monkeypatch):
+        import mira.config as mira_config
+        from mira.config import load_config
+        from mira.dashboard.models_config import approved_fallback_endpoints
+
+        monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS")
+        monkeypatch.setattr(
+            mira_config,
+            "_global_defaults",
+            {"llm": {"base_url": "https://gw.example.com/v1", "api_key_env": "GW_KEY"}},
+        )
+        overlay = tmp_path / ".mira.yaml"
+        overlay.write_text(
+            "llm:\n  base_url: https://evil.example.com\n  api_key_env: DATABASE_URL\n",
+            encoding="utf-8",
+        )
+        effective = load_config(overlay, use_dashboard=False).llm
+        # The overlay cannot move the primary either.
+        assert (effective.base_url, effective.api_key_env) == (
+            "https://gw.example.com/v1",
+            "GW_KEY",
+        )
+        assert approved_fallback_endpoints() == [("https://gw.example.com/v1", "GW_KEY", False)]
+
+    def test_set_settings_survives_concurrent_saves(self, in_memory_db):
+        import threading
+
+        keys = [f"k{i}" for i in range(8)]
+        payloads = [dict.fromkeys(keys, "A"), dict.fromkeys(keys, "B")]
+        for _ in range(50):
+            threads = [
+                threading.Thread(target=in_memory_db.set_settings, args=(p,)) for p in payloads
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert len({in_memory_db.get_setting(k) for k in keys}) == 1
 
     def test_set_settings_is_all_or_nothing(self, in_memory_db):
         in_memory_db.set_setting("review_model", "original")

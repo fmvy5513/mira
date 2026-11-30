@@ -10,12 +10,18 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Literal
+from typing import Literal, NamedTuple
 from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
-from mira.config import _ENV_NAME_RE, FallbackModelConfig, IndexingTemperature, LLMConfig
+from mira.config import (
+    _ENV_NAME_RE,
+    FallbackModelConfig,
+    IndexingTemperature,
+    LLMConfig,
+    deployment_llm_config,
+)
 from mira.llm import registry
 
 logger = logging.getLogger(__name__)
@@ -75,12 +81,27 @@ FALLBACK_API_STYLES: list[dict[str, str]] = [
 _FALLBACKS: TypeAdapter[list[FallbackModelConfig]] = TypeAdapter(list[FallbackModelConfig])
 # Environment variable listing extra endpoints the dashboard may use as
 # backups: entries separated by commas or whitespace, each
-# `https://host[:port]=KEY_VARIABLE` (or a bare origin for a keyless one).
+# `https://host[:port][/path]=KEY_VARIABLE` (no `=KEY` for a keyless one).
+# A bare origin approves every path on that host; a URL with a path approves
+# only that base URL.
 FALLBACK_ENDPOINTS_ENV = "MIRA_FALLBACK_ENDPOINTS"
 
 
-def endpoint_origin(url: str) -> str | None:
-    """``scheme://host[:port]``, lower-cased, default port dropped; None if unusable."""
+class ApprovedEndpoint(NamedTuple):
+    """One endpoint the deployment approved for backups.
+
+    ``url`` is a normalized base URL. With ``any_path`` it is an origin and
+    covers every path on it (an explicit opt-in in MIRA_FALLBACK_ENDPOINTS);
+    otherwise only that exact base URL is covered.
+    """
+
+    url: str
+    api_key_env: str
+    any_path: bool = False
+
+
+def _split_endpoint(url: str) -> tuple[str, str] | None:
+    """(origin, path) of a usable endpoint URL, or None."""
     try:
         parsed = urlparse(url.strip())
         host, port = parsed.hostname, parsed.port
@@ -90,46 +111,79 @@ def endpoint_origin(url: str) -> str | None:
         return None
     if parsed.username is not None or parsed.password is not None:
         return None
+    if parsed.query or parsed.fragment or "?" in url or "#" in url:
+        return None
     if ":" in host:
         host = f"[{host}]"
     default = 443 if parsed.scheme == "https" else 80
-    return f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")
+    origin = f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")
+    return origin, parsed.path.rstrip("/")
 
 
-def approved_fallback_endpoints(config: LLMConfig) -> list[tuple[str, str]]:
-    """(origin, key variable) pairs the deployment approved for backups.
+def endpoint_origin(url: str) -> str | None:
+    """``scheme://host[:port]``, lower-cased, default port dropped; None if unusable."""
+    split = _split_endpoint(url)
+    return split[0] if split else None
+
+
+def normalize_endpoint(url: str) -> str | None:
+    """Origin plus path without a trailing slash; None if unusable."""
+    split = _split_endpoint(url)
+    return split[0] + split[1] if split else None
+
+
+# Primary providers that do not send requests to `base_url`.
+_NON_HTTP_PROVIDERS = frozenset({"bedrock", "codex-cli", "codex_cli", "codex"})
+
+
+def approved_fallback_endpoints(config: LLMConfig | None = None) -> list[ApprovedEndpoint]:
+    """Endpoints the deployment approved for backups, each with its key variable.
 
     The dashboard is a web form, so it must not be able to aim a server-side
     request (with a server-held key) at a host of its choosing: an internal
     service, a cloud metadata address, or a host that would receive a key
     meant for another provider. Only endpoints the deployment itself names are
-    allowed, each bound to the one key variable it was approved with: the
-    primary endpoint, the `llm.fallbacks` in mira.yaml, and the entries of
-    ``MIRA_FALLBACK_ENDPOINTS``.
+    allowed: the primary endpoint (when the primary provider uses it), the
+    `llm.fallbacks` in mira.yaml, and the entries of ``MIRA_FALLBACK_ENDPOINTS``.
+
+    ``config`` defaults to the deployment's own LLM settings, never a
+    repository overlay, so a repository can neither grant nor withdraw an
+    approval.
     """
-    pairs: list[tuple[str, str]] = []
-    for url, key in [
-        (config.base_url, config.api_key_env),
-        *((b.base_url, b.api_key_env) for b in config.fallbacks),
-    ]:
-        origin = endpoint_origin(url)
-        if origin:
-            pairs.append((origin, key))
+    if config is None:
+        config = deployment_llm_config()
+    pairs: list[ApprovedEndpoint] = []
+    configured = [(b.base_url, b.api_key_env) for b in config.fallbacks]
+    if config.provider not in _NON_HTTP_PROVIDERS:
+        configured.insert(0, (config.base_url, config.api_key_env))
+    for url, key in configured:
+        normalized = normalize_endpoint(url)
+        if normalized:
+            pairs.append(ApprovedEndpoint(normalized, key))
     raw = os.environ.get(FALLBACK_ENDPOINTS_ENV, "")
     for entry in raw.replace(",", " ").split():
         url, _, key = entry.partition("=")
-        origin = endpoint_origin(url)
+        split = _split_endpoint(url)
         key = key.strip()
-        if origin is None or (key and not _ENV_NAME_RE.match(key)):
+        if split is None or (key and not _ENV_NAME_RE.match(key)):
             logger.warning("Ignoring a malformed %s entry.", FALLBACK_ENDPOINTS_ENV)
             continue
-        pairs.append((origin, key))
+        origin, path = split
+        # A bare origin approves every path on it; a URL with a path, only that one.
+        pairs.append(ApprovedEndpoint(origin + path, key, any_path=not path))
     return list(dict.fromkeys(pairs))
 
 
-def fallback_approved(backup: FallbackModelConfig, approved: list[tuple[str, str]]) -> bool:
-    origin = endpoint_origin(backup.base_url)
-    return origin is not None and (origin, backup.api_key_env) in approved
+def fallback_approved(backup: FallbackModelConfig, approved: list[ApprovedEndpoint]) -> bool:
+    split = _split_endpoint(backup.base_url)
+    if split is None:
+        return False
+    origin, path = split
+    return any(
+        a.api_key_env == backup.api_key_env
+        and (a.url == origin + path or (a.any_path and a.url == origin))
+        for a in approved
+    )
 
 
 def resolve_fallbacks(
@@ -144,7 +198,7 @@ def resolve_fallbacks(
     if db_value:
         try:
             stored = _FALLBACKS.validate_json(db_value)
-            approved = approved_fallback_endpoints(config)
+            approved = approved_fallback_endpoints()
             if all(fallback_approved(b, approved) for b in stored):
                 return stored, "dashboard"
             logger.warning(

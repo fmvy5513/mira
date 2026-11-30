@@ -10,7 +10,11 @@ export type FallbackModel = {
 }
 
 export type FallbackModelView = FallbackModel & { key_set: boolean }
-export type ApprovedEndpoint = { origin: string; api_key_env: string }
+export type ApprovedEndpoint = {
+  url: string
+  api_key_env: string
+  any_path?: boolean
+}
 
 // Model selection, cost estimate, and admin review-config overrides.
 export const settingsApi = {

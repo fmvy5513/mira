@@ -61,8 +61,10 @@ export function BackupModelsEditor({
               Approved endpoints:
               <ul className="mt-1 list-disc pl-5">
                 {approved.map((a) => (
-                  <li key={`${a.origin}=${a.api_key_env}`}>
-                    <code className="text-xs">{a.origin}</code>
+                  <li key={`${a.url}=${a.api_key_env}`}>
+                    <code className="text-xs">
+                      {a.any_path ? `${a.url}/…` : a.url}
+                    </code>
                     {a.api_key_env ? (
                       <>
                         {" "}

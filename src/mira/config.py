@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from mira.exceptions import ConfigError
 
@@ -27,6 +27,9 @@ IndexingTemperature = (
 _DEFAULT_CONFIG_FILENAMES = (".mira.yaml", ".mira.yml")
 
 
+_LEGACY_NUMERIC_HOST_RE = re.compile(r"^(0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
+
+
 def _is_local_host(host: str) -> bool:
     """Loopback, private/link-local IP literals, and dotless hostnames
     (docker-compose services) — where a plain-http endpoint is legitimate."""
@@ -35,6 +38,10 @@ def _is_local_host(host: str) -> bool:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        # Resolvers read a dotless number ("3232235777", "0x7f000001") as an
+        # IPv4 address, which may be public: not a service name.
+        if _LEGACY_NUMERIC_HOST_RE.match(host):
+            return False
         return host == "localhost" or "." not in host
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
@@ -46,7 +53,7 @@ FALLBACK_API_STYLES = ("chat", "responses", "anthropic")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
-def _check_endpoint_url(v: str, field: str) -> str:
+def _check_endpoint_url(v: str, field: str, *, path_only: bool = False) -> str:
     # Error messages never repeat the URL: it may carry credentials.
     try:
         parsed = urlparse(v)
@@ -60,6 +67,11 @@ def _check_endpoint_url(v: str, field: str) -> str:
         raise ValueError(
             f"{field} must not contain a user name or password; "
             "put the key in an environment variable instead"
+        )
+    if path_only and (parsed.query or parsed.fragment or "?" in v or "#" in v):
+        raise ValueError(
+            f"{field} must not contain a query string or fragment; "
+            "put any key in an environment variable instead"
         )
     if parsed.scheme == "http" and not _is_local_host(host):
         raise ValueError(
@@ -100,7 +112,7 @@ class FallbackModelConfig(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _validate_base_url(cls, v: str) -> str:
-        return _check_endpoint_url(v.strip(), "llm.fallbacks[].base_url")
+        return _check_endpoint_url(v.strip(), "llm.fallbacks[].base_url", path_only=True)
 
     @field_validator("api_key_env")
     @classmethod
@@ -521,9 +533,11 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "codex_home",
         "codex_sandbox",
         "codex_timeout_seconds",
-        # Backup endpoints carry URLs and key env names: a repository must
-        # not be able to point the deployment's keys at its own host.
+        # Endpoints carry URLs and key env names: a repository must not be
+        # able to point the deployment's keys at its own host.
         "fallbacks",
+        "base_url",
+        "api_key_env",
     }
 )
 
@@ -639,8 +653,25 @@ def load_config(
 
     try:
         return MiraConfig.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(f"Invalid configuration: {_redacted_errors(e)}") from None
     except Exception as e:
         raise ConfigError(f"Invalid configuration: {e}") from e
+
+
+def _redacted_errors(exc: ValidationError) -> str:
+    """Validation errors without the rejected values: a URL may hold a password."""
+    parts = []
+    for err in exc.errors(include_input=False, include_url=False, include_context=False):
+        loc = ".".join(str(p) for p in err.get("loc", ()))
+        parts.append(f"{loc}: {err.get('msg', 'invalid')}" if loc else str(err.get("msg")))
+    return "; ".join(parts) or "invalid value"
+
+
+def deployment_llm_config() -> LLMConfig:
+    """The LLM settings the deployment itself chose (mira.yaml given at
+    startup), without any repository overlay or dashboard override."""
+    return LLMConfig.model_validate(dict(_global_defaults.get("llm") or {}))
 
 
 def _set_nested(d: dict[str, Any], keys: list[str], value: Any) -> None:

@@ -24,7 +24,12 @@ from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm.base import _retriable, _strip_model_prefix
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
-from mira.llm.utils import _ensure_json_hint, strip_code_fences, strip_think_blocks
+from mira.llm.utils import (
+    _ensure_json_hint,
+    _escape_lone_backslashes,
+    strip_code_fences,
+    strip_think_blocks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -294,9 +299,7 @@ class AnthropicProvider:
             # Prose that is not JSON is a failed completion: the caller would
             # otherwise get an answer it cannot parse and no backup is tried.
             body = strip_think_blocks(strip_code_fences(text))
-            try:
-                json.loads(body)
-            except ValueError:
+            if not _parses_as_json(body):
                 raise LLMError(
                     "empty_response",
                     detail=(
@@ -401,3 +404,18 @@ class AnthropicProvider:
             "completion_tokens": self.total_completion_tokens,
             "total_tokens": self.total_prompt_tokens + self.total_completion_tokens,
         }
+
+
+def _parses_as_json(body: str) -> bool:
+    """Whether a JSON-mode reply is usable by the callers' own lenient reading.
+
+    Raw newlines in strings and lone backslashes (paths, namespaces) are
+    repaired by the indexer, so they must not count as a failure here.
+    """
+    for candidate in (body, _escape_lone_backslashes(body)):
+        try:
+            json.loads(candidate, strict=False)
+            return True
+        except ValueError:
+            continue
+    return False

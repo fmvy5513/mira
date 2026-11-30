@@ -1385,26 +1385,26 @@ class AppDatabase:
     def set_settings(self, items: dict[str, str]) -> None:
         """Write several settings at once: all of them or none.
 
-        One multi-row statement, so it is atomic on Postgres's autocommit
-        connection too.
+        One multi-row statement on both backends: the database applies a
+        single statement whole or not at all, so two concurrent saves can
+        never interleave on the shared connection, and a failure is undone
+        without a rollback that could discard another handler's write.
         """
         if not items:
             return
         pairs = list(items.items())
+        params = [v for pair in pairs for v in pair]
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
-            try:
-                self._sqlite_conn.executemany(
-                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    pairs,
-                )
-            except Exception:
-                self._sqlite_conn.rollback()
-                raise
+            rows = ", ".join(["(?, ?)"] * len(pairs))
+            self._sqlite_conn.execute(
+                f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params,
+            )
             self._sqlite_conn.commit()
         else:
             rows = ", ".join(["(%s, %s)"] * len(pairs))
-            params = [v for pair in pairs for v in pair]
             with self._pg_cursor() as cur:
                 cur.execute(
                     f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only

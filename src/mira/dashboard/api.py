@@ -419,8 +419,10 @@ class FallbackModelView(BaseModel):
 
 
 class ApprovedEndpointView(BaseModel):
-    origin: str
+    url: str
     api_key_env: str
+    # True: any path on this origin; False: exactly this base URL.
+    any_path: bool = False
 
 
 class ModelsResponse(BaseModel):

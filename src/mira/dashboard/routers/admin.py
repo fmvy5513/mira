@@ -273,8 +273,8 @@ async def get_models() -> ModelsResponse:
         fallback_api_style_options=[ModelOption(**m) for m in FALLBACK_API_STYLES],
         max_fallbacks=MAX_LLM_FALLBACKS,
         approved_fallback_endpoints=[
-            ApprovedEndpointView(origin=origin, api_key_env=key)
-            for origin, key in approved_fallback_endpoints(config.llm)
+            ApprovedEndpointView(url=a.url, api_key_env=a.api_key_env, any_path=a.any_path)
+            for a in approved_fallback_endpoints()
         ],
     )
 
@@ -369,7 +369,7 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
     # leaves every other setting as it was.
     fallbacks_value: str | None = None
     if "fallbacks" in body.model_fields_set:
-        from mira.config import MAX_LLM_FALLBACKS, load_config
+        from mira.config import MAX_LLM_FALLBACKS
         from mira.dashboard.models_config import (
             FALLBACK_ENDPOINTS_ENV,
             approved_fallback_endpoints,
@@ -399,7 +399,7 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
                         status_code=400,
                         detail=f"Backup {number}: {_humanize_pydantic_message(first)}",
                     ) from None
-            approved = approved_fallback_endpoints(load_config().llm)
+            approved = approved_fallback_endpoints()
             for number, backup in enumerate(backups, start=1):
                 if not fallback_approved(backup, approved):
                     raise HTTPException(
@@ -407,7 +407,7 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
                         detail=(
                             f"Backup {number}: this base URL and key variable are not "
                             "an approved pair. Approve them on the server in "
-                            f"{FALLBACK_ENDPOINTS_ENV} (origin=KEY_VARIABLE), or in "
+                            f"{FALLBACK_ENDPOINTS_ENV} (base_url=KEY_VARIABLE), or in "
                             "mira.yaml llm.fallbacks."
                         ),
                     )

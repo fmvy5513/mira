@@ -460,6 +460,14 @@ async def test_anthropic_json_mode_accepts_json(anthropic, text):
 
 
 @pytest.mark.asyncio
+async def test_anthropic_json_mode_keeps_repairable_summary(anthropic):
+    # A lone backslash (PHP namespace) is repaired by the indexer: not a failure.
+    text = '{"files": [{"path": "a.php", "summary": "uses App' + chr(92) + 'Models"}]}'
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
+    assert "App" in await provider.complete([{"role": "user", "content": "q"}])
+
+
+@pytest.mark.asyncio
 async def test_anthropic_json_mode_refuses_prose(anthropic):
     provider, _ = anthropic([(200, _msg([{"type": "text", "text": "I cannot do that."}]))])
     with pytest.raises(LLMError) as err:
@@ -475,6 +483,35 @@ class TestEndpointUrl:
 
     def test_local_ipv6_http_ok(self):
         assert FallbackModelConfig(model="m", base_url="http://[::1]:8000").base_url
+
+    @pytest.mark.parametrize("host", ["3232235777", "0x7f000001"])
+    def test_dotless_numeric_host_needs_https(self, host):
+        with pytest.raises(ValidationError):
+            FallbackModelConfig(model="m", base_url=f"http://{host}:8000")
+
+    @pytest.mark.parametrize("suffix", ["?api_key=topsecret", "#topsecret"])
+    def test_query_and_fragment_refused_without_echo(self, suffix):
+        with pytest.raises(ValidationError) as err:
+            FallbackModelConfig(model="m", base_url=f"https://x.example.com/v1{suffix}")
+        assert "topsecret" not in str(err.value)
+
+    @pytest.mark.parametrize("where", ["primary", "backup"])
+    def test_load_config_error_hides_rejected_url(self, tmp_path, where):
+        from mira.config import load_config
+        from mira.exceptions import ConfigError
+
+        url = "https://u:topsecret@x.example.com"
+        llm = (
+            f"  base_url: {url}\n"
+            if where == "primary"
+            else f"  fallbacks:\n    - model: m\n      base_url: {url}\n"
+        )
+        path = tmp_path / "mira.yaml"
+        path.write_text("llm:\n" + llm, encoding="utf-8")
+        with pytest.raises(ConfigError) as err:
+            load_config(path, trust_execution_settings=True, use_dashboard=False)
+        assert "topsecret" not in str(err.value)
+        assert "base_url" in str(err.value)
 
     def test_userinfo_refused_without_echo(self):
         with pytest.raises(ValidationError) as err:

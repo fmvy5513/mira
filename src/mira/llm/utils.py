@@ -91,3 +91,41 @@ def strip_code_fences(text: str | None) -> str:
     # Fall back to a generic code fence at the start of the response
     match = re.match(r"^```\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
     return match.group(1).strip() if match else text
+
+
+_VALID_JSON_ESCAPES = set('"\\/bfnrtu')
+
+
+def _escape_lone_backslashes(text: str) -> str:
+    """Escape backslashes that aren't part of a valid JSON escape sequence.
+
+    Models like DeepSeek mention PHP namespaces (``\\App\\Models``) or Windows
+    paths in summaries and emit the backslashes unescaped, so json.loads bails
+    with "Invalid \\escape". We walk string literals and double any backslash
+    that doesn't start a real escape, consuming valid escapes as pairs so an
+    escaped quote is never mistaken for a string boundary.
+    """
+    out: list[str] = []
+    in_string = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if not in_string:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+            i += 1
+        elif ch == "\\":
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt in _VALID_JSON_ESCAPES:
+                out.append(ch + nxt)
+                i += 2
+            else:
+                out.append("\\\\")
+                i += 1
+        else:
+            if ch == '"':
+                in_string = False
+            out.append(ch)
+            i += 1
+    return "".join(out)
