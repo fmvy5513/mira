@@ -1405,13 +1405,20 @@ class AppDatabase:
             )
             if self._sqlite_path == ":memory:":
                 # A private in-memory database exists only on the shared
-                # connection, so no other connection can wait on its lock.
-                # A failed statement is undone by SQLite on its own; no
-                # rollback, which would also discard another handler's
-                # pending write on this connection.
-                assert self._sqlite_conn is not None
-                self._sqlite_conn.execute(sql, params)
-                self._sqlite_conn.commit()
+                # connection. A savepoint confines a failure to this save:
+                # it never leaves a transaction open, and never discards
+                # another handler's pending write on the same connection.
+                conn = self._sqlite_conn
+                assert conn is not None
+                conn.execute("SAVEPOINT set_settings")
+                try:
+                    conn.execute(sql, params)
+                except BaseException:
+                    conn.execute("ROLLBACK TO SAVEPOINT set_settings")
+                    conn.execute("RELEASE SAVEPOINT set_settings")
+                    raise
+                conn.execute("RELEASE SAVEPOINT set_settings")
+                conn.commit()
                 return
             conn = sqlite3.connect(self._sqlite_path, timeout=30, isolation_level=None)
             try:

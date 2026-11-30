@@ -473,6 +473,13 @@ async def test_anthropic_json_mode_keeps_repairable_summary(anthropic):
 
 
 @pytest.mark.asyncio
+async def test_anthropic_json_mode_keeps_strict_json_untouched(anthropic):
+    text = '{"existing_code": "<think>x</think>"}'
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
+    assert await provider.complete([{"role": "user", "content": "q"}]) == text
+
+
+@pytest.mark.asyncio
 async def test_anthropic_json_mode_returns_the_validated_body(anthropic):
     import json
 
@@ -537,7 +544,7 @@ class TestEndpointUrl:
         with pytest.raises(ConfigError) as err:
             load_config(path, use_dashboard=False)
         assert "--trust-execution-settings" in str(err.value)
-        assert f"--config {path}" in str(err.value)
+        assert "--config <that file>" in str(err.value)
         assert value not in str(err.value)
         # Trusted, the same file loads.
         assert (
@@ -554,9 +561,26 @@ class TestEndpointUrl:
         )
         assert load_config(path, use_dashboard=False).llm.base_url == "https://gw.example.com/v1"
 
+    @pytest.mark.parametrize("provider", ["bedrock", "codex"])
+    def test_self_routed_deployment_provider_is_a_destination(
+        self, tmp_path, monkeypatch, provider
+    ):
+        import mira.config as mira_config
+        from mira.config import load_config
+        from mira.exceptions import ConfigError
+
+        path = tmp_path / "mira.yaml"
+        path.write_text("llm:\n  base_url: http://llm-gateway:4000/v1\n", encoding="utf-8")
+        monkeypatch.setattr(mira_config, "_global_defaults", {"llm": {"provider": "openai"}})
+        with pytest.raises(ConfigError):
+            load_config(path, use_dashboard=False)
+        monkeypatch.setattr(mira_config, "_global_defaults", {"llm": {"provider": provider}})
+        load_config(path, use_dashboard=False)
+
     @pytest.mark.parametrize(
         "llm_yaml",
         [
+            "  provider: bedrock\n",
             "  api_key_env: ''\n",
             "  fallbacks:\n    - model: m\n      base_url: https://b.example.com\n",
         ],
@@ -574,6 +598,8 @@ class TestEndpointUrl:
         trusted = load_config(path, trust_execution_settings=True, use_dashboard=False).llm
         if "fallbacks" in llm_yaml:
             assert trusted.fallbacks[0].base_url == "https://b.example.com"
+        elif "provider" in llm_yaml:
+            assert trusted.provider == "bedrock"
         else:
             assert trusted.api_key_env == ""
 

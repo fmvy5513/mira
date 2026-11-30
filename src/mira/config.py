@@ -548,12 +548,26 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
 _ENDPOINT_LLM_KEYS = ("base_url", "api_key_env", "fallbacks")
 
 
+# Providers that carry their own destination. Any other provider string
+# selects the OpenAI-compatible client, which without a base URL sends the
+# review to the built-in default endpoint.
+_SELF_ROUTED_PROVIDERS = frozenset({"bedrock", "codex-cli", "codex_cli", "codex"})
+
+
 def _trusted_destination() -> bool:
     """Whether the deployment itself chose where reviews are sent."""
     llm = _global_defaults.get("llm")
-    return isinstance(llm, dict) and any(
-        llm.get(k) not in (None, "") for k in ("base_url", "provider")
-    )
+    if not isinstance(llm, dict):
+        return False
+    if llm.get("base_url") not in (None, ""):
+        return True
+    return str(llm.get("provider") or "").strip().lower() in _SELF_ROUTED_PROVIDERS
+
+
+def _names_provider(llm: dict[str, Any]) -> bool:
+    """Whether a config picks a provider other than the default client."""
+    value = llm.get("provider")
+    return value is not None and str(value).strip().lower() != "openai"
 
 
 def _refuse_discarded_endpoint(overlay: dict[str, Any], source: Path) -> None:
@@ -563,8 +577,9 @@ def _refuse_discarded_endpoint(overlay: dict[str, Any], source: Path) -> None:
     Dropping a repository's endpoint is right, but silently using the
     built-in default instead could send a private diff, or a server-held
     key, somewhere the user never picked. ``api_key_env: ""`` counts: it
-    is the choice to send no key. When the deployment set a base URL or a
-    provider, that destination applies and nothing is refused.
+    is the choice to send no key; so does a provider other than the default
+    client. When the deployment set a base URL, or a provider that routes
+    itself (Bedrock, Codex), that destination applies and nothing is refused.
     """
     if _trusted_destination():
         return
@@ -576,11 +591,13 @@ def _refuse_discarded_endpoint(overlay: dict[str, Any], source: Path) -> None:
         for k in _ENDPOINT_LLM_KEYS
         if k in llm and llm[k] is not None and (k != "fallbacks" or llm[k])
     ]
+    if _names_provider(llm):
+        named.append("provider")
     if named:
         keys = ", ".join(f"llm.{k}" for k in named)
         raise ConfigError(
             f"{source} sets {keys}, which only a trusted config may set. "
-            f"If you trust this file, rerun with --config {source} "
+            "If you trust this file, rerun with --config <that file> "
             "--trust-execution-settings; otherwise remove the setting."
         )
 
