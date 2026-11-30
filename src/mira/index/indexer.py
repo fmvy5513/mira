@@ -182,20 +182,47 @@ def _strip_code_fences(raw: str) -> str:
     return text.strip()
 
 
+def _strict_reply_json(raw: str) -> Any:
+    """Decode a reply that is already strict JSON, bare or in a code fence.
+
+    Tried before ``strip_think_blocks``, which also removes reasoning tags
+    that are literal text inside JSON string values. Raises ValueError
+    when the reply needs that cleanup or a repair.
+    """
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        pass
+    return json.loads(_strip_code_fences(raw))
+
+
+def _load_reply_json(raw: str) -> Any:
+    """Decode a JSON reply, cleaning reasoning blocks only when needed."""
+    try:
+        return _strict_reply_json(raw)
+    except (ValueError, TypeError):
+        return json.loads(strip_think_blocks(_strip_code_fences(raw)))
+
+
 def _parse_summarize_response(raw: str) -> list[dict[str, Any]]:
     """Parse the LLM response from the summarization prompt."""
-    text = strip_think_blocks(_strip_code_fences(raw))
-    # strict=False tolerates raw newlines in strings; a repair pass for lone
-    # backslashes salvages otherwise-valid responses from models that don't
-    # escape paths/namespaces, so one bad string doesn't drop the whole batch.
+    text = raw
     data: Any = None
-    for candidate in (text, _escape_lone_backslashes(text)):
-        try:
-            data = json.loads(candidate, strict=False)
-            break
-        except (json.JSONDecodeError, TypeError):
-            continue
-    else:
+    try:
+        data = _strict_reply_json(raw)
+    except (ValueError, TypeError):
+        text = strip_think_blocks(_strip_code_fences(raw))
+        # strict=False tolerates raw newlines in strings; a repair pass for
+        # lone backslashes salvages otherwise-valid responses from models
+        # that don't escape paths/namespaces, so one bad string doesn't drop
+        # the whole batch.
+        for candidate in (text, _escape_lone_backslashes(text)):
+            try:
+                data = json.loads(candidate, strict=False)
+                break
+            except (json.JSONDecodeError, TypeError):
+                continue
+    if data is None:
         logger.warning("Failed to parse summarization response: %s", raw[:300])
         return []
 
@@ -875,7 +902,7 @@ async def _summarize_directories(
                     **_indexing_temperature_kwargs(llm),
                     max_tokens=4096,
                 )
-                data = json.loads(strip_think_blocks(_strip_code_fences(raw)))
+                data = _load_reply_json(raw)
             except Exception as exc:
                 if run.needs_reconciliation:
                     raise
@@ -1177,7 +1204,7 @@ async def _summarize_directories_selective(
                 raw = await llm.complete(
                     messages, json_mode=True, **_indexing_temperature_kwargs(llm)
                 )
-                data = json.loads(strip_think_blocks(_strip_code_fences(raw)))
+                data = _load_reply_json(raw)
                 summary_text = data.get("summary", "")
             except Exception as exc:
                 logger.warning("Directory summary failed for %s: %s", display_path, exc)

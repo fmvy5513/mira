@@ -301,13 +301,18 @@ class AnthropicProvider:
             # Strict JSON as sent, or inside a code fence: return it before
             # any reasoning cleanup, which would also strip tags inside
             # string values.
-            for candidate in (text, strip_code_fences(text)):
-                try:
-                    json.loads(candidate)
-                    return candidate
-                except ValueError:
-                    continue
-            body = strip_think_blocks(strip_code_fences(text))
+            try:
+                json.loads(text)
+                return text
+            except ValueError:
+                pass
+            unfenced = strip_code_fences(text)
+            try:
+                json.loads(unfenced)
+                return unfenced
+            except ValueError:
+                pass
+            body = strip_think_blocks(unfenced)
             usable = _usable_json(body)
             if usable is None:
                 raise LLMError(

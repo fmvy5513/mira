@@ -674,3 +674,16 @@ class TestIndexConventionsCacheMiss:
         owner, repo, extracted = app_db.set_repo_conventions.call_args.args
         assert (owner, repo) == ("o", "r")
         assert "bare excepts" in extracted
+
+
+def test_summarize_keeps_literal_think_tags_in_valid_json():
+    from mira.index.indexer import _load_reply_json, _parse_summarize_response
+
+    body = '{"files": [{"path": "parser.py", "summary": "Parses <think>x</think> blocks."}]}'
+    for raw in (body, "```json\n" + body + "\n```"):
+        files = _parse_summarize_response(raw)
+        assert files[0]["summary"] == "Parses <think>x</think> blocks."
+        assert _load_reply_json(raw)["files"][0]["summary"].startswith("Parses <think>")
+    # Reasoning outside the JSON is still removed.
+    files = _parse_summarize_response("<think>plan</think>" + body)
+    assert files[0]["path"] == "parser.py"
