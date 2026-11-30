@@ -565,6 +565,13 @@ def test_fenced_json_keeps_literal_backticks_in_strings():
         assert json.loads(strip_code_fences(raw))["files"][0]["summary"] == summary
         assert _parse_summarize_response(raw)[0]["summary"] == summary
     assert strip_code_fences('```json {"a": 1}```') == '{"a": 1}'
+    # A one-line block stops at its own close, not the next block's.
+    assert (
+        strip_code_fences('```json {"a": 1}```' + nl + "```python" + nl + "x = 1" + nl + "```")
+        == '{"a": 1}'
+    )
+    # A missing closing fence leaves the indexer's own recovery to run.
+    assert _parse_summarize_response("```json" + nl + body)[0]["summary"] == summary
 
 
 def test_strip_code_fences_is_linear_on_unclosed_fences():
