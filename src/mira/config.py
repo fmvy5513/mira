@@ -545,30 +545,43 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
 )
 
 
-_ENDPOINT_LLM_KEYS = ("base_url", "api_key_env")
+_ENDPOINT_LLM_KEYS = ("base_url", "api_key_env", "fallbacks")
+
+
+def _trusted_destination() -> bool:
+    """Whether the deployment itself chose where reviews are sent."""
+    llm = _global_defaults.get("llm")
+    return isinstance(llm, dict) and any(
+        llm.get(k) not in (None, "") for k in ("base_url", "provider")
+    )
 
 
 def _refuse_discarded_endpoint(overlay: dict[str, Any], source: Path) -> None:
     """Fail closed when an untrusted config names an endpoint and nothing
-    trusted chose one.
+    trusted chose the destination.
 
     Dropping a repository's endpoint is right, but silently using the
-    built-in default instead could send a private diff to a service the
-    user never picked. With deployment defaults loaded, the deployment's
-    endpoint applies and nothing is refused.
+    built-in default instead could send a private diff, or a server-held
+    key, somewhere the user never picked. ``api_key_env: ""`` counts: it
+    is the choice to send no key. When the deployment set a base URL or a
+    provider, that destination applies and nothing is refused.
     """
-    if _global_defaults:
+    if _trusted_destination():
         return
     llm = overlay.get("llm")
     if not isinstance(llm, dict):
         return
-    named = [k for k in _ENDPOINT_LLM_KEYS if llm.get(k) not in (None, "")]
+    named = [
+        k
+        for k in _ENDPOINT_LLM_KEYS
+        if k in llm and llm[k] is not None and (k != "fallbacks" or llm[k])
+    ]
     if named:
         keys = ", ".join(f"llm.{k}" for k in named)
         raise ConfigError(
             f"{source} sets {keys}, which only a trusted config may set. "
-            "If you trust this file, rerun with --trust-execution-settings; "
-            "otherwise remove the setting."
+            f"If you trust this file, rerun with --config {source} "
+            "--trust-execution-settings; otherwise remove the setting."
         )
 
 

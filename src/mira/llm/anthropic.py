@@ -310,7 +310,7 @@ class AnthropicProvider:
                 ) from None
             # A reply that needed repair is returned repaired, so callers
             # that parse strictly read the same JSON this check accepted.
-            return text if usable is True else usable
+            return body if usable is True else usable
         return text
 
     async def complete_with_tools(

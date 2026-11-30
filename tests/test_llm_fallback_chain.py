@@ -456,7 +456,8 @@ async def test_anthropic_unset_key_env_refuses(anthropic, monkeypatch):
 @pytest.mark.parametrize("text", ['{"ok": 1}', 'Sure:\n```json\n{"ok": 1}\n```'])
 async def test_anthropic_json_mode_accepts_json(anthropic, text):
     provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
-    assert await provider.complete([{"role": "user", "content": "q"}]) == text
+    # The validated body is returned, fences and preamble removed.
+    assert await provider.complete([{"role": "user", "content": "q"}]) == '{"ok": 1}'
 
 
 @pytest.mark.asyncio
@@ -469,6 +470,15 @@ async def test_anthropic_json_mode_keeps_repairable_summary(anthropic):
     import json
 
     assert json.loads(reply)["files"][0]["summary"] == "uses App" + chr(92) + "Models"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_json_mode_returns_the_validated_body(anthropic):
+    import json
+
+    text = 'Here it is, with {placeholder} in prose.\n```json\n{"files": []}\n```'
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
+    assert json.loads(await provider.complete([{"role": "user", "content": "q"}])) == {"files": []}
 
 
 @pytest.mark.asyncio
@@ -527,14 +537,45 @@ class TestEndpointUrl:
         with pytest.raises(ConfigError) as err:
             load_config(path, use_dashboard=False)
         assert "--trust-execution-settings" in str(err.value)
+        assert f"--config {path}" in str(err.value)
         assert value not in str(err.value)
-        # Trusted, or under a deployment, the same file loads.
+        # Trusted, the same file loads.
         assert (
             getattr(load_config(path, trust_execution_settings=True, use_dashboard=False).llm, key)
             == value
         )
+        # A deployment that names only a model chose no destination: refused.
         monkeypatch.setattr(mira_config, "_global_defaults", {"llm": {"model": "m"}})
-        load_config(path, use_dashboard=False)
+        with pytest.raises(ConfigError):
+            load_config(path, use_dashboard=False)
+        # A deployment endpoint wins and the repository's is dropped.
+        monkeypatch.setattr(
+            mira_config, "_global_defaults", {"llm": {"base_url": "https://gw.example.com/v1"}}
+        )
+        assert load_config(path, use_dashboard=False).llm.base_url == "https://gw.example.com/v1"
+
+    @pytest.mark.parametrize(
+        "llm_yaml",
+        [
+            "  api_key_env: ''\n",
+            "  fallbacks:\n    - model: m\n      base_url: https://b.example.com\n",
+        ],
+    )
+    def test_untrusted_keyless_or_backups_fail_closed(self, tmp_path, monkeypatch, llm_yaml):
+        import mira.config as mira_config
+        from mira.config import load_config
+        from mira.exceptions import ConfigError
+
+        monkeypatch.setattr(mira_config, "_global_defaults", {})
+        path = tmp_path / "mira.yaml"
+        path.write_text("llm:\n" + llm_yaml, encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load_config(path, use_dashboard=False)
+        trusted = load_config(path, trust_execution_settings=True, use_dashboard=False).llm
+        if "fallbacks" in llm_yaml:
+            assert trusted.fallbacks[0].base_url == "https://b.example.com"
+        else:
+            assert trusted.api_key_env == ""
 
     @pytest.mark.parametrize("where", ["primary", "backup"])
     def test_load_config_error_hides_rejected_url(self, tmp_path, where):
