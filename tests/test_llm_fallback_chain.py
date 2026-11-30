@@ -561,6 +561,7 @@ def test_fenced_json_keeps_literal_backticks_in_strings():
     for raw in (
         "```json" + nl + body + nl + "```",
         "Sure:" + nl + "```json" + nl + body + nl + "```",
+        "```json " + body + nl + "```",
     ):
         assert json.loads(strip_code_fences(raw))["files"][0]["summary"] == summary
         assert _parse_summarize_response(raw)[0]["summary"] == summary
@@ -605,13 +606,14 @@ async def test_anthropic_json_mode_reads_past_an_inline_marker_in_a_preamble(ant
 
 
 @pytest.mark.asyncio
-async def test_anthropic_json_mode_skips_an_inline_example_in_a_preamble(anthropic):
+@pytest.mark.parametrize("opening", ["```json", "```"])
+async def test_anthropic_json_mode_skips_an_inline_example_in_a_preamble(anthropic, opening):
     import json
 
     nl = chr(10)
     real = '{"files": [{"path": "a.py", "summary": "Real."}]}'
     text = (
-        "```json"
+        opening
         + nl
         + 'The empty result would be ```{"files": []}```, but here are the files:'
         + nl
@@ -636,6 +638,11 @@ def test_fence_cases_that_must_not_cut_the_answer():
     real = '{"files": []}'
     labelled = "```json" + nl + "See [example] ```python marker." + nl + real + nl + "```"
     assert strip_code_fences(labelled) == real
+    # A fence attached to the last brace of multi-line JSON closes the block.
+    assert (
+        strip_code_fences("```json" + nl + "{" + nl + '"a": 1' + nl + "}```")
+        == "{" + nl + '"a": 1' + nl + "}"
+    )
 
 
 @pytest.mark.asyncio
