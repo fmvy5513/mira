@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mira.exceptions import ConfigError
 
@@ -30,12 +30,12 @@ _DEFAULT_CONFIG_FILENAMES = (".mira.yaml", ".mira.yml")
 def _is_local_host(host: str) -> bool:
     """Loopback, private/link-local IP literals, and dotless hostnames
     (docker-compose services) — where a plain-http endpoint is legitimate."""
-    if host == "localhost" or "." not in host:
-        return True
+    # IP literals first: an IPv6 address has no dots, so the dotless-name
+    # rule below would otherwise treat every public IPv6 address as local.
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return False
+        return host == "localhost" or "." not in host
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
@@ -47,12 +47,23 @@ _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
 def _check_endpoint_url(v: str, field: str) -> str:
-    parsed = urlparse(v)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"{field} must be an http(s) URL, got {v!r}")
-    if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
+    # Error messages never repeat the URL: it may carry credentials.
+    try:
+        parsed = urlparse(v)
+        host = parsed.hostname
+        parsed.port  # noqa: B018 — raises on a malformed port
+    except ValueError as exc:
+        raise ValueError(f"{field} is not a valid URL") from exc
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError(f"{field} must be an http(s) URL")
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError(
-            f"{field} {v!r} uses plain http to a public host — use https "
+            f"{field} must not contain a user name or password; "
+            "put the key in an environment variable instead"
+        )
+    if parsed.scheme == "http" and not _is_local_host(host):
+        raise ValueError(
+            f"{field} uses plain http to a public host — use https "
             "(http is allowed only for localhost, private IPs, and dotless "
             "hostnames like docker-compose services)"
         )
@@ -69,6 +80,9 @@ class FallbackModelConfig(BaseModel):
     itself is never stored in config or the dashboard database. Set it to
     "" for an endpoint that needs no auth.
     """
+
+    # A base URL can carry credentials; never repeat inputs in errors.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     model: str = Field(min_length=1, max_length=200)
     api_style: Literal["chat", "responses", "anthropic"] = "chat"

@@ -1,6 +1,10 @@
 import { Loader2 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
+import {
+  BackupModelsEditor,
+  type BackupMode,
+} from "@/components/backup-models-editor"
 import { ModelCombobox, type ModelOption } from "@/components/model-combobox"
 import { Button } from "@/components/ui/button"
 import {
@@ -22,6 +26,7 @@ import { useParams } from "react-router"
 
 import { api } from "@/lib/api"
 import type {
+  ApprovedEndpoint,
   FallbackModel,
   FallbackModelView,
   IndexingTemperature,
@@ -60,9 +65,7 @@ export function SettingsPage() {
   const [temperatureError, setTemperatureError] = useState("")
   const [modelsError, setModelsError] = useState("")
   // Backup endpoints tried in order when the primary model fails.
-  const [fallbackMode, setFallbackMode] = useState<"config" | "dashboard">(
-    "config"
-  )
+  const [fallbackMode, setFallbackMode] = useState<BackupMode>("config")
   const [fallbacks, setFallbacks] = useState<FallbackModelView[]>([])
   const [configFallbacks, setConfigFallbacks] = useState<FallbackModelView[]>(
     []
@@ -72,6 +75,12 @@ export function SettingsPage() {
   >([])
   const [maxFallbacks, setMaxFallbacks] = useState(3)
   const [fallbacksError, setFallbacksError] = useState("")
+  const [approvedEndpoints, setApprovedEndpoints] = useState<
+    ApprovedEndpoint[]
+  >([])
+  // Bumped on every backup edit, so a refresh that returns after an edit
+  // does not overwrite it.
+  const fallbackEdits = useRef(0)
 
   const [effective, setEffective] = useState<{
     filter?: Record<string, number | boolean | string | string[]>
@@ -122,6 +131,7 @@ export function SettingsPage() {
         setConfigFallbacks(m.config_fallbacks ?? [])
         setFallbackStyleOptions(m.fallback_api_style_options ?? [])
         setMaxFallbacks(m.max_fallbacks ?? 3)
+        setApprovedEndpoints(m.approved_fallback_endpoints ?? [])
         const temperature = m.indexing_temperature
         setConfigTemperature(m.config_indexing_temperature)
         setTemperatureSource(m.indexing_temperature_source)
@@ -204,6 +214,7 @@ export function SettingsPage() {
     }
     setSavingModels(true)
     setModelsSaved(false)
+    const editsAtSave = fallbackEdits.current
     try {
       await api.saveModels(
         indexingModel,
@@ -217,12 +228,24 @@ export function SettingsPage() {
       if (httpBackend) {
         setTemperatureSource(temperature === null ? "config" : "dashboard")
       }
-      // Re-read so "is set on the server" reflects the saved key variables.
+      // Re-read only "is set on the server" for the saved key variables. A
+      // response that comes back after a later edit or save is dropped.
       api
         .getModels()
         .then((m) => {
-          setFallbacks(m.fallbacks ?? [])
-          setConfigFallbacks(m.config_fallbacks ?? [])
+          if (fallbackEdits.current !== editsAtSave) return
+          const keySet = new Map(
+            [...(m.fallbacks ?? []), ...(m.config_fallbacks ?? [])].map(
+              (f) => [f.api_key_env, f.key_set] as const
+            )
+          )
+          const withKeySet = (rows: FallbackModelView[]) =>
+            rows.map((r) => ({
+              ...r,
+              key_set: keySet.get(r.api_key_env) ?? r.key_set,
+            }))
+          setFallbacks(withKeySet)
+          setConfigFallbacks(withKeySet)
         })
         .catch(() => {})
       setModelsSaved(true)
@@ -732,144 +755,23 @@ export function SettingsPage() {
                 </p>
               </div>
             )}
-            <div className="space-y-3">
-              <label className="text-sm font-medium">Backup models</label>
-              <p className="text-xs text-muted-foreground">
-                When the primary model fails (outage, quota, bad key), Mira
-                tries these endpoints in order. Up to {maxFallbacks}. Each
-                backup reads its API key from an environment variable on the
-                server, for example{" "}
-                <code className="text-xs">MIRA_FALLBACK_1_KEY</code>. You never
-                enter the key itself here.
-              </p>
-              <Select
-                value={fallbackMode}
-                onValueChange={(v) =>
-                  setFallbackMode(v as "config" | "dashboard")
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="config">
-                    Use mira.yaml ({configFallbacks.length} configured)
-                  </SelectItem>
-                  <SelectItem value="dashboard">Set here</SelectItem>
-                </SelectContent>
-              </Select>
-              {(fallbackMode === "dashboard" ? fallbacks : configFallbacks).map(
-                (f, i) => {
-                  const editable = fallbackMode === "dashboard"
-                  const update = (patch: Partial<FallbackModelView>) =>
-                    setFallbacks((rows) =>
-                      rows.map((r, j) => (j === i ? { ...r, ...patch } : r))
-                    )
-                  return (
-                    <div
-                      key={i}
-                      className="space-y-2 rounded-md border p-3 text-sm"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-medium">Backup {i + 1}</span>
-                        {editable && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() =>
-                              setFallbacks((rows) =>
-                                rows.filter((_, j) => j !== i)
-                              )
-                            }
-                          >
-                            Remove
-                          </Button>
-                        )}
-                      </div>
-                      <Select
-                        value={f.api_style}
-                        disabled={!editable}
-                        onValueChange={(v) =>
-                          update({
-                            api_style: v as FallbackModelView["api_style"],
-                          })
-                        }
-                      >
-                        <SelectTrigger>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {fallbackStyleOptions.map((opt) => (
-                            <SelectItem key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <Input
-                        aria-label={`Backup ${i + 1} base URL`}
-                        placeholder="Base URL, e.g. https://api.anthropic.com"
-                        value={f.base_url}
-                        disabled={!editable}
-                        onChange={(e) => update({ base_url: e.target.value })}
-                      />
-                      <Input
-                        aria-label={`Backup ${i + 1} model`}
-                        placeholder="Model, e.g. claude-sonnet-5-5"
-                        value={f.model}
-                        disabled={!editable}
-                        onChange={(e) => update({ model: e.target.value })}
-                      />
-                      <Input
-                        aria-label={`Backup ${i + 1} key variable`}
-                        placeholder="Key variable, e.g. MIRA_FALLBACK_1_KEY"
-                        value={f.api_key_env}
-                        disabled={!editable}
-                        onChange={(e) =>
-                          update({
-                            api_key_env: e.target.value.toUpperCase(),
-                            key_set: false,
-                          })
-                        }
-                      />
-                      <p className="text-xs text-muted-foreground">
-                        {!f.api_key_env
-                          ? "No key variable. Mira sends the request without a key."
-                          : f.key_set
-                            ? `${f.api_key_env} is set on the server.`
-                            : `${f.api_key_env} is not set on the server, or not saved yet. Mira skips this backup until the variable is set.`}
-                      </p>
-                    </div>
-                  )
-                }
-              )}
-              {fallbackMode === "dashboard" &&
-                fallbacks.length < maxFallbacks && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      setFallbacks((rows) => [
-                        ...rows,
-                        {
-                          model: "",
-                          api_style: "chat",
-                          base_url: "",
-                          api_key_env: `MIRA_FALLBACK_${rows.length + 1}_KEY`,
-                          key_set: false,
-                        },
-                      ])
-                    }
-                  >
-                    Add backup model
-                  </Button>
-                )}
-              {fallbacksError && (
-                <p role="alert" className="text-sm text-destructive">
-                  {fallbacksError}
-                </p>
-              )}
-            </div>
+            <BackupModelsEditor
+              mode={fallbackMode}
+              onModeChange={(m) => {
+                fallbackEdits.current += 1
+                setFallbackMode(m)
+              }}
+              rows={fallbacks}
+              onRowsChange={(rows) => {
+                fallbackEdits.current += 1
+                setFallbacks(rows)
+              }}
+              configRows={configFallbacks}
+              styleOptions={fallbackStyleOptions}
+              max={maxFallbacks}
+              approved={approvedEndpoints}
+              error={fallbacksError}
+            />
             {!modelsLoaded && !modelsError && (
               <p role="status" className="text-sm text-muted-foreground">
                 Loading model settings…

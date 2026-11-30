@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+import os
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
-from mira.config import FallbackModelConfig, IndexingTemperature, LLMConfig
+from mira.config import _ENV_NAME_RE, FallbackModelConfig, IndexingTemperature, LLMConfig
 from mira.llm import registry
 
 logger = logging.getLogger(__name__)
@@ -72,17 +73,63 @@ FALLBACK_API_STYLES: list[dict[str, str]] = [
     {"value": "anthropic", "label": "Claude-compatible (Anthropic Messages API)"},
 ]
 _FALLBACKS: TypeAdapter[list[FallbackModelConfig]] = TypeAdapter(list[FallbackModelConfig])
-# Key variables an admin may name from the dashboard. The dashboard can send
-# a key to any https host, so it must not be able to name an unrelated secret
-# (the GitHub token, DATABASE_URL …): only `MIRA_FALLBACK_*`, names ending in
-# `API_KEY`, or the primary endpoint's own key variable. mira.yaml is
-# deployment-owned and is not limited this way.
-_DASHBOARD_KEY_ENV_RE = re.compile(r"^(MIRA_FALLBACK_[A-Z0-9_]+|[A-Z0-9_]*API_KEY)$")
+# Environment variable listing extra endpoints the dashboard may use as
+# backups: entries separated by commas or whitespace, each
+# `https://host[:port]=KEY_VARIABLE` (or a bare origin for a keyless one).
+FALLBACK_ENDPOINTS_ENV = "MIRA_FALLBACK_ENDPOINTS"
 
 
-def dashboard_key_env_allowed(name: str, config: LLMConfig) -> bool:
-    """Whether the dashboard may name ``name`` as a backup endpoint's key variable."""
-    return not name or name == config.api_key_env or bool(_DASHBOARD_KEY_ENV_RE.match(name))
+def endpoint_origin(url: str) -> str | None:
+    """``scheme://host[:port]``, lower-cased, default port dropped; None if unusable."""
+    try:
+        parsed = urlparse(url.strip())
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    default = 443 if parsed.scheme == "https" else 80
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")
+
+
+def approved_fallback_endpoints(config: LLMConfig) -> list[tuple[str, str]]:
+    """(origin, key variable) pairs the deployment approved for backups.
+
+    The dashboard is a web form, so it must not be able to aim a server-side
+    request (with a server-held key) at a host of its choosing: an internal
+    service, a cloud metadata address, or a host that would receive a key
+    meant for another provider. Only endpoints the deployment itself names are
+    allowed, each bound to the one key variable it was approved with: the
+    primary endpoint, the `llm.fallbacks` in mira.yaml, and the entries of
+    ``MIRA_FALLBACK_ENDPOINTS``.
+    """
+    pairs: list[tuple[str, str]] = []
+    for url, key in [
+        (config.base_url, config.api_key_env),
+        *((b.base_url, b.api_key_env) for b in config.fallbacks),
+    ]:
+        origin = endpoint_origin(url)
+        if origin:
+            pairs.append((origin, key))
+    raw = os.environ.get(FALLBACK_ENDPOINTS_ENV, "")
+    for entry in raw.replace(",", " ").split():
+        url, _, key = entry.partition("=")
+        origin = endpoint_origin(url)
+        key = key.strip()
+        if origin is None or (key and not _ENV_NAME_RE.match(key)):
+            logger.warning("Ignoring a malformed %s entry.", FALLBACK_ENDPOINTS_ENV)
+            continue
+        pairs.append((origin, key))
+    return list(dict.fromkeys(pairs))
+
+
+def fallback_approved(backup: FallbackModelConfig, approved: list[tuple[str, str]]) -> bool:
+    origin = endpoint_origin(backup.base_url)
+    return origin is not None and (origin, backup.api_key_env) in approved
 
 
 def resolve_fallbacks(
@@ -97,9 +144,13 @@ def resolve_fallbacks(
     if db_value:
         try:
             stored = _FALLBACKS.validate_json(db_value)
-            if all(dashboard_key_env_allowed(b.api_key_env, config) for b in stored):
+            approved = approved_fallback_endpoints(config)
+            if all(fallback_approved(b, approved) for b in stored):
                 return stored, "dashboard"
-            logger.warning("Saved backup models name a key variable the dashboard may not use.")
+            logger.warning(
+                "Saved backup models name an endpoint the deployment has not approved. "
+                "Using deployment config."
+            )
         except ValidationError:
             logger.warning(
                 "Invalid saved backup models. Using deployment config. "

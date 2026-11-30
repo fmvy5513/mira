@@ -9,7 +9,7 @@ import os
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +22,7 @@ from pydantic import (
 )
 from pydantic_core import InitErrorDetails
 
-from mira.config import FallbackModelConfig, IndexingTemperature
+from mira.config import IndexingTemperature
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase, RepoRecord
 from mira.index.relationships import RelationshipStore
@@ -418,6 +418,11 @@ class FallbackModelView(BaseModel):
     key_set: bool
 
 
+class ApprovedEndpointView(BaseModel):
+    origin: str
+    api_key_env: str
+
+
 class ModelsResponse(BaseModel):
     indexing_model: str
     indexing_temperature: IndexingTemperature
@@ -450,6 +455,8 @@ class ModelsResponse(BaseModel):
     config_fallbacks: list[FallbackModelView] = []
     fallback_api_style_options: list[ModelOption] = []
     max_fallbacks: int = 3
+    # Endpoints (origin + key variable) the deployment lets the dashboard use.
+    approved_fallback_endpoints: list[ApprovedEndpointView] = []
 
 
 class ModelsUpdate(BaseModel):
@@ -461,7 +468,9 @@ class ModelsUpdate(BaseModel):
     api_style: str = "chat"
     # Omitted by older clients (left unchanged); null clears the dashboard
     # override so mira.yaml's list applies; [] turns backups off.
-    fallbacks: list[FallbackModelConfig] | None = None
+    # Raw rows: the handler validates them so a refused URL (which may carry
+    # credentials) is never echoed back in a validation error.
+    fallbacks: list[dict[str, Any]] | None = None
 
     @field_validator("indexing_temperature", mode="wrap")
     @classmethod

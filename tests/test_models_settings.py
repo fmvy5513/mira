@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -292,6 +293,13 @@ class TestFallbackSettings:
         "api_key_env": "MIRA_FALLBACK_1_KEY",
     }
 
+    @pytest.fixture(autouse=True)
+    def _approved(self, monkeypatch):
+        monkeypatch.setenv(
+            "MIRA_FALLBACK_ENDPOINTS",
+            "https://api.anthropic.com=MIRA_FALLBACK_1_KEY, http://llm-gateway:4000",
+        )
+
     async def _put(self, app, payload):
         import httpx
 
@@ -340,18 +348,84 @@ class TestFallbackSettings:
         assert llm_config_for("review", LLMConfig()).fallbacks == []
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("env", ["DATABASE_URL", "GITHUB_TOKEN", "MIRA_SECRET"])
-    async def test_refuses_other_secrets_without_writes(
-        self, in_memory_db, no_catalog_fetch, models_http_app, env
+    @pytest.mark.parametrize(
+        "patch",
+        [
+            # A key approved for one host must not go to another.
+            {"api_key_env": "DATABASE_URL"},
+            {"api_key_env": "OPENROUTER_API_KEY"},
+            {"base_url": "https://evil.example.com"},
+            # Internal destinations the deployment did not approve.
+            {"base_url": "http://169.254.169.254/latest", "api_key_env": ""},
+            {"base_url": "http://10.0.0.5:8000/v1", "api_key_env": ""},
+            {"base_url": "http://localhost:6379", "api_key_env": ""},
+            # The approved gateway, but with a key it was not approved with.
+            {"base_url": "http://llm-gateway:4000", "api_key_env": "MIRA_FALLBACK_1_KEY"},
+        ],
+    )
+    async def test_refuses_unapproved_endpoints_without_writes(
+        self, in_memory_db, no_catalog_fetch, models_http_app, patch
     ):
         in_memory_db.set_setting("review_model", "original")
         response, _ = await self._put(
             models_http_app,
-            {"review_model": "changed", "fallbacks": [{**self._ONE, "api_key_env": env}]},
+            {"review_model": "changed", "fallbacks": [{**self._ONE, **patch}]},
         )
         assert response.status_code == 400
+        assert "MIRA_FALLBACK_ENDPOINTS" in response.text
         assert in_memory_db.get_setting("review_model") == "original"
         assert not in_memory_db.get_setting("fallback_models")
+
+    @pytest.mark.asyncio
+    async def test_accepts_approved_internal_gateway(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        gateway = {"model": "local", "base_url": "http://llm-gateway:4000/v1", "api_key_env": ""}
+        response, current = await self._put(models_http_app, {"fallbacks": [gateway]})
+        assert response.status_code == 200
+        assert current["fallbacks"][0]["base_url"] == "http://llm-gateway:4000/v1"
+
+    @pytest.mark.asyncio
+    async def test_userinfo_url_refused_without_echo(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        url = "https://user:s3cr3t@api.anthropic.com"
+        response, _ = await self._put(
+            models_http_app, {"fallbacks": [{**self._ONE, "base_url": url}]}
+        )
+        assert response.status_code in (400, 422)
+        assert "s3cr3t" not in response.text
+        assert not in_memory_db.get_setting("fallback_models")
+
+    def test_stored_unapproved_endpoint_falls_back_to_config(self, caplog):
+        from mira.dashboard.models_config import resolve_fallbacks
+
+        stored = json.dumps([{**self._ONE, "base_url": "http://169.254.169.254"}])
+        with caplog.at_level(logging.WARNING):
+            fallbacks, source = resolve_fallbacks(LLMConfig(), stored)
+        assert (fallbacks, source) == ([], "config")
+        assert "169.254" not in caplog.text
+
+    def test_mira_yaml_endpoints_are_approved(self, monkeypatch):
+        from mira.dashboard.models_config import approved_fallback_endpoints
+
+        monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS")
+        config = LLMConfig(
+            base_url="https://openrouter.ai/api/v1",
+            fallbacks=[
+                {"model": "m", "base_url": "https://GW.example.com:443/v1", "api_key_env": "K"}
+            ],
+        )
+        assert approved_fallback_endpoints(config) == [
+            ("https://openrouter.ai", "OPENROUTER_API_KEY"),
+            ("https://gw.example.com", "K"),
+        ]
+
+    def test_set_settings_is_all_or_nothing(self, in_memory_db):
+        in_memory_db.set_setting("review_model", "original")
+        with pytest.raises(sqlite3.Error):
+            in_memory_db.set_settings({"review_model": "changed", "api_style": None})
+        assert in_memory_db.get_setting("review_model") == "original"
 
     @pytest.mark.asyncio
     async def test_refuses_more_than_three(self, in_memory_db, no_catalog_fetch, models_http_app):

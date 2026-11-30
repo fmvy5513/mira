@@ -10,6 +10,7 @@ export type FallbackModel = {
 }
 
 export type FallbackModelView = FallbackModel & { key_set: boolean }
+export type ApprovedEndpoint = { origin: string; api_key_env: string }
 
 // Model selection, cost estimate, and admin review-config overrides.
 export const settingsApi = {
@@ -56,6 +57,7 @@ export const settingsApi = {
       config_fallbacks?: FallbackModelView[]
       fallback_api_style_options?: { value: string; label: string }[]
       max_fallbacks?: number
+      approved_fallback_endpoints?: ApprovedEndpoint[]
     }>("/api/settings/models"),
 
   saveModels: (
@@ -97,6 +99,9 @@ export const settingsApi = {
     }>("/api/admin/settings"),
 
   saveGlobalSettings: (
-    overrides: Record<string, Record<string, number | boolean | string | string[]>>
+    overrides: Record<
+      string,
+      Record<string, number | boolean | string | string[]>
+    >
   ) => putJson<{ ok: boolean }>("/api/admin/settings", { overrides }),
 }

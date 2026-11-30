@@ -247,8 +247,13 @@ llm:
 - An endpoint that fails is skipped for the rest of that review or indexing
   run. When every endpoint has failed, the next call tries them all again.
 - The dashboard's **Models → Backup models** setting overrides this list. It
-  never shows or stores a key, and it accepts only key variables named
-  `MIRA_FALLBACK_*` or `*API_KEY`.
+  never shows or stores a key. It can use only endpoints the deployment
+  approved, each with the one key variable it was approved with: the primary
+  endpoint, the entries above, and `MIRA_FALLBACK_ENDPOINTS`, for example
+  `MIRA_FALLBACK_ENDPOINTS=https://api.anthropic.com=MIRA_FALLBACK_1_KEY,http://llm-gateway:4000`
+  (an entry with no `=KEY` is keyless). This keeps a dashboard user from
+  pointing a server-side request, or a key, at a host of their choice.
+- A base URL may not contain a user name or password.
 - A repository's `.mira.yaml` cannot set `llm.fallbacks`.
 
 ## Development

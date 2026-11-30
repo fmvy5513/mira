@@ -24,7 +24,7 @@ from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm.base import _retriable, _strip_model_prefix
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
-from mira.llm.utils import _ensure_json_hint
+from mira.llm.utils import _ensure_json_hint, strip_code_fences, strip_think_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +289,21 @@ class AnthropicProvider:
                 "empty_response",
                 detail=f"protocol=anthropic stop_reason={data.get('stop_reason')}",
             )
+        if json_mode:
+            # The Messages API has no JSON mode, so the hint is only a request.
+            # Prose that is not JSON is a failed completion: the caller would
+            # otherwise get an answer it cannot parse and no backup is tried.
+            body = strip_think_blocks(strip_code_fences(text))
+            try:
+                json.loads(body)
+            except ValueError:
+                raise LLMError(
+                    "empty_response",
+                    detail=(
+                        "protocol=anthropic json_mode: response is not JSON "
+                        f"(stop_reason={data.get('stop_reason')})"
+                    ),
+                ) from None
         return text
 
     async def complete_with_tools(

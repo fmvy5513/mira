@@ -13,11 +13,17 @@ def create_llm(config: LLMConfig) -> LLMProviderProtocol:
     each backup endpoint in order when the primary fails.
     Returns an instance satisfying LLMProviderProtocol.
     """
-    primary = _create_single(config)
     if not config.fallbacks:
-        return primary
-    from mira.llm.fallback_chain import FallbackChainProvider, create_backup
+        return _create_single(config)
+    from mira.llm.fallback_chain import (
+        FallbackChainProvider,
+        build_or_unavailable,
+        create_backup,
+    )
 
+    # A primary that cannot even be built (missing key, missing SDK) must not
+    # stop the backups from being tried.
+    primary = build_or_unavailable(config, lambda: _create_single(config))
     return FallbackChainProvider(primary, [(b, create_backup(config, b)) for b in config.fallbacks])
 
 

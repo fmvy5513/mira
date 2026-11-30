@@ -188,6 +188,58 @@ async def test_structured_output_error_does_not_retire_endpoint():
     assert await chain.complete([]) == "p:ok"
 
 
+@pytest.mark.asyncio
+async def test_content_refusal_does_not_retire_endpoint():
+    blocked = LLMError("completion_blocked", protocol="chat")
+    p = _Fake("p", [blocked, "ok"])
+    b = _Fake("b", ["b-ok"])
+    chain = FallbackChainProvider(p, [(_backup("b"), b)])
+    assert await chain.complete([]) == "b:b-ok"
+    assert await chain.complete([]) == "p:ok"
+
+
+@pytest.mark.asyncio
+async def test_structured_error_kept_when_later_backup_has_no_key(monkeypatch):
+    monkeypatch.delenv("MIRA_FALLBACK_1_KEY", raising=False)
+    soe = StructuredOutputError("structured_output", model="p", tool="t", excerpt="prose")
+    p = _Fake("p", [soe])
+    chain = FallbackChainProvider(p, [(_backup("b", "MIRA_FALLBACK_1_KEY"), _Fake("b", []))])
+    with pytest.raises(StructuredOutputError):
+        await chain.complete_with_tools([], [])
+
+
+@pytest.mark.asyncio
+async def test_failover_log_carries_no_error_body(caplog):
+    import logging
+
+    p = _Fake("p", [LLMError("api_error", status=500, body="SECRET-DIFF-LINE")])
+    chain = FallbackChainProvider(p, [(_backup("b"), _Fake("b", ["ok"]))])
+    with caplog.at_level(logging.WARNING):
+        assert await chain.complete([]) == "b:ok"
+    assert "SECRET-DIFF-LINE" not in caplog.text
+    assert "LLMError(api_error)" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_primary_that_cannot_be_built_still_tries_backups(monkeypatch):
+    import mira.llm as llm_pkg
+    from mira.llm.fallback_chain import UnavailableProvider
+
+    def broken(config):
+        raise RuntimeError("boto3 missing")
+
+    monkeypatch.setattr(llm_pkg, "_create_single", broken)
+    chain = create_llm(
+        LLMConfig(model="p", fallbacks=[{"model": "b", "base_url": "https://b.example.com"}])
+    )
+    assert isinstance(chain.primary, UnavailableProvider)
+    backup = _Fake("b", ["ok"])
+    chain._entries[1] = (chain._entries[1][0], chain._entries[1][1], backup)
+    assert await chain.complete([]) == "b:ok"
+    with pytest.raises(RuntimeError):
+        create_llm(LLMConfig(model="p"))
+
+
 def test_getattr_delegates_to_primary():
     p = _Fake("p", [])
     chain = FallbackChainProvider(p, [])
@@ -398,3 +450,33 @@ async def test_anthropic_unset_key_env_refuses(anthropic, monkeypatch):
     with pytest.raises(LLMError):
         await provider.complete([{"role": "user", "content": "q"}])
     assert requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ['{"ok": 1}', 'Sure:\n```json\n{"ok": 1}\n```'])
+async def test_anthropic_json_mode_accepts_json(anthropic, text):
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
+    assert await provider.complete([{"role": "user", "content": "q"}]) == text
+
+
+@pytest.mark.asyncio
+async def test_anthropic_json_mode_refuses_prose(anthropic):
+    provider, _ = anthropic([(200, _msg([{"type": "text", "text": "I cannot do that."}]))])
+    with pytest.raises(LLMError) as err:
+        await provider.complete([{"role": "user", "content": "q"}])
+    assert err.value.code == "empty_response"
+
+
+class TestEndpointUrl:
+    @pytest.mark.parametrize("url", ["http://[2606:4700::1]:8080"])
+    def test_public_ipv6_needs_https(self, url):
+        with pytest.raises(ValidationError):
+            FallbackModelConfig(model="m", base_url=url)
+
+    def test_local_ipv6_http_ok(self):
+        assert FallbackModelConfig(model="m", base_url="http://[::1]:8000").base_url
+
+    def test_userinfo_refused_without_echo(self):
+        with pytest.raises(ValidationError) as err:
+            FallbackModelConfig(model="m", base_url="https://u:topsecret@x.example.com")
+        assert "topsecret" not in str(err.value)
