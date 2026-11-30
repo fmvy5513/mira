@@ -590,9 +590,26 @@ def test_fenced_json_repair_cases_stay_inside_the_fence():
     # A JSON line after the closing fence is never taken for the block.
     later = "```json" + nl + "not json" + nl + "```" + nl + '{"files": []}'
     assert strip_code_fences(later) == "not json"
+    # A one-line repairable reply does not absorb a later fenced example.
+    nxt = "```json " + body + "```" + nl + "Example:" + nl + "```python" + nl + "x = 1" + nl + "```"
+    assert strip_code_fences(nxt) == body
+    assert _parse_summarize_response(nxt)[0]["summary"] == "Uses " + bs + "App."
     # Deep nesting does not crash the fence scan.
     deep = "```json" + nl + "[" * 100000 + nl + "```"
     assert strip_code_fences(deep) == "[" * 100000
+
+
+def test_deeply_nested_replies_fail_as_bad_json():
+    import pytest as _pytest
+
+    from mira.index.indexer import _load_reply_json, _parse_summarize_response
+    from mira.llm.utils import strict_json_payload
+
+    deep = "[" * 100000 + "]" * 100000
+    assert strict_json_payload(deep) is None
+    assert _parse_summarize_response(deep) == []
+    with _pytest.raises(ValueError):
+        _load_reply_json(deep)
 
 
 def test_strip_code_fences_is_linear_on_unclosed_fences():

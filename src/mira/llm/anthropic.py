@@ -433,12 +433,12 @@ def _usable_json(body: str) -> bool | str | None:
     try:
         json.loads(body)
         return True
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     for candidate in (body, _escape_lone_backslashes(body)):
         try:
             parsed = json.loads(candidate, strict=False)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         return json.dumps(parsed, ensure_ascii=False)
     return None

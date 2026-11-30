@@ -16,7 +16,7 @@ _LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>.*?</think(?:ing)?>)+", re.DOTAL
 def _is_strict_json(text: str) -> bool:
     try:
         json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return True
 
@@ -118,7 +118,7 @@ def strip_think_blocks(text: str | None) -> str:
         idx = next(i for i, c in enumerate(result) if c in "{[")
         obj, _ = json.JSONDecoder().raw_decode(result[idx:])
         return json.dumps(obj)
-    except (StopIteration, json.JSONDecodeError):
+    except (StopIteration, json.JSONDecodeError, RecursionError):
         return result
 
 
@@ -163,8 +163,9 @@ def _fenced_body(text: str, start: int) -> str | None:
     one). Within it, the JSON itself decides where it ends: a value decoded
     at the block start, or at the first line that opens an object or array
     (after a prose preamble), ends the block when a fence or the block end
-    follows it. Undecodable JSON (it may need repair) ends at that fence
-    line, or else at the last fence on the opening line. Linear in the text.
+    follows it. Undecodable JSON (it may need repair) ends at the last fence
+    on the opening line when content precedes it there, else at that fence
+    line. Linear in the text.
     """
     limit = _fence_line_start(text, start)
     block_end = len(text) if limit is None else limit
@@ -178,12 +179,16 @@ def _fenced_body(text: str, start: int) -> str | None:
         after = text[end:block_end].lstrip(" \t\r\n")
         if after.startswith("```") or not after:
             return text[begin:end]
-    if limit is not None:
-        return _skip_prose_preamble(text[start:limit].strip())
+    # A one-line block (content and a fence on the opening line) ends there,
+    # so a later fenced example is never absorbed into it.
     eol = text.find("\n", start)
     first_line = text[start:] if eol == -1 else text[start:eol]
     inline_close = first_line.rfind("```")
-    return first_line[:inline_close].strip() if inline_close != -1 else None
+    if inline_close != -1 and first_line[:inline_close].strip():
+        return first_line[:inline_close].strip()
+    if limit is not None:
+        return _skip_prose_preamble(text[start:limit].strip())
+    return None
 
 
 def _json_starts(text: str, start: int, end: int) -> list[int]:

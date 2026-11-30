@@ -216,7 +216,10 @@ def _load_reply_json(raw: str) -> Any:
     try:
         return _strict_reply_json(raw)
     except (ValueError, TypeError):
-        return json.loads(strip_think_blocks(reply_json_body(raw, _strip_code_fences)))
+        try:
+            return json.loads(strip_think_blocks(reply_json_body(raw, _strip_code_fences)))
+        except RecursionError as exc:
+            raise ValueError("reply JSON is nested too deeply") from exc
 
 
 def _parse_summarize_response(raw: str) -> list[dict[str, Any]]:
@@ -238,7 +241,7 @@ def _parse_summarize_response(raw: str) -> list[dict[str, Any]]:
                 try:
                     data = json.loads(candidate, strict=False)
                     break
-                except (json.JSONDecodeError, TypeError):
+                except (json.JSONDecodeError, TypeError, RecursionError):
                     continue
             if data is not None:
                 break
