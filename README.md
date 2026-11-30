@@ -222,6 +222,35 @@ llm:
   indexing_temperature: omit
 ```
 
+### Backup models
+
+When the primary model fails (an outage, an exhausted quota, a revoked key),
+Mira can try up to three backup endpoints in order. Each backup is a whole
+endpoint of its own: an OpenAI-compatible Chat Completions or Responses API,
+or a Claude-compatible Anthropic Messages API.
+
+```yaml
+llm:
+  fallbacks:
+    - api_style: anthropic          # chat | responses | anthropic
+      base_url: https://api.anthropic.com
+      model: claude-sonnet-5-5
+      api_key_env: MIRA_FALLBACK_1_KEY
+    - api_style: chat
+      base_url: https://openrouter.ai/api/v1
+      model: openai/gpt-5.1
+      api_key_env: MIRA_FALLBACK_2_KEY
+```
+
+- Each backup reads its key from the environment variable it names. A backup
+  whose variable is not set is skipped; Mira never sends it another key.
+- An endpoint that fails is skipped for the rest of that review or indexing
+  run. When every endpoint has failed, the next call tries them all again.
+- The dashboard's **Models → Backup models** setting overrides this list. It
+  never shows or stores a key, and it accepts only key variables named
+  `MIRA_FALLBACK_*` or `*API_KEY`.
+- A repository's `.mira.yaml` cannot set `llm.fallbacks`.
+
 ## Development
 
 ```bash

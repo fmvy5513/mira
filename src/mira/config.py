@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
@@ -38,9 +39,71 @@ def _is_local_host(host: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
+# How many backup endpoints `llm.fallbacks` may list.
+MAX_LLM_FALLBACKS = 3
+# Wire protocols a backup endpoint can speak.
+FALLBACK_API_STYLES = ("chat", "responses", "anthropic")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+
+def _check_endpoint_url(v: str, field: str) -> str:
+    parsed = urlparse(v)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"{field} must be an http(s) URL, got {v!r}")
+    if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
+        raise ValueError(
+            f"{field} {v!r} uses plain http to a public host — use https "
+            "(http is allowed only for localhost, private IPs, and dotless "
+            "hostnames like docker-compose services)"
+        )
+    return v
+
+
+class FallbackModelConfig(BaseModel):
+    """One backup endpoint, tried in order when the primary call fails.
+
+    ``api_style`` picks the wire protocol: ``chat`` (OpenAI Chat
+    Completions), ``responses`` (OpenAI Responses API) or ``anthropic``
+    (Anthropic Messages API, also served by Claude-compatible gateways).
+    ``api_key_env`` names the environment variable holding the key; the key
+    itself is never stored in config or the dashboard database. Set it to
+    "" for an endpoint that needs no auth.
+    """
+
+    model: str = Field(min_length=1, max_length=200)
+    api_style: Literal["chat", "responses", "anthropic"] = "chat"
+    base_url: str
+    api_key_env: str = ""
+
+    @field_validator("model")
+    @classmethod
+    def _strip_model(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("fallback model must not be empty")
+        return v
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        return _check_endpoint_url(v.strip(), "llm.fallbacks[].base_url")
+
+    @field_validator("api_key_env")
+    @classmethod
+    def _validate_key_env(cls, v: str) -> str:
+        v = v.strip()
+        if v and not _ENV_NAME_RE.match(v):
+            raise ValueError(f"api_key_env {v!r} is not a valid environment variable name")
+        return v
+
+
 class LLMConfig(BaseModel):
     model: str = "anthropic/claude-sonnet-4-6"
     fallback_model: str | None = None
+    # Up to MAX_LLM_FALLBACKS backup endpoints, each with its own protocol,
+    # URL, key and model. When a call to the primary endpoint fails (after
+    # its own retries and `fallback_model`), they are tried in order.
+    fallbacks: list[FallbackModelConfig] = Field(default_factory=list, max_length=MAX_LLM_FALLBACKS)
     # Optional per-purpose overrides. Fall back to `model` if not set.
     indexing_model: str | None = None
     review_model: str | None = None
@@ -101,16 +164,7 @@ class LLMConfig(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _validate_base_url(cls, v: str) -> str:
-        parsed = urlparse(v)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"llm.base_url must be an http(s) URL, got {v!r}")
-        if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
-            raise ValueError(
-                f"llm.base_url {v!r} uses plain http to a public host — use https "
-                "(http is allowed only for localhost, private IPs, and dotless "
-                "hostnames like docker-compose services)"
-            )
-        return v
+        return _check_endpoint_url(v, "llm.base_url")
 
 
 class FilterConfig(BaseModel):
@@ -453,6 +507,9 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "codex_home",
         "codex_sandbox",
         "codex_timeout_seconds",
+        # Backup endpoints carry URLs and key env names: a repository must
+        # not be able to point the deployment's keys at its own host.
+        "fallbacks",
     }
 )
 

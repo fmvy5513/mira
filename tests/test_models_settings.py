@@ -282,3 +282,93 @@ class TestGetModelsSource:
         assert resp.indexing_source == "config"
         assert resp.review_model == resp.config_review_model
         assert resp.backend == "openrouter"
+
+
+class TestFallbackSettings:
+    _ONE = {
+        "model": "claude-x",
+        "api_style": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "api_key_env": "MIRA_FALLBACK_1_KEY",
+    }
+
+    async def _put(self, app, payload):
+        import httpx
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test.invalid",
+        ) as client:
+            response = await client.put(
+                "/api/settings/models",
+                json={"indexing_model": "", "review_model": "", **payload},
+            )
+            current = (await client.get("/api/settings/models")).json()
+        return response, current
+
+    @pytest.mark.asyncio
+    async def test_save_and_read_back_without_key_value(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch
+    ):
+        monkeypatch.setenv("MIRA_FALLBACK_1_KEY", "secret-value")
+        response, current = await self._put(models_http_app, {"fallbacks": [self._ONE]})
+        assert response.status_code == 200
+        assert current["fallbacks_source"] == "dashboard"
+        assert current["fallbacks"] == [{**self._ONE, "key_set": True}]
+        assert "secret-value" not in json.dumps(current)
+        assert current["max_fallbacks"] == 3
+        resolved = llm_config_for("review", LLMConfig())
+        assert [b.model for b in resolved.fallbacks] == ["claude-x"]
+
+    @pytest.mark.asyncio
+    async def test_omitted_leaves_unchanged_null_clears(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        await self._put(models_http_app, {"fallbacks": [self._ONE]})
+        _, current = await self._put(models_http_app, {})
+        assert current["fallbacks_source"] == "dashboard"
+        _, current = await self._put(models_http_app, {"fallbacks": None})
+        assert current["fallbacks_source"] == "config"
+        assert current["fallbacks"] == []
+
+    @pytest.mark.asyncio
+    async def test_empty_list_turns_backups_off(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        _, current = await self._put(models_http_app, {"fallbacks": []})
+        assert current["fallbacks_source"] == "dashboard"
+        assert llm_config_for("review", LLMConfig()).fallbacks == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("env", ["DATABASE_URL", "GITHUB_TOKEN", "MIRA_SECRET"])
+    async def test_refuses_other_secrets_without_writes(
+        self, in_memory_db, no_catalog_fetch, models_http_app, env
+    ):
+        in_memory_db.set_setting("review_model", "original")
+        response, _ = await self._put(
+            models_http_app,
+            {"review_model": "changed", "fallbacks": [{**self._ONE, "api_key_env": env}]},
+        )
+        assert response.status_code == 400
+        assert in_memory_db.get_setting("review_model") == "original"
+        assert not in_memory_db.get_setting("fallback_models")
+
+    @pytest.mark.asyncio
+    async def test_refuses_more_than_three(self, in_memory_db, no_catalog_fetch, models_http_app):
+        response, _ = await self._put(models_http_app, {"fallbacks": [self._ONE] * 4})
+        assert response.status_code == 400
+        assert not in_memory_db.get_setting("fallback_models")
+
+    def test_stored_disallowed_key_falls_back_to_config(self, caplog):
+        from mira.dashboard.models_config import resolve_fallbacks
+
+        stored = json.dumps([{**self._ONE, "api_key_env": "DATABASE_URL"}])
+        with caplog.at_level(logging.WARNING):
+            fallbacks, source = resolve_fallbacks(LLMConfig(), stored)
+        assert (fallbacks, source) == ([], "config")
+        assert "DATABASE_URL" not in caplog.text
+
+    def test_stored_invalid_json_falls_back(self):
+        from mira.dashboard.models_config import resolve_fallbacks
+
+        assert resolve_fallbacks(LLMConfig(), "not json") == ([], "config")

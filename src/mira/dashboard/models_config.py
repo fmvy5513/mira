@@ -7,12 +7,14 @@ model there; this file picks it up automatically.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from mira.config import IndexingTemperature, LLMConfig
+from mira.config import FallbackModelConfig, IndexingTemperature, LLMConfig
 from mira.llm import registry
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,53 @@ API_STYLES: list[dict[str, str]] = [
     {"value": "responses", "label": "Responses API"},
 ]
 API_STYLE_VALUES = {m["value"] for m in API_STYLES}
+
+
+# Backup-model protocols offered on the Models page.
+FALLBACK_API_STYLES: list[dict[str, str]] = [
+    {"value": "chat", "label": "OpenAI-compatible (Chat Completions)"},
+    {"value": "responses", "label": "OpenAI-compatible (Responses API)"},
+    {"value": "anthropic", "label": "Claude-compatible (Anthropic Messages API)"},
+]
+_FALLBACKS: TypeAdapter[list[FallbackModelConfig]] = TypeAdapter(list[FallbackModelConfig])
+# Key variables an admin may name from the dashboard. The dashboard can send
+# a key to any https host, so it must not be able to name an unrelated secret
+# (the GitHub token, DATABASE_URL …): only `MIRA_FALLBACK_*`, names ending in
+# `API_KEY`, or the primary endpoint's own key variable. mira.yaml is
+# deployment-owned and is not limited this way.
+_DASHBOARD_KEY_ENV_RE = re.compile(r"^(MIRA_FALLBACK_[A-Z0-9_]+|[A-Z0-9_]*API_KEY)$")
+
+
+def dashboard_key_env_allowed(name: str, config: LLMConfig) -> bool:
+    """Whether the dashboard may name ``name`` as a backup endpoint's key variable."""
+    return not name or name == config.api_key_env or bool(_DASHBOARD_KEY_ENV_RE.match(name))
+
+
+def resolve_fallbacks(
+    config: LLMConfig, db_value: str | None = None
+) -> tuple[list[FallbackModelConfig], Literal["dashboard", "config"]]:
+    """Resolve the backup endpoints: DB → mira.yaml → none.
+
+    A stored list (also an empty one, which turns backups off) is the admin's
+    override; "" means "use mira.yaml". A stored value that no longer
+    validates falls back to the config and says so in the log.
+    """
+    if db_value:
+        try:
+            stored = _FALLBACKS.validate_json(db_value)
+            if all(dashboard_key_env_allowed(b.api_key_env, config) for b in stored):
+                return stored, "dashboard"
+            logger.warning("Saved backup models name a key variable the dashboard may not use.")
+        except ValidationError:
+            logger.warning(
+                "Invalid saved backup models. Using deployment config. "
+                "Save the backup list again in Models settings."
+            )
+    return list(config.fallbacks), "config"
+
+
+def dump_fallbacks(fallbacks: list[FallbackModelConfig]) -> str:
+    return json.dumps([b.model_dump() for b in fallbacks])
 
 
 def resolve_api_style(config: LLMConfig, db_value: str | None = None) -> str:
@@ -175,6 +224,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
     db_review: str | None = None
     db_style: str | None = None
     db_temperature: str | None = None
+    db_fallbacks: str | None = None
     if use_dashboard:
         try:
             from mira.dashboard.api import _app_db
@@ -191,12 +241,14 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
                     db_thinking = _app_db.get_setting("review_thinking_mode")
                     db_review = _app_db.get_setting("review_model")
                 db_style = _app_db.get_setting("api_style")
+                db_fallbacks = _app_db.get_setting("fallback_models")
         except Exception:
             pass  # DB not available — resolve from config fields alone
 
     # Thinking mode only applies to reviews; other purposes leave it off.
     thinking_mode: str | None = None
     resolved_style = resolve_api_style(base, db_style)
+    fallbacks = resolve_fallbacks(base, db_fallbacks)[0]
     if purpose == "indexing":
         resolved = get_indexing_model(base, db_model)
         config_model = base.indexing_model
@@ -209,7 +261,13 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
         config_model = base.review_model
         thinking_mode = get_review_thinking_mode(base, db_thinking)
     else:
-        return base.model_copy(update={"reasoning_effort": None, "api_style": resolved_style})
+        return base.model_copy(
+            update={
+                "reasoning_effort": None,
+                "api_style": resolved_style,
+                "fallbacks": fallbacks,
+            }
+        )
 
     source = "dashboard setting" if db_model else ("mira.yaml" if config_model else "default")
     logger.info("%s model: %s (source: %s)", purpose.capitalize(), resolved, source)
@@ -218,6 +276,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
             "model": resolved,
             "reasoning_effort": thinking_mode,
             "api_style": resolved_style,
+            "fallbacks": fallbacks,
             "indexing_temperature": (
                 resolve_indexing_temperature(base, db_temperature)[0]
                 if purpose == "indexing"
