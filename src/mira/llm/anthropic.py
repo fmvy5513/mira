@@ -298,13 +298,15 @@ class AnthropicProvider:
             # The Messages API has no JSON mode, so the hint is only a request.
             # Prose that is not JSON is a failed completion: the caller would
             # otherwise get an answer it cannot parse and no backup is tried.
-            # Already strict JSON: return it untouched, since the cleanup
-            # below also strips tags inside string values.
-            try:
-                json.loads(text)
-                return text
-            except ValueError:
-                pass
+            # Strict JSON as sent, or inside a code fence: return it before
+            # any reasoning cleanup, which would also strip tags inside
+            # string values.
+            for candidate in (text, strip_code_fences(text)):
+                try:
+                    json.loads(candidate)
+                    return candidate
+                except ValueError:
+                    continue
             body = strip_think_blocks(strip_code_fences(text))
             usable = _usable_json(body)
             if usable is None:

@@ -473,10 +473,12 @@ async def test_anthropic_json_mode_keeps_repairable_summary(anthropic):
 
 
 @pytest.mark.asyncio
-async def test_anthropic_json_mode_keeps_strict_json_untouched(anthropic):
-    text = '{"existing_code": "<think>x</think>"}'
+@pytest.mark.parametrize("fenced", [False, True])
+async def test_anthropic_json_mode_keeps_strict_json_untouched(anthropic, fenced):
+    body = '{"existing_code": "<think>x</think>"}'
+    text = f"Result:\n```json\n{body}\n```" if fenced else body
     provider, _ = anthropic([(200, _msg([{"type": "text", "text": text}]))])
-    assert await provider.complete([{"role": "user", "content": "q"}]) == text
+    assert await provider.complete([{"role": "user", "content": "q"}]) == body
 
 
 @pytest.mark.asyncio
@@ -571,9 +573,10 @@ class TestEndpointUrl:
 
         path = tmp_path / "mira.yaml"
         path.write_text("llm:\n  base_url: http://llm-gateway:4000/v1\n", encoding="utf-8")
-        monkeypatch.setattr(mira_config, "_global_defaults", {"llm": {"provider": "openai"}})
-        with pytest.raises(ConfigError):
-            load_config(path, use_dashboard=False)
+        for not_routed in ("openai", provider.capitalize()):
+            monkeypatch.setattr(mira_config, "_global_defaults", {"llm": {"provider": not_routed}})
+            with pytest.raises(ConfigError):
+                load_config(path, use_dashboard=False)
         monkeypatch.setattr(mira_config, "_global_defaults", {"llm": {"provider": provider}})
         load_config(path, use_dashboard=False)
 

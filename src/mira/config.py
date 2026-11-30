@@ -561,7 +561,8 @@ def _trusted_destination() -> bool:
         return False
     if llm.get("base_url") not in (None, ""):
         return True
-    return str(llm.get("provider") or "").strip().lower() in _SELF_ROUTED_PROVIDERS
+    # Exact match, as the LLM factory routes: "Bedrock" is the default client.
+    return str(llm.get("provider") or "") in _SELF_ROUTED_PROVIDERS
 
 
 def _names_provider(llm: dict[str, Any]) -> bool:
