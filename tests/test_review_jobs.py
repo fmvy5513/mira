@@ -176,6 +176,12 @@ class FakeProvider:
         return self.listed
 
 
+@pytest.fixture(autouse=True)
+def _no_deploy_grace(monkeypatch):
+    # Rows in these tests are left by "a dead process" that is gone at once.
+    monkeypatch.setattr(review_jobs, "TAKEOVER_GRACE_SECONDS", 0.0)
+
+
 @pytest.fixture
 def app_auth():
     auth = MagicMock()
@@ -928,9 +934,9 @@ class TestReviewRound5:
         await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
         )
-        assert provider.cutoffs and all(
-            c is not None and c <= review_jobs.PROCESS_STARTED for c in provider.cutoffs
-        )
+        # Cancelled: runs before the process; looked at: its own second.
+        assert provider.cutoffs[0] <= review_jobs.PROCESS_STARTED
+        assert provider.cutoffs[1] == provider.cutoffs[0] + 1
 
     async def test_resumed_job_keeps_its_pending_check_cleanup(self, db, app_auth, monkeypatch):
         jid = _job(db)
@@ -1009,3 +1015,69 @@ def test_check_runs_in_the_cutoff_second_are_left_alone():
     cutoff = _epoch("2026-12-02T00:00:00Z") + 0.5
     assert _epoch("2026-12-02T00:00:00Z") + 1 > cutoff  # same second: kept
     assert _epoch("2026-12-01T23:59:59Z") + 1 <= cutoff  # earlier second: cancelled
+
+
+def test_legacy_marker_is_moved_once(tmp_path):
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / "x.db")
+    conn.executescript(review_jobs._SQLITE_DDL)
+    conn.execute("ALTER TABLE review_jobs ADD COLUMN check_open INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "INSERT INTO review_jobs (owner, repo, pr_number, head_sha, status, updated_at, "
+        "check_open) VALUES ('o','r',1,'a','abandoned',123.0,1)"
+    )
+    conn.commit()
+
+    class Db:
+        _sqlite_conn = conn
+
+    review_jobs._ensure(Db())
+    review_jobs.mark_check_open(Db(), 1, 0.0)  # cleanup succeeded
+    review_jobs._ensure(Db())  # a later startup
+    assert conn.execute("SELECT check_open_before FROM review_jobs").fetchone()[0] == 0
+
+
+class TestReviewRound7:
+    async def test_recovery_waits_for_the_deploy_grace_before_touching_running_rows(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        monkeypatch.setattr(review_jobs, "PROCESS_STARTED", time.time())
+        monkeypatch.setattr(review_jobs, "TAKEOVER_GRACE_SECONDS", 30)
+        slept = []
+
+        async def fake_sleep(seconds):
+            slept.append(seconds)
+            review_jobs.set_status(db, jid, review_jobs.DONE)  # the old worker finished
+
+        monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        assert slept and slept[0] > 0
+        handler.assert_not_awaited()
+        assert provider.finished == []
+
+    async def test_a_check_in_the_cutoff_second_keeps_the_cleanup_open(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+
+        class SameSecond(FakeProvider):
+            async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
+                # Nothing strictly before the cutoff; one run in its second.
+                return [] if started_before == cutoff[0] else [101]
+
+        cutoff = [min(time.time(), review_jobs.PROCESS_STARTED)]
+        provider = SameSecond(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert provider.finished == []  # not cancelled: it may be live
+        assert review_jobs.get_job(db, jid).check_open_before > 0  # but not forgotten

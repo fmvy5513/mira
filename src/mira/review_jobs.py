@@ -59,9 +59,10 @@ _ADD_SENDER = "ALTER TABLE review_jobs ADD COLUMN sender TEXT NOT NULL DEFAULT '
 _ADD_CHECK_OPEN = (
     "ALTER TABLE review_jobs ADD COLUMN check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0"
 )
-# Copies an earlier build's 0/1 marker into the cutoff column.
+# Moves an earlier build's 0/1 marker into the cutoff column, once: the old
+# marker is cleared so a later cleanup is not undone on the next startup.
 _COPY_OLD_CHECK_OPEN = (
-    "UPDATE review_jobs SET check_open_before=updated_at "
+    "UPDATE review_jobs SET check_open_before=updated_at, check_open=0 "
     "WHERE check_open=1 AND check_open_before=0"
 )
 # When this process started: a ``running`` row claimed before it was left by
@@ -150,9 +151,10 @@ def _ensure(db: Any) -> None:
                     cur.execute(stmt)
             cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
+            # The table the unqualified name resolves to, not any schema's.
             cur.execute(
-                "SELECT 1 FROM information_schema.columns "
-                "WHERE table_name='review_jobs' AND column_name='check_open'"
+                "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
+                "AND attname='check_open' AND NOT attisdropped"
             )
             if cur.fetchone():
                 cur.execute(_COPY_OLD_CHECK_OPEN)

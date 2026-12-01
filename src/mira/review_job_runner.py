@@ -111,6 +111,13 @@ async def _close_checks(
         run_ids = await provider.list_in_progress_check_runs(
             job.owner, job.repo, job.head_sha, started_before
         )
+        # A check started in the cutoff's own second is left alone (it may be
+        # a live review's), but it may also be stale: report the cleanup as
+        # incomplete so a later startup looks at it again.
+        same_second = await provider.list_in_progress_check_runs(
+            job.owner, job.repo, job.head_sha, started_before + 1
+        )
+        ambiguous = len(same_second) > len(run_ids)
     except Exception as exc:  # noqa: BLE001 - best effort
         logger.warning(
             "Could not list check runs for %s/%s#%s: %s",
@@ -132,7 +139,7 @@ async def _close_checks(
         head_sha=job.head_sha,
     )
     closed = 0
-    complete = True
+    complete = not ambiguous
     for run_id in run_ids:
         try:
             await provider.finish_check_run(
@@ -195,6 +202,16 @@ async def recover_interrupted_jobs(
     await _retry_open_checks(app_auth, bot_name, db, stats)
     try:
         jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
+        wait = review_jobs.PROCESS_STARTED + review_jobs.TAKEOVER_GRACE_SECONDS - time.time()
+        if wait > 0 and any(j.status == review_jobs.RUNNING for j in jobs):
+            # During a deploy the previous container may still be finishing
+            # these reviews: wait as a redelivery would (claim_job).
+            await asyncio.sleep(wait)
+            jobs = [
+                j
+                for j in review_jobs.list_active(db)
+                if j.created_at <= started and j.updated_at <= started
+            ]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
         return stats
@@ -326,6 +343,10 @@ async def recover_interrupted_jobs(
     return stats
 
 
+# After this long, an in-progress check from a cutoff's own second is stale.
+_AMBIGUOUS_CHECK_SECONDS = 6 * 3600
+
+
 async def _retry_open_checks(
     app_auth: Any, bot_name: str, db: Any, stats: dict[str, int]
 ) -> None:
@@ -338,9 +359,13 @@ async def _retry_open_checks(
     for job in jobs:
         try:
             # Only the checks the dead process left; a fresh review of the
-            # same head may have its own in progress.
+            # same head may have its own in progress. Long after the cutoff, a
+            # check from its own second can no longer be a live review's.
+            cutoff = job.check_open_before
+            if time.time() - cutoff > _AMBIGUOUS_CHECK_SECONDS:
+                cutoff += 1
             closed, complete = await _close_checks(
-                _provider(app_auth, job.installation_id), job, bot_name, job.check_open_before
+                _provider(app_auth, job.installation_id), job, bot_name, cutoff
             )
             stats["checks_closed"] += closed
             if complete:
