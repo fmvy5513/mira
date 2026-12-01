@@ -640,6 +640,7 @@ async def test_fallback(body: BackupTestRequest, request: Request) -> dict:
         "message": result.message,
         "latency_ms": result.latency_ms,
         "http_status": result.http_status,
+        "detail": result.detail,
     }
 
 

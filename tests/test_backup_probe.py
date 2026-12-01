@@ -216,6 +216,7 @@ class TestEndpoint:
             "message": MESSAGES["auth"],
             "latency_ms": body["latency_ms"],
             "http_status": 401,
+            "detail": None,
         }
         assert _KEY not in response.text
 

@@ -55,6 +55,8 @@ class ProbeResult:
     message: str
     latency_ms: int
     http_status: int | None = None
+    # The field the endpoint named in its error (``param: temperature``).
+    detail: str | None = None
 
 
 def _chain(exc: BaseException) -> list[BaseException]:
@@ -101,6 +103,15 @@ def classify(exc: BaseException) -> tuple[str, int | None]:
     return "failed", None
 
 
+def api_detail(exc: BaseException) -> str | None:
+    """The safe field name an API error carried, if any (never its text)."""
+    for e in _chain(exc):
+        detail = getattr(e, "api_detail", None)
+        if isinstance(detail, str) and detail:
+            return detail
+    return None
+
+
 def probe_token(source: str, fallbacks: list[FallbackModelConfig], rev: str) -> str:
     """Names the backup list in effect: its source, order, endpoints and the
     database save revision. Never key material."""
@@ -126,13 +137,14 @@ async def probe_backup(base: LLMConfig, backup: FallbackModelConfig) -> ProbeRes
 
     started = time.monotonic()
 
-    def done(result: str, status: int | None = None) -> ProbeResult:
+    def done(result: str, status: int | None = None, detail: str | None = None) -> ProbeResult:
         return ProbeResult(
             ok=result == "ok",
             result=result,
             message=MESSAGES[result],
             latency_ms=int((time.monotonic() - started) * 1000),
             http_status=status,
+            detail=detail,
         )
 
     # The same rule as the review chain: a backup named by a server variable
@@ -152,5 +164,20 @@ async def probe_backup(base: LLMConfig, backup: FallbackModelConfig) -> ProbeRes
             timeout=PROBE_DEADLINE_SECONDS,
         )
     except Exception as exc:
-        return done(*classify(exc))
+        return done(*classify(exc), detail=_without_key(api_detail(exc), backup))
     return done("ok")
+
+
+def _without_key(detail: str | None, backup: FallbackModelConfig) -> str | None:
+    """Drop a detail that repeats any part of the key the probe sent."""
+    key = (
+        backup.api_key.get_secret_value()
+        if backup.api_key is not None
+        else (os.environ.get(backup.api_key_env) if backup.api_key_env else None)
+    )
+    if not detail or not key:
+        return detail
+    value = detail.split(": ", 1)[-1]
+    if key in detail or (len(value) >= 8 and value in key):
+        return None
+    return detail

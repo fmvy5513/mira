@@ -19,6 +19,29 @@ from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 logger = logging.getLogger(__name__)
 
 
+_TEMPERATURE_REFUSED = re.compile(
+    r"temperature[^.]{0,80}?(unsupported|not supported|does not support|"
+    r"only the default|not allowed|is not available)|"
+    r"(unsupported|does not support|not supported)[^.]{0,40}?temperature",
+    re.IGNORECASE,
+)
+
+
+def refuses_temperature(body: str) -> bool:
+    """Whether a 400 says the set ``temperature`` itself was refused.
+
+    The error must name ``temperature`` as its parameter, or say in one
+    sentence that temperature is unsupported. A body that only lists or
+    echoes the field is not enough.
+    """
+    from mira.exceptions import refused_param
+
+    param = refused_param(body)
+    if param is not None:
+        return param == "temperature"
+    return bool(_TEMPERATURE_REFUSED.search(body[:4000]))
+
+
 @runtime_checkable
 class LLMProviderProtocol(Protocol):
     """Structural interface for LLM providers.
@@ -184,6 +207,8 @@ class OpenAICompatibleProvider:
         self.total_cache_write_tokens = 0
         self._no_forced_tool_choice: set[str] = set()
         self._no_reasoning: set[str] = set()
+        # Models whose endpoint refused a set ``temperature`` (reasoning models).
+        self._no_temperature: set[str] = set()
         # Per-model output budget after an endpoint rejected the configured one.
         self._budget_caps: dict[str, int] = {}
 
@@ -431,12 +456,39 @@ class OpenAICompatibleProvider:
                     usage.get("prompt_tokens", 0),
                 )
 
-    @staticmethod
-    async def _checked_post(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+    async def _checked_post(
+        self, client: httpx.AsyncClient, url: str, **kwargs: Any
+    ) -> httpx.Response:
         """POST, then raise at once on a content-policy refusal, before any
-        compatibility retry can read the 400 and send the prompt again."""
+        compatibility retry can read the 400 and send the prompt again.
+
+        Reasoning models (OpenAI's o- and gpt-5-and-later lines, among
+        others) refuse any ``temperature`` but their default with a 400. A
+        400 naming ``temperature`` on a request that sent one is sent again
+        without it, and the model is remembered, so later requests leave it
+        out from the start.
+        """
+        body = kwargs.get("json")
+        model = str(body.get("model")) if isinstance(body, dict) else ""
+        no_temperature = getattr(self, "_no_temperature", None)
+        if isinstance(body, dict) and no_temperature is not None and model in no_temperature:
+            body.pop("temperature", None)
         resp = await client.post(url, **kwargs)
         raise_if_http_refusal(resp)
+        if (
+            resp.status_code == 400
+            and isinstance(body, dict)
+            and "temperature" in body
+            and no_temperature is not None
+            and refuses_temperature(resp.text)
+        ):
+            logger.info("Model %s refused a set temperature; retrying without it", model)
+            body.pop("temperature", None)
+            resp = await client.post(url, **kwargs)
+            raise_if_http_refusal(resp)
+            # The provider's own success rule: a redirect is not a success.
+            if resp.status_code == 200:
+                no_temperature.add(model)
         return resp
 
     @staticmethod

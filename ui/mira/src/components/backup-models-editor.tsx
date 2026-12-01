@@ -88,7 +88,9 @@ type Props = {
 type TestState = { busy: true } | { busy: false; ok: boolean; text: string }
 
 function describeTest(r: BackupTestResult): string {
-  const status = r.http_status ? ` (HTTP ${r.http_status})` : ""
+  const status = r.http_status
+    ? ` (HTTP ${r.http_status}${r.detail ? `, ${r.detail}` : ""})`
+    : ""
   const time = r.ok ? ` ${(r.latency_ms / 1000).toFixed(1)} s.` : ""
   return `${r.message}${status}${time}`
 }
