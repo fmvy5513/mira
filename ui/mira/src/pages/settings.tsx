@@ -806,6 +806,7 @@ export function SettingsPage() {
               }
               testKey={probeToken ?? ""}
               onTest={(i) => api.testFallback(i, probeToken ?? "")}
+              onListModels={(req) => api.listFallbackModels(req)}
             />
             {!modelsLoaded && !modelsError && (
               <p role="status" className="text-sm text-muted-foreground">

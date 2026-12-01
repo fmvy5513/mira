@@ -9,7 +9,7 @@ import uuid
 from contextlib import nullcontext
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mira.config import FallbackModelConfig
 from mira.dashboard import api as _api
@@ -641,6 +641,83 @@ async def test_fallback(body: BackupTestRequest, request: Request) -> dict:
         "latency_ms": result.latency_ms,
         "http_status": result.http_status,
         "detail": result.detail,
+    }
+
+
+class BackupListModelsRequest(BaseModel):
+    api_style: str
+    base_url: str = Field(max_length=2000)
+    # Write-only. Blank: the key saved for this base URL (unless use_saved_key
+    # is false, e.g. "Remove saved key" is pending on the page).
+    api_key: str = Field(default="", max_length=1000)
+    api_key_env: str = Field(default="", max_length=200)
+    use_saved_key: bool = True
+
+
+@router.post("/api/settings/models/list-fallback-models")
+async def list_fallback_models(request: Request) -> dict:
+    """The model ids one backup endpoint offers, for the model dropdown.
+
+    A typed key goes only to the typed base URL; a saved key only to the base
+    URL it was saved for. The answer is model ids and a result code, never
+    the provider's text.
+    """
+    from pydantic import ValidationError
+
+    from mira.config import FALLBACK_API_STYLES
+    from mira.dashboard.backup_models_list import list_models, resolve_list_key
+    from mira.dashboard.models_config import FALLBACK_KEYS_SETTING, read_fallback_keys
+
+    _require_admin(request)
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media != "application/json" and not media.endswith("+json"):
+        # A form post cannot make the server call an endpoint.
+        raise HTTPException(status_code=415, detail="Send the request as JSON.")
+    try:
+        body = BackupListModelsRequest.model_validate(json.loads(await request.body()))
+    except ValueError as exc:
+        # Never FastAPI's default 422: it echoes the rejected input, and that
+        # input can be an API key. ValidationError is a ValueError.
+        detail = (
+            [
+                {"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]}
+                for e in exc.errors(include_input=False, include_url=False, include_context=False)
+            ]
+            if isinstance(exc, ValidationError)
+            else "Send the request as JSON."
+        )
+        raise HTTPException(status_code=422, detail=detail) from None
+    if body.api_style not in FALLBACK_API_STYLES:
+        raise HTTPException(status_code=400, detail="Choose an API style.")
+    typed = body.api_key.strip()
+    if typed and not _usable_api_key(typed):
+        raise HTTPException(
+            status_code=400,
+            detail="The API key must be 1 to 1000 printable characters with no spaces.",
+        )
+    saved = read_fallback_keys(
+        _api._app_db.get_settings_many([FALLBACK_KEYS_SETTING])[FALLBACK_KEYS_SETTING]
+    ).keys
+    resolved = resolve_list_key(
+        api_style=body.api_style,
+        base_url=body.base_url,
+        typed_key=typed,
+        api_key_env=body.api_key_env.strip(),
+        use_saved_key=body.use_saved_key,
+        saved_keys=saved,
+    )
+    if isinstance(resolved, str):
+        raise HTTPException(status_code=400, detail=resolved)
+    key, direct = resolved
+    result = await list_models(body.api_style, body.base_url, key, direct=direct)
+    logger.info("Backup model list: %s, %d models", result.result, len(result.models))
+    return {
+        "ok": result.ok,
+        "result": result.result,
+        "message": result.message,
+        "http_status": result.http_status,
+        "detail": result.detail,
+        "models": result.models,
     }
 
 
