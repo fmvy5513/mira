@@ -81,7 +81,11 @@ async def _default_handler() -> PayloadHandler:
 
 
 async def close_stale_check_runs(provider: Any, job: review_jobs.ReviewJob, bot_name: str) -> int:
-    """Close this commit's lingering ``in_progress`` Mira check runs as neutral."""
+    """Close this commit's lingering ``in_progress`` Mira check runs as cancelled.
+
+    ``cancelled``, not ``neutral``: a review that never finished must not read
+    as a passing check.
+    """
     try:
         run_ids = await provider.list_in_progress_check_runs(job.owner, job.repo, job.head_sha)
     except Exception as exc:  # noqa: BLE001 - best effort
@@ -110,7 +114,7 @@ async def close_stale_check_runs(provider: Any, job: review_jobs.ReviewJob, bot_
             await provider.finish_check_run(
                 pr_info,
                 run_id,
-                "neutral",
+                "cancelled",
                 title=INTERRUPTED_TITLE,
                 summary=(
                     "The review was interrupted by a restart. "
@@ -132,6 +136,14 @@ def _private_flag(db: Any, owner: str, repo: str) -> bool:
     return True if rec is None or rec.private is None else bool(rec.private)
 
 
+def _visibility(ref: OpenPRRef, db: Any, owner: str, repo: str) -> bool:
+    """The PR's own repository visibility; the stored record only when the
+    PR did not say."""
+    if ref.private is not None:
+        return bool(ref.private)
+    return _private_flag(db, owner, repo)
+
+
 async def recover_interrupted_jobs(
     app_auth: Any,
     bot_name: str,
@@ -144,15 +156,26 @@ async def recover_interrupted_jobs(
     cfg = cfg or load_config().jobs
     db = db or _db()
     stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0}
-    if not cfg.resume_on_startup:
-        return stats
     started = time.time()
+    if not cfg.resume_on_startup:
+        # Not resumed, but not left "active" either: that would block the
+        # sweep from ever retrying these heads.
+        try:
+            stats["abandoned"] = review_jobs.abandon_active_before(db, started, "RESUME_OFF")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not close interrupted jobs: %s", review_jobs.error_code(exc))
+        return stats
     try:
         jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
         return stats
     handler = handler or await _default_handler()
+    policy_cfg = load_config()
+    try:
+        names = mention_names(bot_name, await app_auth.get_bot_identity())
+    except Exception:  # noqa: BLE001
+        names = [bot_name]
     max_age = cfg.resume_max_age_hours * 3600
     closed_shas: set[tuple[str, str, str]] = set()
     to_resume: list[tuple[review_jobs.ReviewJob, OpenPRRef, Any]] = []
@@ -176,8 +199,17 @@ async def recover_interrupted_jobs(
                 not retarget
                 and db.get_last_reviewed_sha(job.owner, job.repo, job.pr_number) == job.head_sha
             )
-            if ref is None or ref.head_sha != job.head_sha or already:
+            # The policy may have changed since the job was accepted (pause
+            # label, ignore marker, branch filter): re-apply it first.
+            policy = (
+                _policy_reason(ref, job.owner, job.repo, policy_cfg, names, bot_name, sender=False)
+                if ref is not None and ref.head_sha == job.head_sha
+                else None
+            )
+            if ref is None or ref.head_sha != job.head_sha or already or policy:
                 code = "NOT_RESUMED_STALE" if not resumable else "NOT_RESUMED_PR_CHANGED"
+                if policy:
+                    code = "NOT_RESUMED_" + policy.upper().replace("-", "_")
                 if already:
                     review_jobs.set_status(db, job.id, review_jobs.DONE)
                 else:
@@ -197,13 +229,15 @@ async def recover_interrupted_jobs(
     for job, ref, _provider_unused in to_resume:
         try:
             retarget = job.source == review_jobs.RETARGET_SOURCE
-            review_jobs.requeue(db, job.id, review_jobs.RETARGET_SOURCE if retarget else "resume")
+            source = review_jobs.RETARGET_SOURCE if retarget else "resume"
+            if not review_jobs.requeue(db, job.id, source):
+                continue  # closed or superseded since the scan above
             payload = build_payload(
                 ref,
                 job.owner,
                 job.repo,
                 job.installation_id,
-                _private_flag(db, job.owner, job.repo),
+                _visibility(ref, db, job.owner, job.repo),
             )
             logger.info("Resuming interrupted review %s/%s#%s", job.owner, job.repo, job.pr_number)
             if retarget:
@@ -229,6 +263,42 @@ def with_suppress(fn: Callable[..., Any], *args: Any) -> None:
 # ── periodic sweep ─────────────────────────────────────────────────────
 
 
+def _policy_reason(
+    ref: OpenPRRef,
+    owner: str,
+    repo: str,
+    cfg: MiraConfig,
+    names: list[str],
+    bot_name: str,
+    *,
+    sender: bool = True,
+) -> str | None:
+    """The automatic-review policy applied to an open PR, or ``None``.
+
+    ``sender``: the webhook filters authors on the event's *sender* (the
+    pusher), which a listed PR does not carry. With author filters set, the
+    sweep therefore skips rather than guess. Recovery re-runs a job whose
+    sender already passed, so it re-checks only the PR author.
+    """
+    if not ref.head_sha:
+        return "no-head"
+    if ref.author == f"{bot_name}[bot]":
+        return "self-authored"
+    if not ref.labels_known:
+        return "labels-unknown"
+    if PAUSE_LABEL in ref.labels:
+        return "paused"
+    if author_is_filtered(ref.author, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
+        return "author-filtered"
+    if sender and (cfg.filter.allowed_authors or cfg.filter.blocked_authors):
+        return "sender-unknown"
+    if base_branch_is_filtered_for_repo(owner, repo, ref.base_ref, cfg, platform="github"):
+        return "branch-filtered"
+    if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", ref.body or "", re.I) for n in names):
+        return "ignored"
+    return None
+
+
 def _skip_reason(
     ref: OpenPRRef,
     owner: str,
@@ -239,22 +309,17 @@ def _skip_reason(
     db: Any,
 ) -> str | None:
     """Why the sweep must not review this PR now, or ``None`` to review."""
-    if not ref.head_sha:
-        return "no-head"
-    if ref.author == f"{bot_name}[bot]":
-        return "self-authored"
-    if PAUSE_LABEL in ref.labels:
-        return "paused"
-    if author_is_filtered(ref.author, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
-        return "author-filtered"
-    if base_branch_is_filtered_for_repo(owner, repo, ref.base_ref, cfg, platform="github"):
-        return "branch-filtered"
-    if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", ref.body or "", re.I) for n in names):
-        return "ignored"
+    policy = _policy_reason(ref, owner, repo, cfg, names, bot_name)
+    if policy:
+        return policy
     last = db.get_last_reviewed_sha(owner, repo, ref.number)
     if last == ref.head_sha or review_jobs.has_done_job(db, owner, repo, ref.number, ref.head_sha):
         return "already-reviewed"
-    if last and not cfg.review.review_on_synchronize:
+    # With synchronize reviews off only the head the PR was opened with is
+    # reviewed automatically: an earlier review or job means this is a push.
+    if not cfg.review.review_on_synchronize and (
+        last or review_jobs.has_job_for_other_head(db, owner, repo, ref.number, ref.head_sha)
+    ):
         return "synchronize-off"
     if review_jobs.has_active_job(db, owner, repo, ref.number, ref.head_sha):
         return "job-active"
@@ -341,7 +406,7 @@ async def sweep_once(
                         rec.owner,
                         rec.repo,
                         rec.installation_id,
-                        True if rec.private is None else bool(rec.private),
+                        _visibility(ref, db, rec.owner, rec.repo),
                     ),
                     app_auth,
                     bot_name,

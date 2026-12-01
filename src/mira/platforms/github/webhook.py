@@ -561,6 +561,9 @@ async def dispatch_github_event(
         if any(lbl.get("name") == PAUSE_LABEL for lbl in pr_labels):
             logger.info("PR paused via %s label", PAUSE_LABEL)
             return "paused"
+        # Persist the job before the webhook is acknowledged, so a restart
+        # between the 200 and the background task still finds it.
+        review_jobs.queue_from_payload(payload, full_diff=retargeted)
         if retargeted:
             # The head may be unchanged, so the review must not narrow itself
             # to the commits since the last reviewed SHA: the diff against the
@@ -712,7 +715,7 @@ async def handle_pull_request(
                 names = [bot_name]
             body = info.description or ""
             return not any(
-                re.search(rf"@{re.escape(n)}[ 	]+ignore", body, re.IGNORECASE) for n in names
+                re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names
             )
 
         async def _abandon(state: RetryState) -> None:
@@ -737,14 +740,16 @@ async def handle_pull_request(
                 summary="The PR was closed, changed or is no longer eligible for automatic review.",
             )
 
-        await run_with_retry(
+        result = await run_with_retry(
             _attempt,
             policy=RetryPolicy.from_config(load_config().review),
             still_current=_still_current,
             label=pr_url,
             on_abandon=_abandon,
         )
-        review_jobs.complete_job(job_id)
+        # A review that never ran (slot busy, retry dropped, head moved) is
+        # not a finished review of this head.
+        review_jobs.complete_job(job_id, not_run=review_jobs.not_run_code(result))
     except Exception as exc:
         review_jobs.complete_job(job_id, exc)
         logger.exception("Error handling pull_request event")

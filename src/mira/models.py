@@ -574,6 +574,10 @@ class OpenPRRef:
     labels: list[str] = field(default_factory=list)
     # Epoch seconds of the PR's last update (0 = unknown).
     updated_at: float = 0.0
+    # False when the labels could not be read (the list is then unknown, not empty).
+    labels_known: bool = True
+    # The base repository's visibility; None when unknown.
+    private: bool | None = None
 
 
 @dataclass

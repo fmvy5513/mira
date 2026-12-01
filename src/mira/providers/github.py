@@ -211,10 +211,18 @@ def _normalize_permission(permission: str | None) -> str | None:
 
 def _open_pr_ref(pr: Any) -> OpenPRRef:
     """Build an :class:`OpenPRRef` from a PyGithub pull request."""
+    labels_known = True
     try:
         labels = [str(lbl.name) for lbl in (pr.labels or [])]
-    except Exception:  # noqa: BLE001 - labels are optional detail
+    except Exception:  # noqa: BLE001 - reported as unknown, never as "no labels"
         labels = []
+        labels_known = False
+    private: bool | None
+    try:
+        flag = pr.base.repo.private if pr.base and pr.base.repo else None
+        private = flag if isinstance(flag, bool) else None
+    except Exception:  # noqa: BLE001 - visibility is then unknown
+        private = None
     updated = getattr(pr, "updated_at", None)
     updated_at = updated.timestamp() if isinstance(updated, datetime) else 0.0
     return OpenPRRef(
@@ -229,6 +237,8 @@ def _open_pr_ref(pr: Any) -> OpenPRRef:
         url=pr.html_url,
         labels=labels,
         updated_at=updated_at,
+        labels_known=labels_known,
+        private=private,
     )
 
 

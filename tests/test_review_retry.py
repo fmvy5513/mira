@@ -609,6 +609,35 @@ class TestRetryFollowups:
         provider.post_review.assert_not_awaited()
         assert _finish_args(provider)[0] == "neutral"
 
+    @pytest.mark.asyncio
+    async def test_superseded_head_closes_the_check_of_the_old_commit(
+        self, provider: AsyncMock
+    ) -> None:
+        # The held check is the old commit's; a status-based provider addresses
+        # it by SHA, so closing it on the new head would mark the wrong commit.
+        engine = _engine(provider, RetryAttempt(number=2, max_attempts=3, state=RetryState()))
+        engine.retry_info.state.check_run_id = 5
+        engine.expected_head_sha = "oldsha"
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        closed_on = provider.finish_check_run.await_args.args[0]
+        assert closed_on.head_sha == "oldsha"
+
+    @pytest.mark.asyncio
+    async def test_head_moved_resolves_no_threads(self, provider: AsyncMock) -> None:
+        import dataclasses
+
+        first = provider.get_pr_info.return_value
+        provider.get_pr_info.side_effect = [first, dataclasses.replace(first, head_sha="newsha")]
+        provider.get_pr_diff.return_value = "diff --git a/x b/x" + chr(10)
+        engine = _engine(provider)
+        engine.bot_name = "mira"
+        with patch(
+            "mira.core.engine.resolve_verified_threads", AsyncMock(return_value=(0, 0, [], []))
+        ) as resolve:
+            result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        resolve.assert_not_awaited()
+
     def test_failure_reply_recommends_review_unless_progress_is_saved(self) -> None:
         exc = RuntimeError("x")
         assert "`@mira review`" in _manual_failure_reply("a", "@mira", exc)

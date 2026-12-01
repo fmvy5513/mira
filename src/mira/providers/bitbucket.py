@@ -729,7 +729,12 @@ class BitbucketProvider(BaseProvider):
     # Bitbucket shows build statuses on the PR and the commit. Posting again
     # with the same key overwrites the status, so one key tracks a review.
     _BUILD_STATUS_KEY = "mira-review"
-    _BUILD_STATES = {"success": "SUCCESSFUL", "failure": "FAILED", "neutral": "SUCCESSFUL"}
+    _BUILD_STATES = {
+        "success": "SUCCESSFUL",
+        "failure": "FAILED",
+        "neutral": "SUCCESSFUL",
+        "cancelled": "STOPPED",
+    }
 
     async def _post_build_status(self, pr_info: PRInfo, state: str, description: str) -> None:
         await self._request(

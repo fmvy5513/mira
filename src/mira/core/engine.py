@@ -6,7 +6,7 @@ import contextlib
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -1039,7 +1039,9 @@ class ReviewEngine:
             # its own review, so this one reviews nothing.
             logger.info("Review of %s superseded by a newer head commit", pr_url)
             held = self.retry_info.state.check_run_id if self.retry_info else None
-            return await self._superseded(pr_info, held)
+            # The held check belongs to the commit this attempt was for, not to
+            # the new head (status-based providers address it by SHA).
+            return await self._superseded(replace(pr_info, head_sha=self.expected_head_sha), held)
 
         delivery_handle = None
         if not self.dry_run:
@@ -1140,12 +1142,11 @@ class ReviewEngine:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
                 return 0, 0, [], []
 
-        thread_result, diff_text = await _asyncio.gather(
-            _resolve_threads(),
-            self.provider.get_pr_diff(pr_info),
-        )
-
+        diff_text = await self.provider.get_pr_diff(pr_info)
+        # Check the head before resolving anything: a superseded attempt must
+        # not resolve conversations against code it is not reviewing.
         await self._ensure_head_unchanged(pr_info)
+        thread_result = await _resolve_threads()
 
         threads_checked, llm_resolved, unresolved_threads, thread_decisions = thread_result
 
