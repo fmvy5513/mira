@@ -184,6 +184,8 @@ class OpenAICompatibleProvider:
         self.total_cache_write_tokens = 0
         self._no_forced_tool_choice: set[str] = set()
         self._no_reasoning: set[str] = set()
+        # Models whose endpoint refused a set ``temperature`` (reasoning models).
+        self._no_temperature: set[str] = set()
         # Per-model output budget after an endpoint rejected the configured one.
         self._budget_caps: dict[str, int] = {}
 
@@ -431,12 +433,37 @@ class OpenAICompatibleProvider:
                     usage.get("prompt_tokens", 0),
                 )
 
-    @staticmethod
-    async def _checked_post(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+    async def _checked_post(
+        self, client: httpx.AsyncClient, url: str, **kwargs: Any
+    ) -> httpx.Response:
         """POST, then raise at once on a content-policy refusal, before any
-        compatibility retry can read the 400 and send the prompt again."""
+        compatibility retry can read the 400 and send the prompt again.
+
+        Reasoning models (OpenAI's o- and gpt-5-and-later lines, among
+        others) refuse any ``temperature`` but their default with a 400. A
+        400 naming ``temperature`` on a request that sent one is sent again
+        without it, and the model is remembered, so later requests leave it
+        out from the start.
+        """
+        body = kwargs.get("json")
+        model = str(body.get("model")) if isinstance(body, dict) else ""
+        no_temperature = getattr(self, "_no_temperature", None)
+        if isinstance(body, dict) and no_temperature is not None and model in no_temperature:
+            body.pop("temperature", None)
         resp = await client.post(url, **kwargs)
         raise_if_http_refusal(resp)
+        if (
+            resp.status_code == 400
+            and isinstance(body, dict)
+            and "temperature" in body
+            and no_temperature is not None
+            and "temperature" in resp.text.lower()
+        ):
+            logger.info("Model %s refused a set temperature; retrying without it", model)
+            no_temperature.add(model)
+            body.pop("temperature", None)
+            resp = await client.post(url, **kwargs)
+            raise_if_http_refusal(resp)
         return resp
 
     @staticmethod

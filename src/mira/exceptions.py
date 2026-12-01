@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 # Import directly from the module, not the mira.llm package, to avoid a
 # circular import: mira.llm.__init__ imports mira.config which imports
 # mira.exceptions.
@@ -25,6 +28,27 @@ class DiffParseError(MiraError):
     """Error parsing a diff/patch."""
 
 
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+
+
+def _api_detail(body: object) -> str | None:
+    """``param: temperature`` or ``code: unsupported_value`` from an API error body."""
+    if not isinstance(body, str) or not body.lstrip().startswith("{"):
+        return None
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return None
+    for key in ("param", "code", "type"):
+        value = error.get(key)
+        if isinstance(value, str) and _IDENTIFIER_RE.match(value):
+            return f"{key}: {value}"
+    return None
+
+
 class LLMError(MiraError):
     """Error communicating with an LLM provider.
 
@@ -45,6 +69,10 @@ class LLMError(MiraError):
         # without reading the message (which can carry a response body).
         status = kwargs.get("status")
         self.status = status if isinstance(status, int) else None
+        # The field an API error names (its ``param``, ``code`` or ``type``),
+        # read from the error JSON and kept only when it is a bare
+        # identifier: never the error text, which can echo a key or a prompt.
+        self.api_detail = _api_detail(kwargs.get("body"))
         self._full, self._safe = get_error_message(code, **kwargs)
         super().__init__(self._full)
 

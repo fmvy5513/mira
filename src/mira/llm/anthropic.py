@@ -41,6 +41,48 @@ ANTHROPIC_VERSION = "2023-06-01"
 _THINKING_BUDGETS = {"low": 2048, "medium": 8192, "high": 16384, "xhigh": 32768, "max": 32768}
 _TOOL_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
 _FINISH_REASONS = {"tool_use": "tool_calls", "end_turn": "stop", "max_tokens": "length"}
+# claude-<family>-<major>[-<minor>], then an optional date or other suffix.
+_CLAUDE_MODEL_RE = re.compile(
+    r"claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?(?=-|$)"
+)
+_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+
+
+def claude_rules(model: str) -> dict[str, bool]:
+    """What a Claude model accepts, from its name.
+
+    ``adaptive``: takes ``thinking: {type: "adaptive"}`` with
+    ``output_config.effort``, and refuses ``temperature`` and a thinking
+    budget (Opus 4.7 and later, Sonnet 5 and later, Haiku 5 and later, every
+    Fable and Mythos). ``thinks_by_default``: thinking runs unless it is
+    turned off, and on some of these models it cannot be. ``no_forced_tool``:
+    ``tool_choice`` ``any``/``tool`` is refused. A name Mira cannot read
+    (another vendor's model behind a Claude-compatible gateway, an old
+    ``claude-3-5-sonnet`` id) gets the older request shape, unchanged.
+    """
+    match = _CLAUDE_MODEL_RE.search(model.lower())
+    rules = {"adaptive": False, "thinks_by_default": False, "no_forced_tool": False}
+    if not match:
+        return rules
+    family = match.group(1)
+    version = (int(match.group(2)), int(match.group(3) or 0))
+    if family in ("fable", "mythos"):
+        rules.update(adaptive=True, thinks_by_default=True, no_forced_tool=version >= (5, 1))
+    elif family == "opus":
+        rules.update(
+            adaptive=version >= (4, 7),
+            thinks_by_default=version >= (5, 0),
+            no_forced_tool=version >= (5, 5),
+        )
+    elif family == "sonnet":
+        rules.update(
+            adaptive=version >= (5, 0),
+            thinks_by_default=version >= (5, 5),
+            no_forced_tool=version >= (5, 5),
+        )
+    elif family == "haiku":
+        rules.update(adaptive=version >= (5, 0), thinks_by_default=version >= (5, 0))
+    return rules
 
 
 def messages_url(base_url: str) -> str:
@@ -235,17 +277,35 @@ class AnthropicProvider:
         }
         if system:
             body["system"] = system
-        budget = self._thinking_budget(out_tokens) if thinking else None
-        if budget:
-            # Extended thinking forbids a set temperature and a forced tool.
-            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-        elif not omit_temperature:
-            body["temperature"] = (
-                temperature if temperature is not None else self.config.temperature
-            )
+        rules = claude_rules(body["model"])
+        if rules["adaptive"]:
+            # These models refuse a set temperature and a thinking budget with
+            # a 400. Thinking is adaptive, its depth set by the effort; with
+            # no effort the thinking field is left out, never "disabled",
+            # which some of them refuse too.
+            effort = self.config.reasoning_effort
+            thinks = rules["thinks_by_default"]
+            if thinking and effort and effort != "off":
+                body["thinking"] = {"type": "adaptive"}
+                body["output_config"] = {"effort": effort if effort in _EFFORTS else "high"}
+                thinks = True
+            elif thinks:
+                # Thinking runs anyway: keep it short where Mira asked for none.
+                body["output_config"] = {"effort": "low"}
+            forced = bool(force_tool) and not thinks and not rules["no_forced_tool"]
+        else:
+            budget = self._thinking_budget(out_tokens) if thinking else None
+            if budget:
+                # Extended thinking forbids a set temperature and a forced tool.
+                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            elif not omit_temperature:
+                body["temperature"] = (
+                    temperature if temperature is not None else self.config.temperature
+                )
+            forced = bool(force_tool) and not budget
         if tools:
             body["tools"] = to_anthropic_tools(tools)
-            if force_tool and not budget:
+            if forced:
                 body["tool_choice"] = {"type": "tool", "name": force_tool}
             else:
                 body["tool_choice"] = {"type": "auto"}

@@ -7,6 +7,8 @@ export type BackupTestResult = {
   message: string
   latency_ms: number
   http_status: number | null
+  // The field the endpoint named in its error, e.g. "param: temperature".
+  detail?: string | null
 }
 
 export type IndexingTemperature = number | "omit"
