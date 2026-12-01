@@ -183,12 +183,37 @@ def _fenced_body(text: str, start: int) -> str | None:
     # so a later fenced example is never absorbed into it.
     eol = text.find("\n", start)
     first_line = text[start:] if eol == -1 else text[start:eol]
-    inline_close = first_line.rfind("```")
+    inline_close = _last_fence_outside_strings(first_line)
     if inline_close != -1 and first_line[:inline_close].strip():
         return first_line[:inline_close].strip()
     if limit is not None:
         return _skip_prose_preamble(text[start:limit].strip())
     return None
+
+
+def _last_fence_outside_strings(line: str) -> int:
+    """Index of the last fence on ``line`` that is not inside a JSON string,
+    or -1. A string still open at the line end continues on the next line,
+    so no fence on this line closes the block then."""
+    last = -1
+    in_string = False
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if in_string:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif line.startswith("```", i):
+            last = i
+            i += 3
+            continue
+        i += 1
+    return -1 if in_string else last
 
 
 def _json_starts(text: str, start: int, end: int) -> list[int]:

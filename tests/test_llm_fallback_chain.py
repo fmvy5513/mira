@@ -594,6 +594,19 @@ def test_fenced_json_repair_cases_stay_inside_the_fence():
     nxt = "```json " + body + "```" + nl + "Example:" + nl + "```python" + nl + "x = 1" + nl + "```"
     assert strip_code_fences(nxt) == body
     assert _parse_summarize_response(nxt)[0]["summary"] == "Uses " + bs + "App."
+    # Backticks inside a string on the opening line do not close a
+    # repairable multi-line block.
+    multi = (
+        '```json {"files": [{"path": "m.php", "summary": "Uses ```x``` and '
+        + bs
+        + 'App.",'
+        + nl
+        + '"extra": 1}]}'
+        + nl
+        + "```"
+    )
+    files = _parse_summarize_response(multi)
+    assert files[0]["summary"] == "Uses ```x``` and " + bs + "App."
     # Deep nesting does not crash the fence scan.
     deep = "```json" + nl + "[" * 100000 + nl + "```"
     assert strip_code_fences(deep) == "[" * 100000
