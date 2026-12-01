@@ -138,6 +138,13 @@ def strip_code_fences(text: str | None) -> str:
     # Prefer an explicitly-tagged ```json block anywhere in the response,
     # so we skip unrelated code blocks (```python, etc.) in LLM analysis.
     # A plain delimiter scan: linear even for malformed or adversarial text.
+    # A valid JSON answer in a leading generic fence wins first, so a
+    # "```json" marker quoted inside one of its strings is not taken for a
+    # tagged block.
+    if text.startswith("```") and not text.startswith("```json"):
+        body = _fenced_body(text, 3)
+        if body is not None and _is_strict_json(body):
+            return body
     start = text.find("```json")
     if start != -1:
         body = _fenced_body(text, start + len("```json"))
@@ -272,7 +279,7 @@ def _escape_lone_backslashes(text: str) -> str:
             i += 1
         elif ch == "\\":
             nxt = text[i + 1] if i + 1 < n else ""
-            if nxt in _VALID_JSON_ESCAPES:
+            if nxt in _VALID_JSON_ESCAPES and (nxt != "u" or _is_hex4(text, i + 2)):
                 out.append(ch + nxt)
                 i += 2
             else:
@@ -284,3 +291,11 @@ def _escape_lone_backslashes(text: str) -> str:
             out.append(ch)
             i += 1
     return "".join(out)
+
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_hex4(text: str, at: int) -> bool:
+    """True if four hex digits start at ``at`` (a real unicode escape)."""
+    return len(text) >= at + 4 and all(c in _HEX_DIGITS for c in text[at : at + 4])

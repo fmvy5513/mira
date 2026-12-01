@@ -189,13 +189,17 @@ class FallbackChainProvider:
                     )
                 return await call(provider)
             except Exception as exc:
+                # A content-policy refusal is the answer to this request: a
+                # backup must not answer what the primary's policy denied,
+                # and the endpoint stays usable for the next call.
+                if getattr(exc, "code", None) == "completion_blocked":
+                    raise
                 last = exc
-                # Prose instead of a tool call, or a content-policy refusal,
-                # is about this request, not an outage: the endpoint stays
-                # usable for the next call.
+                # Prose instead of a tool call is about this request, not an
+                # outage: the endpoint stays usable for the next call.
                 if isinstance(exc, StructuredOutputError):
                     structured = structured or exc
-                elif getattr(exc, "code", None) != "completion_blocked":
+                else:
                     self._failed.add(index)
                 if position + 1 < len(order):
                     logger.warning(

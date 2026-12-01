@@ -194,7 +194,9 @@ async def test_content_refusal_does_not_retire_endpoint():
     p = _Fake("p", [blocked, "ok"])
     b = _Fake("b", ["b-ok"])
     chain = FallbackChainProvider(p, [(_backup("b"), b)])
-    assert await chain.complete([]) == "b:b-ok"
+    with pytest.raises(LLMError):
+        await chain.complete([])
+    assert b.calls == 0
     assert await chain.complete([]) == "p:ok"
 
 
@@ -614,6 +616,33 @@ def test_fenced_json_repair_cases_stay_inside_the_fence():
     # Deep nesting does not crash the fence scan.
     deep = "```json" + nl + "[" * 100000 + nl + "```"
     assert strip_code_fences(deep) == "[" * 100000
+
+
+def test_fence_marker_in_a_string_and_unicode_repair():
+    import json
+
+    from mira.index.indexer import _parse_summarize_response
+    from mira.llm.utils import strip_code_fences
+
+    bs = chr(92)
+    nl = chr(10)
+    body = json.dumps(
+        {"files": [{"path": "a.md", "summary": "Open a block with ```json then close."}]}
+    )
+    text = "```" + nl + body + nl + "```"
+    assert strip_code_fences(text) == body
+    assert _parse_summarize_response(text)[0]["summary"].startswith("Open a block")
+    path = (
+        '{"files": [{"path": "w.py", "summary": "Reads C:'
+        + bs
+        + "users"
+        + bs
+        + "alice and "
+        + bs
+        + 'u0041."}]}'
+    )
+    files = _parse_summarize_response(path)
+    assert files[0]["summary"] == "Reads C:" + bs + "users" + bs + "alice and A."
 
 
 def test_deeply_nested_replies_fail_as_bad_json():
