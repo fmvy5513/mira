@@ -209,6 +209,16 @@ def _normalize_permission(permission: str | None) -> str | None:
     return None
 
 
+def _epoch(value: Any) -> float:
+    """Epoch seconds of an ISO-8601 timestamp; ``inf`` when unknown."""
+    if not isinstance(value, str) or not value:
+        return float("inf")
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return float("inf")
+
+
 def _open_pr_ref(pr: Any) -> OpenPRRef:
     """Build an :class:`OpenPRRef` from a PyGithub pull request."""
     labels_known = True
@@ -670,8 +680,15 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to fetch PR: {e}") from e
 
-    async def list_in_progress_check_runs(self, owner: str, repo: str, sha: str) -> list[int]:
-        """Ids of this app's still ``in_progress`` Mira check runs on a commit."""
+    async def list_in_progress_check_runs(
+        self, owner: str, repo: str, sha: str, started_before: float | None = None
+    ) -> list[int]:
+        """Ids of this app's still ``in_progress`` Mira check runs on a commit.
+
+        ``started_before`` (epoch seconds): only runs GitHub says started
+        before then. A run whose start is unknown is left out: it may be a
+        live review's.
+        """
         if not sha:
             return []
         token = await self._resolve_token()
@@ -687,7 +704,10 @@ class GitHubProvider(BaseProvider):
             raise ProviderError(f"GitHub GET {url} failed: {e}") from e
         if resp.status_code != 200:
             raise ProviderError(f"GitHub GET {url} -> {resp.status_code}")
-        return [int(r["id"]) for r in resp.json().get("check_runs", []) if "id" in r]
+        runs = [r for r in resp.json().get("check_runs", []) if "id" in r]
+        if started_before is not None:
+            runs = [r for r in runs if _epoch(r.get("started_at")) < started_before]
+        return [int(r["id"]) for r in runs]
 
     async def start_check_run(
         self,

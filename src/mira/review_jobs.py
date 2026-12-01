@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     started_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     finished_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    check_open INTEGER NOT NULL DEFAULT 0
+    check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_review_jobs_pr ON review_jobs (platform, owner, repo, pr_number);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
@@ -53,9 +53,15 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
 
 _PG_DDL = _SQLITE_DDL.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
 _ADD_SENDER = "ALTER TABLE review_jobs ADD COLUMN sender TEXT NOT NULL DEFAULT ''"
-# 1 = the job was closed while its Mira check could not be cancelled; startup
-# recovery tries again (see list_open_checks).
-_ADD_CHECK_OPEN = "ALTER TABLE review_jobs ADD COLUMN check_open INTEGER NOT NULL DEFAULT 0"
+# > 0: this job's Mira checks started before that time could not be
+# cancelled; startup recovery tries again (see list_open_checks). Checks
+# started later belong to a live review and are never touched.
+_ADD_CHECK_OPEN = (
+    "ALTER TABLE review_jobs ADD COLUMN check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0"
+)
+# When this process started: a ``running`` row claimed before it was left by
+# a dead process, and a live redelivery may take it over (claim_job).
+PROCESS_STARTED = time.time()
 
 
 class JobPersistError(Exception):
@@ -65,7 +71,7 @@ class JobPersistError(Exception):
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, "
     "source, status, attempts, error_code, created_at, started_at, finished_at, sender, "
-    "updated_at"
+    "updated_at, check_open_before"
 )
 
 
@@ -97,6 +103,7 @@ class ReviewJob:
         "finished_at",
         "sender",
         "updated_at",
+        "check_open_before",
     )
 
     def __init__(self, row: Any) -> None:
@@ -123,7 +130,7 @@ def _ensure(db: Any) -> None:
         if "sender" not in cols:
             # Tables created before the column existed.
             db._sqlite_conn.execute(_ADD_SENDER)
-        if "check_open" not in cols:
+        if "check_open_before" not in cols:
             db._sqlite_conn.execute(_ADD_CHECK_OPEN)
         db._sqlite_conn.commit()
     else:
@@ -379,33 +386,36 @@ def close_if_left(
     code: str,
     left_before: float,
     *,
-    check_open: bool = False,
+    check_open_before: float = 0.0,
 ) -> bool:
     """Close a row the dead process left (see :func:`requeue`). True if it did.
 
-    ``check_open``: its Mira check could not be cancelled; startup recovery
-    retries that (:func:`list_open_checks`) without the row blocking the sweep.
+    ``check_open_before``: its checks started before that time could not be
+    cancelled; startup recovery retries them (:func:`list_open_checks`)
+    without the row blocking the sweep.
     """
     now = time.time()
     return bool(
         _update(
             db,
             "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=?, "
-            f"check_open=? WHERE id=? AND {_LEFT_BEFORE}",
-            (status, code[:64], now, now, 1 if check_open else 0, job_id, left_before),
+            "check_open_before=CASE WHEN check_open_before>? THEN check_open_before ELSE ? END "
+            f"WHERE id=? AND {_LEFT_BEFORE}",
+            (status, code[:64], now, now, check_open_before, check_open_before, job_id, left_before),
         )
     )
 
 
-def mark_check_open(db: Any, job_id: int, value: bool) -> None:
-    _run(db, "UPDATE review_jobs SET check_open=? WHERE id=?", (1 if value else 0, job_id))
+def mark_check_open(db: Any, job_id: int, before: float) -> None:
+    """Remember (``before`` > 0) or forget (0) checks still to cancel."""
+    _run(db, "UPDATE review_jobs SET check_open_before=? WHERE id=?", (before, job_id))
 
 
 def list_open_checks(db: Any, platform: str = "github") -> list[ReviewJob]:
     """Closed jobs whose Mira check may still be in progress."""
     rows = _run(
         db,
-        f"SELECT {_COLS} FROM review_jobs WHERE platform=? AND check_open=1 "
+        f"SELECT {_COLS} FROM review_jobs WHERE platform=? AND check_open_before>0 "
         "AND status NOT IN ('queued','running') ORDER BY id",
         (platform,),
         fetch=True,
@@ -508,7 +518,7 @@ def purge_old(db: Any, max_age_seconds: float) -> None:
         _run(
             db,
             "DELETE FROM review_jobs WHERE status NOT IN ('queued','running') "
-            "AND check_open=0 AND updated_at < ?",
+            "AND check_open_before=0 AND updated_at < ?",
             (time.time() - max_age_seconds,),
         )
     except Exception as exc:  # noqa: BLE001
@@ -576,13 +586,17 @@ CLOSED = "closed"  # superseded or finished before this handler started
 
 
 def claim_job(db: Any, job_id: int) -> str:
-    """Atomically move a queued job to running for this handler."""
+    """Atomically move a queued job to running for this handler.
+
+    A ``running`` row claimed before this process started was left by a dead
+    process: a redelivery takes it over, or nothing would ever close it.
+    """
     now = time.time()
     claimed = _update(
         db,
         "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=? "
-        "WHERE id=? AND status='queued'",
-        (RUNNING, now, now, job_id),
+        "WHERE id=? AND (status='queued' OR (status='running' AND started_at<?))",
+        (RUNNING, now, now, job_id, PROCESS_STARTED),
     )
     if claimed:
         return CLAIMED

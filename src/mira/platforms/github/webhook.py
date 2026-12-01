@@ -707,6 +707,8 @@ async def handle_pull_request(
 
         sender = payload.get("sender", {}).get("login", "")
 
+        visibility: list[bool | None] = [is_private]
+
         async def _attempt(retry: RetryAttempt) -> Any:
             return await run_pr_review(
                 provider,
@@ -714,8 +716,9 @@ async def handle_pull_request(
                 repo,
                 number,
                 pr_url,
-                # Visibility comes from the original event; a retry does not replay it.
-                is_private if retry.number == 1 else None,
+                # Visibility comes from the original event (or a fresh read
+                # after a slot wait); a retry does not replay it.
+                visibility[0] if retry.number == 1 else None,
                 bot_name,
                 pr_title=pr.get("title", ""),
                 retry=retry,
@@ -806,6 +809,16 @@ async def handle_pull_request(
                 waited += _SLOT_POLL_SECONDS
             if review_tracker.is_reviewing(repo_full, number) or not await _still_current():
                 break
+            # The wait may be long: honour a pause label added meanwhile, and
+            # use the repository's visibility as it is now.
+            try:
+                ref = await provider.get_open_pr(owner, repo, number)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not re-read %s after waiting: %s", pr_url, type(exc).__name__)
+                break
+            if ref is None or not ref.labels_known or PAUSE_LABEL in ref.labels:
+                break
+            visibility[0] = ref.private
             result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.

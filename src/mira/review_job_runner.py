@@ -96,16 +96,21 @@ async def close_stale_check_runs(provider: Any, job: review_jobs.ReviewJob, bot_
     ``cancelled``, not ``neutral``: a review that never finished must not read
     as a passing check.
     """
-    return (await _close_checks(provider, job, bot_name))[0]
+    return (await _close_checks(provider, job, bot_name, time.time()))[0]
 
 
 async def _close_checks(
-    provider: Any, job: review_jobs.ReviewJob, bot_name: str
+    provider: Any, job: review_jobs.ReviewJob, bot_name: str, started_before: float
 ) -> tuple[int, bool]:
-    """``(closed, complete)``: ``complete`` is False when a check could not be
+    """Cancel the job's checks started before ``started_before`` (a later one
+    belongs to a live review of the same head).
+
+    ``(closed, complete)``: ``complete`` is False when a check could not be
     listed or closed, so it may still be in progress."""
     try:
-        run_ids = await provider.list_in_progress_check_runs(job.owner, job.repo, job.head_sha)
+        run_ids = await provider.list_in_progress_check_runs(
+            job.owner, job.repo, job.head_sha, started_before
+        )
     except Exception as exc:  # noqa: BLE001 - best effort
         logger.warning(
             "Could not list check runs for %s/%s#%s: %s",
@@ -176,14 +181,17 @@ async def recover_interrupted_jobs(
 
     Recovery only acts on rows nothing touched since startup: a live webhook
     that reused, claimed or took over a row owns it (``review_jobs.requeue``,
-    ``review_jobs.close_if_left``). A row whose check could not be cancelled
-    is closed with ``check_open`` set, so a later startup retries the check
-    while the sweep is free to retry the head.
+    ``review_jobs.close_if_left``). Only checks started before this process
+    are cancelled: a later one belongs to a live review of the same head. A
+    check that could not be cancelled is remembered on the row
+    (``check_open_before``), so a later startup retries it while the sweep is
+    free to retry the head.
     """
     cfg = cfg or load_config().jobs
     db = db or _db()
     stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0}
     started = time.time()
+    checks_before = min(started, review_jobs.PROCESS_STARTED)
     await _retry_open_checks(app_auth, bot_name, db, stats)
     try:
         jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
@@ -200,7 +208,9 @@ async def recover_interrupted_jobs(
             continue
         try:
             providers[job.id] = _provider(app_auth, job.installation_id)
-            closed, complete = await _close_checks(providers[job.id], job, bot_name)
+            closed, complete = await _close_checks(
+                providers[job.id], job, bot_name, checks_before
+            )
             stats["checks_closed"] += closed
         except Exception as exc:  # noqa: BLE001
             complete = False
@@ -209,15 +219,20 @@ async def recover_interrupted_jobs(
             )
         check_done[key] = complete
 
-    def close(job: review_jobs.ReviewJob, status: str, code: str = "") -> None:
-        open_check = not check_done.get((job.owner, job.repo, job.head_sha), False)
+    def pending_checks(job: review_jobs.ReviewJob) -> float:
+        done = check_done.get((job.owner, job.repo, job.head_sha), False)
+        return 0.0 if done else checks_before
+
+    def close(
+        job: review_jobs.ReviewJob, status: str, code: str = "", left_before: float = started
+    ) -> None:
         with_suppress(
-            partial(review_jobs.close_if_left, check_open=open_check),
+            partial(review_jobs.close_if_left, check_open_before=pending_checks(job)),
             db,
             job.id,
             status,
             code,
-            started,
+            left_before,
         )
         if status == review_jobs.ABANDONED:
             stats["abandoned"] += 1
@@ -252,6 +267,7 @@ async def recover_interrupted_jobs(
 
     for job in to_resume:
         handed_over = False
+        requeued_at = 0.0
         try:
             provider = providers.get(job.id) or _provider(app_auth, job.installation_id)
             # Read the PR and the policy now, not before the earlier resumed
@@ -269,8 +285,13 @@ async def recover_interrupted_jobs(
             if outcome or ref is None:
                 close(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
                 continue
+            if pending_checks(current):
+                # Resuming closes the row through the handler, which knows
+                # nothing of the old check: remember it for a later startup.
+                review_jobs.mark_check_open(db, job.id, pending_checks(current))
             if not review_jobs.requeue(db, job.id, "resume", left_before=started):
                 continue
+            requeued_at = time.time()
             requeued = review_jobs.get_job(db, job.id) or current
             retarget = requeued.source == review_jobs.RETARGET_SOURCE
             payload = build_payload(
@@ -294,7 +315,13 @@ async def recover_interrupted_jobs(
             )
             if not handed_over:
                 # Left active, the row would block the sweep for this head.
-                close(job, review_jobs.ABANDONED, "RECOVERY_ERROR")
+                # After the requeue the row is ours: close it as of now.
+                close(
+                    job,
+                    review_jobs.ABANDONED,
+                    "RECOVERY_ERROR",
+                    left_before=requeued_at or started,
+                )
     logger.info("Review job recovery: %s", stats)
     return stats
 
@@ -310,12 +337,14 @@ async def _retry_open_checks(
         return
     for job in jobs:
         try:
+            # Only the checks the dead process left; a fresh review of the
+            # same head may have its own in progress.
             closed, complete = await _close_checks(
-                _provider(app_auth, job.installation_id), job, bot_name
+                _provider(app_auth, job.installation_id), job, bot_name, job.check_open_before
             )
             stats["checks_closed"] += closed
             if complete:
-                review_jobs.mark_check_open(db, job.id, False)
+                review_jobs.mark_check_open(db, job.id, 0.0)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Could not close checks of job %s: %s", job.id, review_jobs.error_code(exc)

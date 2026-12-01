@@ -160,11 +160,13 @@ class FakeProvider:
         self.runs = list(runs)
         self.finished: list[tuple[int, str, str]] = []
         self.listed: list[OpenPRRef] = []
+        self.cutoffs: list[float | None] = []
 
     async def get_open_pr(self, owner, repo, number):
         return self.open_pr
 
-    async def list_in_progress_check_runs(self, owner, repo, sha):
+    async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
+        self.cutoffs.append(started_before)
         return self.runs
 
     async def finish_check_run(self, pr_info, run_id, conclusion, *, title="", summary="", **_):
@@ -900,3 +902,68 @@ class TestReviewRound4:
         assert _status(db, old) == "queued"
         rows = real.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0]
         assert rows == 1
+
+
+class TestReviewRound5:
+    def test_redelivery_takes_over_a_row_a_dead_process_left_running(self, db, monkeypatch):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        monkeypatch.setattr(review_jobs, "PROCESS_STARTED", time.time() + 1)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        # A row this process claimed is shared, not taken over.
+        monkeypatch.setattr(review_jobs, "PROCESS_STARTED", time.time() - 60)
+        assert review_jobs.claim_job(db, jid) == review_jobs.SHARED
+
+    async def test_startup_cancels_only_checks_started_before_the_process(
+        self, db, app_auth, monkeypatch
+    ):
+        _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        assert provider.cutoffs and all(
+            c is not None and c <= review_jobs.PROCESS_STARTED for c in provider.cutoffs
+        )
+
+    async def test_resumed_job_keeps_its_pending_check_cleanup(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+
+        class Stuck(FakeProvider):
+            async def finish_check_run(self, *_a, **_k):
+                raise RuntimeError("github down")
+
+        monkeypatch.setattr(runner, "_provider", lambda *_: Stuck(open_pr=_ref()))
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_awaited_once()
+        assert review_jobs.get_job(db, jid).check_open_before > 0
+        review_jobs.set_status(db, jid, review_jobs.DONE)  # the resumed review finished
+        assert [j.id for j in review_jobs.list_open_checks(db)] == [jid]
+
+    async def test_failure_after_requeue_still_closes_the_row(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+
+        def boom(*_a, **_k):
+            raise RuntimeError("bad payload")
+
+        monkeypatch.setattr(runner, "build_payload", boom)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        job = review_jobs.get_job(db, jid)
+        assert (job.status, job.error_code) == ("abandoned", "RECOVERY_ERROR")
+
+
+def test_check_run_start_times_are_read_safely():
+    from mira.providers.github import _epoch
+
+    assert _epoch("2026-12-02T00:00:00Z") == 1796169600.0
+    assert _epoch(None) == float("inf")  # unknown start: never cancelled
+    assert _epoch("yesterday") == float("inf")
