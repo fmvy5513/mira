@@ -86,6 +86,10 @@ from mira.security.secrets_scan import scan_secrets
 logger = logging.getLogger(__name__)
 
 
+class _HeadMoved(Exception):
+    """The PR head moved while this review was reading the diff."""
+
+
 def _audit_drop(c: ReviewComment, stage: str, reason: str = "") -> dict:
     """Audit entry for a comment removed by a pipeline stage."""
     return {
@@ -1035,22 +1039,7 @@ class ReviewEngine:
             # its own review, so this one reviews nothing.
             logger.info("Review of %s superseded by a newer head commit", pr_url)
             held = self.retry_info.state.check_run_id if self.retry_info else None
-            if held is not None:
-                try:
-                    await self.provider.finish_check_run(
-                        pr_info,
-                        held,
-                        "neutral",
-                        title="Code Review Superseded",
-                        summary="A newer push replaced this commit. The new commit has its own review.",
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to close check run for %s: %s", pr_url, exc)
-            return ReviewResult(
-                summary="Superseded by a newer push.",
-                skipped_reason="Superseded by a newer push",
-                superseded=True,
-            )
+            return await self._superseded(pr_info, held)
 
         delivery_handle = None
         if not self.dry_run:
@@ -1071,6 +1060,12 @@ class ReviewEngine:
         run_id = await self._start_check(pr_info)
         try:
             result = await self._review_pr(pr_info)
+        except _HeadMoved:
+            # The diff was read after a newer push: it is not this commit's
+            # diff, so this commit gets no verdict from it.
+            logger.info("Review of %s superseded: the head moved while reading the diff", pr_url)
+            await finish_delivery(None)
+            return await self._superseded(pr_info, run_id)
         except BaseException as exc:
             await finish_delivery(None)
             key = "retrying" if self._retry_pending() and is_transient_error(exc) else "failure"
@@ -1083,6 +1078,38 @@ class ReviewEngine:
         await finish_delivery(result)
         await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
         return result
+
+    async def _superseded(self, pr_info: PRInfo, run_id: int | None) -> ReviewResult:
+        """Close this commit's check as superseded; the newer head has its own review."""
+        if run_id is not None and self.provider is not None:
+            try:
+                await self.provider.finish_check_run(
+                    pr_info,
+                    run_id,
+                    "neutral",
+                    title="Code Review Superseded",
+                    summary="A newer push replaced this commit. The new commit has its own review.",
+                )
+            except Exception as exc:
+                logger.warning("Failed to close check run for %s: %s", pr_info.url, exc)
+        return ReviewResult(
+            summary="Superseded by a newer push.",
+            skipped_reason="Superseded by a newer push",
+            superseded=True,
+        )
+
+    async def _ensure_head_unchanged(self, pr_info: PRInfo) -> None:
+        """Raise _HeadMoved when the PR head is no longer the commit under review.
+
+        Run after the diff is read: the diff APIs serve the PR's CURRENT head,
+        so a push between reading the metadata and reading the diff would
+        otherwise pair the newer diff with the older commit's check.
+        """
+        if not pr_info.head_sha or self.provider is None:
+            return
+        now = await self.provider.get_pr_info(pr_info.url)
+        if now.head_sha and now.head_sha != pr_info.head_sha:
+            raise _HeadMoved(now.head_sha)
 
     async def _review_pr(self, pr_info: PRInfo) -> ReviewResult:
         """Core review pipeline: review the fetched PR and post results.
@@ -1117,6 +1144,8 @@ class ReviewEngine:
             _resolve_threads(),
             self.provider.get_pr_diff(pr_info),
         )
+
+        await self._ensure_head_unchanged(pr_info)
 
         threads_checked, llm_resolved, unresolved_threads, thread_decisions = thread_result
 

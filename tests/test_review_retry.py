@@ -596,6 +596,19 @@ class TestRetryFollowups:
         engine._review_pr.assert_not_awaited()
         provider.start_check_run.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_head_moved_during_diff_read_posts_nothing(self, provider: AsyncMock) -> None:
+        import dataclasses
+
+        first = provider.get_pr_info.return_value
+        provider.get_pr_info.side_effect = [first, dataclasses.replace(first, head_sha="newsha")]
+        provider.get_pr_diff.return_value = "diff --git a/x b/x" + chr(10)
+        engine = _engine(provider)
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        provider.post_review.assert_not_awaited()
+        assert _finish_args(provider)[0] == "neutral"
+
     def test_failure_reply_recommends_review_unless_progress_is_saved(self) -> None:
         exc = RuntimeError("x")
         assert "`@mira review`" in _manual_failure_reply("a", "@mira", exc)
