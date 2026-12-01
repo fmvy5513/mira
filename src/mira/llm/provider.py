@@ -242,8 +242,10 @@ class LLMProvider(OpenAICompatibleProvider):
         choice = data["choices"][0]
         message = choice["message"]
         tool_calls = message.get("tool_calls") or []
-        # A refusal is not a missing tool call: it must not reach a backup.
-        if not tool_calls and _chat_refused(choice):
+        # A refusal or a filtered stop is checked before any tool call: a
+        # partial call cut off by the filter must not pass for an answer,
+        # and a refusal must not reach a backup.
+        if _chat_refused(choice):
             raise NonRetriableLLMError("completion_blocked", protocol="chat")
 
         if force_tool:
@@ -350,8 +352,7 @@ class LLMProvider(OpenAICompatibleProvider):
         self._account_usage(data)
         choice = data["choices"][0]
         message = dict(choice["message"])
-        blank = not message.get("tool_calls") and not (message.get("content") or "").strip()
-        if blank and _chat_refused(choice):
+        if _chat_refused(choice):
             raise NonRetriableLLMError("completion_blocked", protocol="chat")
         if choice.get("finish_reason"):
             message["finish_reason"] = choice["finish_reason"]

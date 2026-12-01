@@ -325,10 +325,10 @@ class ResponsesProvider(OpenAICompatibleProvider):
 
         # Check for tool calls in the response
         output = data.get("output", [])
-        # A refusal is not a missing tool call: it must not reach a backup.
-        if not any(item.get("type") == "function_call" for item in output) and (
-            _responses_refused(data)
-        ):
+        # A refusal or a filtered stop is checked before any tool call: a
+        # partial call cut off by the filter must not pass for an answer,
+        # and a refusal must not reach a backup.
+        if _responses_refused(data):
             raise NonRetriableLLMError("completion_blocked", protocol="responses")
         if force_tool:
             for item in output:
@@ -413,8 +413,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
             data = resp.json()
 
         self._account_usage(data)
-        no_call = not any(item.get("type") == "function_call" for item in data.get("output") or [])
-        if no_call and not (_output_text(data) or "").strip() and _responses_refused(data):
+        if _responses_refused(data):
             raise NonRetriableLLMError("completion_blocked", protocol="responses")
         return _response_message(data)
 

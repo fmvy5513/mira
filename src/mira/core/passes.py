@@ -18,7 +18,7 @@ from mira.config import load_config
 from mira.dashboard.models_config import llm_config_for
 from mira.exceptions import ResponseParseError, StructuredOutputError
 from mira.llm import create_llm
-from mira.llm.base import LLMProviderProtocol
+from mira.llm.base import LLMProviderProtocol, is_blocked
 from mira.llm.prompts.review import (
     build_dependency_review_prompt,
     build_security_review_prompt,
@@ -49,6 +49,8 @@ class AgenticLoopResult:
     tool_calls: list[dict] = field(default_factory=list)
     last_content: str = ""
     error: str | None = None
+    # The provider refused (content policy): nothing is forced or retried.
+    blocked: bool = False
 
 
 class PassResult(list):
@@ -80,6 +82,7 @@ def _agentic_result(value: object) -> AgenticLoopResult:
         tool_calls=getattr(value, "tool_calls", []) or [],
         last_content=getattr(value, "last_content", "") or "",
         error=getattr(value, "error", None),
+        blocked=bool(getattr(value, "blocked", False)),
     )
 
 
@@ -365,7 +368,7 @@ async def agentic_review_loop(
         except Exception as exc:
             logger.warning("Agentic hop %d failed: %s", hop + 1, exc)
             error = f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
-            if not investigated:
+            if is_blocked(exc) or not investigated:
                 # Nothing gathered yet: report it; the caller's single-shot
                 # path is the better recovery than forcing an empty transcript.
                 return AgenticLoopResult(
@@ -374,6 +377,7 @@ async def agentic_review_loop(
                     tool_calls=calls_made,
                     last_content=last_content,
                     error=error,
+                    blocked=is_blocked(exc),
                 )
             # Evidence already gathered is worth a submission.
             return await _force_and_finish(
@@ -660,6 +664,7 @@ async def _security_scan_once(
     raw = ""
     hops: int | None = None
     loop_error = ""
+    blocked = False
     if executor is not None:
         try:
             result = _agentic_result(
@@ -668,6 +673,7 @@ async def _security_scan_once(
             raw = result.raw_arguments
             hops = result.hops or None
             loop_error = result.error or ""
+            blocked = result.blocked
             if not raw:
                 logger.debug(
                     "Security agentic loop ended without submit_review (hops=%s, cap=%s): %s",
@@ -682,6 +688,11 @@ async def _security_scan_once(
             )
             loop_error = f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
             raw = ""
+    if blocked:
+        # A refusal is an answer: no one-shot or main-LLM retry.
+        return _SecurityScanOutcome(
+            failure=_chunk_failure(files, "security pass blocked", hops=hops, excerpt=loop_error)
+        )
     try:
         if not raw:
             raw = await sec_llm.complete_with_tools(
@@ -692,7 +703,7 @@ async def _security_scan_once(
             )
     except Exception as exc:
         # Retry on the main LLM rather than drop the security pass entirely.
-        if sec_llm is not fallback_llm:
+        if sec_llm is not fallback_llm and not is_blocked(exc):
             logger.warning(
                 "Security pass on security tier failed (%s); retrying on review LLM",
                 exc,

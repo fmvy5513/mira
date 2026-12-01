@@ -184,7 +184,7 @@ def _fence_openers(text: str) -> list[tuple[int, str]]:
                 after = idx + 3 + len(label)
                 openers.append((pos + after, label.lower()))
                 rest = line[after:]
-                closed = rest.strip() and _last_fence_outside_strings(rest) not in (-1, 0)
+                closed = bool(rest.strip()) and _last_fence_outside_strings(rest) != -1
                 in_block = not closed
         pos += len(line) + 1
     return openers

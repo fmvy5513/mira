@@ -290,11 +290,33 @@ async def test_nonblank_text_preserves_existing_metadata_policy(completion, prot
 @pytest.mark.parametrize("protocol", ["chat", "responses"])
 @pytest.mark.parametrize("cue", ["refusal", "filter"])
 @pytest.mark.parametrize("path", ["review", "agentic"])
-async def test_tool_path_refusal_is_terminal_and_reaches_no_backup(completion, protocol, cue, path):
+@pytest.mark.parametrize("shape", ["plain", "partial_call", "fallback_model"])
+async def test_tool_path_refusal_is_terminal_and_reaches_no_backup(
+    completion, protocol, cue, path, shape
+):
     from mira.config import FallbackModelConfig
     from mira.llm.fallback_chain import FallbackChainProvider
 
-    payload = _reply(protocol, "")
+    payload = _reply(protocol, "partial text" if shape == "partial_call" else "")
+    if shape == "partial_call":
+        # A filtered stop cut the reply mid tool call: still a refusal.
+        if protocol == "chat":
+            payload["choices"][0]["message"]["tool_calls"] = [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "other_tool", "arguments": '{"summ'},
+                }
+            ]
+        else:
+            payload["output"].append(
+                {
+                    "type": "function_call",
+                    "name": "other_tool",
+                    "call_id": "c1",
+                    "arguments": '{"summ',
+                }
+            )
     if protocol == "chat":
         choice = payload["choices"][0]
         if cue == "refusal":
@@ -305,8 +327,18 @@ async def test_tool_path_refusal_is_terminal_and_reaches_no_backup(completion, p
         payload["status"] = "incomplete"
         payload["incomplete_details"] = {"reason": "content_filter"}
     else:
-        payload["output"][-1]["content"] = [{"type": "refusal", "refusal": "SYNTHETIC_REFUSAL"}]
-    provider, _ = completion(protocol, lambda body, number: payload)
+        message = next(item for item in payload["output"] if item["type"] == "message")
+        message["content"] = [{"type": "refusal", "refusal": "SYNTHETIC_REFUSAL"}]
+
+    def reply(body, number):
+        # With a same-endpoint fallback model, the primary is down and the
+        # fallback model is the one that refuses.
+        if shape == "fallback_model" and body["model"] == "primary":
+            raise httpx.ConnectError("synthetic outage")
+        return payload
+
+    fallback = "fallback" if shape == "fallback_model" else None
+    provider, _ = completion(protocol, reply, fallback=fallback)
 
     class Backup:
         calls = 0
