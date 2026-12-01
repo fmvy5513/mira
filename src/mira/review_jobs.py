@@ -59,9 +59,17 @@ _ADD_SENDER = "ALTER TABLE review_jobs ADD COLUMN sender TEXT NOT NULL DEFAULT '
 _ADD_CHECK_OPEN = (
     "ALTER TABLE review_jobs ADD COLUMN check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0"
 )
+# Copies an earlier build's 0/1 marker into the cutoff column.
+_COPY_OLD_CHECK_OPEN = (
+    "UPDATE review_jobs SET check_open_before=updated_at "
+    "WHERE check_open=1 AND check_open_before=0"
+)
 # When this process started: a ``running`` row claimed before it was left by
 # a dead process, and a live redelivery may take it over (claim_job).
 PROCESS_STARTED = time.time()
+# Seconds after startup before such a takeover: during a deploy the previous
+# container may still be finishing its review for a short while.
+TAKEOVER_GRACE_SECONDS = 600.0
 
 
 class JobPersistError(Exception):
@@ -132,6 +140,8 @@ def _ensure(db: Any) -> None:
             db._sqlite_conn.execute(_ADD_SENDER)
         if "check_open_before" not in cols:
             db._sqlite_conn.execute(_ADD_CHECK_OPEN)
+        if "check_open" in cols:
+            db._sqlite_conn.execute(_COPY_OLD_CHECK_OPEN)
         db._sqlite_conn.commit()
     else:
         with db._pg_cursor() as cur:
@@ -140,6 +150,12 @@ def _ensure(db: Any) -> None:
                     cur.execute(stmt)
             cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
+            cur.execute(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='review_jobs' AND column_name='check_open'"
+            )
+            if cur.fetchone():
+                cur.execute(_COPY_OLD_CHECK_OPEN)
         db._pg_commit()
     db._review_jobs_ready = True
 
@@ -589,14 +605,29 @@ def claim_job(db: Any, job_id: int) -> str:
     """Atomically move a queued job to running for this handler.
 
     A ``running`` row claimed before this process started was left by a dead
-    process: a redelivery takes it over, or nothing would ever close it.
+    process: once the deploy grace has passed, a redelivery takes it over, or
+    nothing would ever close it. Its old check is then remembered
+    (``check_open_before``) for startup recovery to cancel.
     """
     now = time.time()
+    orphan_after = PROCESS_STARTED + TAKEOVER_GRACE_SECONDS
     claimed = _update(
         db,
-        "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=? "
-        "WHERE id=? AND (status='queued' OR (status='running' AND started_at<?))",
-        (RUNNING, now, now, job_id, PROCESS_STARTED),
+        "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=?, "
+        "check_open_before=CASE WHEN status='running' AND check_open_before<? THEN ? "
+        "ELSE check_open_before END "
+        "WHERE id=? AND (status='queued' OR (status='running' AND started_at<? AND ?>=?))",
+        (
+            RUNNING,
+            now,
+            now,
+            PROCESS_STARTED,
+            PROCESS_STARTED,
+            job_id,
+            PROCESS_STARTED,
+            now,
+            orphan_after,
+        ),
     )
     if claimed:
         return CLAIMED

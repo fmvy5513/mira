@@ -909,7 +909,12 @@ class TestReviewRound5:
         jid = _job(db)
         review_jobs.mark_running(db, jid)
         monkeypatch.setattr(review_jobs, "PROCESS_STARTED", time.time() + 1)
+        # Within the deploy grace the previous container may still own it.
+        assert review_jobs.claim_job(db, jid) == review_jobs.SHARED
+        monkeypatch.setattr(review_jobs, "TAKEOVER_GRACE_SECONDS", -10)
         assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        # Its old check is remembered for startup recovery.
+        assert review_jobs.get_job(db, jid).check_open_before == review_jobs.PROCESS_STARTED
         # A row this process claimed is shared, not taken over.
         monkeypatch.setattr(review_jobs, "PROCESS_STARTED", time.time() - 60)
         assert review_jobs.claim_job(db, jid) == review_jobs.SHARED
@@ -967,3 +972,40 @@ def test_check_run_start_times_are_read_safely():
     assert _epoch("2026-12-02T00:00:00Z") == 1796169600.0
     assert _epoch(None) == float("inf")  # unknown start: never cancelled
     assert _epoch("yesterday") == float("inf")
+
+
+def test_old_check_open_marker_survives_the_upgrade(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL "
+        "DEFAULT 'github', owner TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL DEFAULT 0, pr_title TEXT NOT "
+        "NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'webhook', sender TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, error_code "
+        "TEXT NOT NULL DEFAULT '', created_at DOUBLE PRECISION NOT NULL DEFAULT 0, started_at "
+        "DOUBLE PRECISION NOT NULL DEFAULT 0, finished_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
+        "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0, check_open INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "INSERT INTO review_jobs (owner, repo, pr_number, head_sha, status, updated_at, "
+        "check_open) VALUES ('o','r',1,'a','abandoned',123.0,1)"
+    )
+    conn.commit()
+
+    class Db:
+        _sqlite_conn = conn
+
+    review_jobs._ensure(Db())
+    row = conn.execute("SELECT check_open_before FROM review_jobs").fetchone()
+    assert row[0] == 123.0
+
+
+def test_check_runs_in_the_cutoff_second_are_left_alone():
+    from mira.providers.github import _epoch
+
+    cutoff = _epoch("2026-12-02T00:00:00Z") + 0.5
+    assert _epoch("2026-12-02T00:00:00Z") + 1 > cutoff  # same second: kept
+    assert _epoch("2026-12-01T23:59:59Z") + 1 <= cutoff  # earlier second: cancelled

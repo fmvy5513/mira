@@ -818,6 +818,9 @@ async def handle_pull_request(
                 break
             if ref is None or not ref.labels_known or PAUSE_LABEL in ref.labels:
                 break
+            if ref.private is None:
+                # Unknown visibility would leave a stale cached value in use.
+                break
             visibility[0] = ref.private
             result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is

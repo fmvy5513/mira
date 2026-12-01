@@ -686,8 +686,9 @@ class GitHubProvider(BaseProvider):
         """Ids of this app's still ``in_progress`` Mira check runs on a commit.
 
         ``started_before`` (epoch seconds): only runs GitHub says started
-        before then. A run whose start is unknown is left out: it may be a
-        live review's.
+        before then. Start times are whole seconds, so a run in the cutoff's
+        own second is left out, as is one whose start is unknown: either may
+        be a live review's.
         """
         if not sha:
             return []
@@ -706,7 +707,7 @@ class GitHubProvider(BaseProvider):
             raise ProviderError(f"GitHub GET {url} -> {resp.status_code}")
         runs = [r for r in resp.json().get("check_runs", []) if "id" in r]
         if started_before is not None:
-            runs = [r for r in runs if _epoch(r.get("started_at")) < started_before]
+            runs = [r for r in runs if _epoch(r.get("started_at")) + 1 <= started_before]
         return [int(r["id"]) for r in runs]
 
     async def start_check_run(
