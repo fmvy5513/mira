@@ -24,18 +24,27 @@ export function withSavedUrl(rows: FallbackModelView[]): BackupRow[] {
 }
 
 /**
- * The base URL as the server keys a saved key: origin plus path, no trailing
- * slash, default port dropped. Rows with the same value share one key.
- * Mirrors `normalize_endpoint` on the server; an unparsable URL is its own key.
+ * The base URL as the server keys a saved key: lower-case scheme and host,
+ * default port dropped, path kept exactly as typed without a trailing slash.
+ * Rows with the same value share one key. Mirrors `normalize_endpoint` on the
+ * server, so it does not use `new URL()`: that re-encodes the path and the
+ * host, and would merge base URLs the server keeps apart. A URL it cannot
+ * read is its own key.
  */
 export function endpointKey(url: string): string {
   const raw = url.trim()
-  try {
-    const u = new URL(raw)
-    return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`
-  } catch {
-    return raw
-  }
+  const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)$/i.exec(raw)
+  if (!m) return raw
+  const scheme = m[1].toLowerCase()
+  const authority = m[2].slice(m[2].lastIndexOf("@") + 1)
+  const hp = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(authority)
+  if (!hp || !hp[1]) return raw
+  const host = hp[1].toLowerCase()
+  const port = hp[2] ? Number(hp[2]) : null
+  const fallback = scheme === "https" ? 443 : 80
+  const origin =
+    `${scheme}://${host}` + (port && port !== fallback ? `:${port}` : "")
+  return origin + m[3].replace(/\/+$/, "")
 }
 
 /** Whether a saved key will still be used for this row after a save. */

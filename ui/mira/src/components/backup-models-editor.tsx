@@ -22,6 +22,8 @@ type Recovery = {
   // 1-based number of the first backup that uses this base URL.
   first: number
   choice: "key" | "none" | null
+  // 1-based number of the backup that holds the typed key, if any.
+  keyRow: number | null
 }
 
 function keyStatus(
@@ -41,7 +43,7 @@ function keyStatus(
   if (row.api_key?.trim()) return "The new key is saved when you save."
   if (recovery) {
     if (recovery.choice === "key") {
-      return `Uses the key entered for this base URL (Backup ${recovery.first}).`
+      return `Uses the key entered on Backup ${recovery.keyRow}, which has the same base URL.`
     }
     if (recovery.choice === "none") return "Mira sends this base URL no key."
     return recovery.first === number
@@ -97,9 +99,15 @@ export function BackupModelsEditor({
     rows.forEach((r, i) => {
       if (usesServerVariable(r)) return
       const k = endpointKey(r.base_url)
-      const rec = recoveries.get(k) ?? { first: i + 1, choice: null }
-      if (r.api_key?.trim()) rec.choice = "key"
-      else if (r.clear_key && rec.choice === null) rec.choice = "none"
+      const rec: Recovery = recoveries.get(k) ?? {
+        first: i + 1,
+        choice: null,
+        keyRow: null,
+      }
+      if (r.api_key?.trim()) {
+        rec.choice = "key"
+        rec.keyRow ??= i + 1
+      } else if (r.clear_key && rec.choice === null) rec.choice = "none"
       recoveries.set(k, rec)
     })
   }
