@@ -384,6 +384,8 @@ async def test_truncated_refusal_is_not_overwritten_by_the_budget_retry(completi
         return payload if number == 1 else _reply("chat", _GOOD)
 
     provider, requests = completion("chat", reply)
+    # A budget below the retry budget, so a cut-off reply would be retried.
+    provider.config.max_tokens = 1024
     messages = [{"role": "user", "content": "Synthetic task"}]
     with pytest.raises(NonRetriableLLMError) as error:
         if path == "complete":
