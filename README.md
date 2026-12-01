@@ -206,6 +206,39 @@ filter:
   max_comments: 10
 ```
 
+### Durable reviews and the catch-up sweep
+
+Each accepted PR review is stored as a job in the app database (`review_jobs`:
+repo, PR, head SHA, installation, status, attempts, and an error *code* only,
+never error text). A newer head SHA supersedes older queued jobs for the same PR.
+
+* **Restart recovery.** On startup Mira closes any Mira check run a dead process
+  left `in_progress` (neutral, "comment `@<bot> review` to run it again") and
+  resumes interrupted jobs that are recent, whose PR is still open and whose head
+  SHA is unchanged.
+* **Sweep.** Every few minutes Mira lists open PRs of installed GitHub repos and
+  reviews those whose current head has no review (a missed webhook, a failed
+  review). It applies the same filters as the webhook path: author filters,
+  `filter.allowed_base_branches`, the `mira-paused` label, `@bot ignore`, and
+  `review.review_on_synchronize`.
+
+```yaml
+# mira.yaml (deployment-wide)
+jobs:
+  resume_on_startup: true
+  resume_max_age_hours: 24
+  sweep_enabled: true          # false = off switch
+  sweep_interval_minutes: 10
+  sweep_max_prs: 5             # reviews started per sweep
+  sweep_max_age_hours: 48      # only PRs updated this recently
+  sweep_prs_per_repo: 30
+  sweep_max_failures: 3        # give up on a head SHA after this many failed jobs
+```
+
+The sweep and recovery run inside the server process and assume a **single Mira
+instance**. With several instances, set `jobs.sweep_enabled: false` and
+`jobs.resume_on_startup: false` on all but one.
+
 → Full schema and every key: [Configuration docs](https://docs.miracode.ai/configuration).
 
 For code-index summaries over an OpenAI-compatible Chat or Responses endpoint,

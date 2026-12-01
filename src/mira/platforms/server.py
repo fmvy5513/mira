@@ -127,7 +127,24 @@ def create_app(
             )
         )
 
+        # Durable review jobs: resume what a restart interrupted, then sweep
+        # for open PRs whose head has no review. GitHub App installs only.
+        jobs_task = None
+        if app_auth is not None:
+            from mira.review_job_runner import run_forever as run_review_jobs
+
+            jobs_task = asyncio.create_task(run_review_jobs(app_auth, bot_name))
+            jobs_task.add_done_callback(
+                lambda t: (
+                    logger.warning("Review job runner crashed: %s", t.exception())
+                    if not t.cancelled() and t.exception()
+                    else None
+                )
+            )
+
         yield
+        if jobs_task is not None and not jobs_task.done():
+            jobs_task.cancel()
         if backfill_task is not None and not backfill_task.done():
             backfill_task.cancel()
         if forgejo_auth is not None and not fj_task.done():

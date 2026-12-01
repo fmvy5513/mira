@@ -209,6 +209,29 @@ def _normalize_permission(permission: str | None) -> str | None:
     return None
 
 
+def _open_pr_ref(pr: Any) -> OpenPRRef:
+    """Build an :class:`OpenPRRef` from a PyGithub pull request."""
+    try:
+        labels = [str(lbl.name) for lbl in (pr.labels or [])]
+    except Exception:  # noqa: BLE001 - labels are optional detail
+        labels = []
+    updated = getattr(pr, "updated_at", None)
+    updated_at = updated.timestamp() if isinstance(updated, datetime) else 0.0
+    return OpenPRRef(
+        number=pr.number,
+        title=pr.title or "",
+        body=pr.body or "",
+        head_sha=pr.head.sha or "",
+        author=(pr.user.login if pr.user else ""),
+        draft=bool(pr.draft),
+        base_ref=pr.base.ref if pr.base else "",
+        head_ref=pr.head.ref if pr.head else "",
+        url=pr.html_url,
+        labels=labels,
+        updated_at=updated_at,
+    )
+
+
 class GitHubProvider(BaseProvider):
     """GitHub code hosting provider."""
 
@@ -419,22 +442,7 @@ class GitHubProvider(BaseProvider):
         def _fetch() -> list[OpenPRRef]:
             gh_repo = gh.get_repo(f"{owner}/{repo}")
             pulls = gh_repo.get_pulls(state="open", sort="updated", direction="desc")
-            out: list[OpenPRRef] = []
-            for pr in itertools.islice(pulls, limit):
-                out.append(
-                    OpenPRRef(
-                        number=pr.number,
-                        title=pr.title or "",
-                        body=pr.body or "",
-                        head_sha=pr.head.sha or "",
-                        author=(pr.user.login if pr.user else ""),
-                        draft=bool(pr.draft),
-                        base_ref=pr.base.ref if pr.base else "",
-                        head_ref=pr.head.ref if pr.head else "",
-                        url=pr.html_url,
-                    )
-                )
-            return out
+            return [_open_pr_ref(pr) for pr in itertools.islice(pulls, limit)]
 
         try:
             return await asyncio.to_thread(_fetch)
@@ -636,6 +644,40 @@ class GitHubProvider(BaseProvider):
             "Authorization": f"token {token}",
             "Accept": "application/vnd.github+json",
         }
+
+    async def get_open_pr(self, owner: str, repo: str, number: int) -> OpenPRRef | None:
+        """The PR as an :class:`OpenPRRef`, or ``None`` when it is not open."""
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        @_retry_transient
+        def _fetch() -> OpenPRRef | None:
+            pr = gh.get_repo(f"{owner}/{repo}").get_pull(number)
+            return _open_pr_ref(pr) if pr.state == "open" else None
+
+        try:
+            return await asyncio.to_thread(_fetch)
+        except Exception as e:
+            raise ProviderError(f"Failed to fetch PR: {e}") from e
+
+    async def list_in_progress_check_runs(self, owner: str, repo: str, sha: str) -> list[int]:
+        """Ids of this app's still ``in_progress`` Mira check runs on a commit."""
+        if not sha:
+            return []
+        token = await self._resolve_token()
+        url = f"{_GITHUB_API_URL}/repos/{owner}/{repo}/commits/{sha}/check-runs"
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.get(
+                    url,
+                    params={"check_name": CHECK_RUN_NAME, "status": "in_progress"},
+                    headers=self._check_run_headers(token),
+                )
+        except (ConnectionError, TimeoutError, httpx.TransportError) as e:
+            raise ProviderError(f"GitHub GET {url} failed: {e}") from e
+        if resp.status_code != 200:
+            raise ProviderError(f"GitHub GET {url} -> {resp.status_code}")
+        return [int(r["id"]) for r in resp.json().get("check_runs", []) if "id" in r]
 
     async def start_check_run(
         self,
