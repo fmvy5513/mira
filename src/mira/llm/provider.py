@@ -80,7 +80,7 @@ class LLMProvider(OpenAICompatibleProvider):
             body.pop("temperature", None)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await self._checked_post(client, 
+            resp = await self._checked_post(client,
                 self._chat_url(),
                 headers=self._build_headers(),
                 json=body,
@@ -112,7 +112,7 @@ class LLMProvider(OpenAICompatibleProvider):
                 if omit_temperature:
                     retry_body.pop("temperature", None)
                 self._account_usage(data)
-                resp = await self._checked_post(client, 
+                resp = await self._checked_post(client,
                     self._chat_url(), headers=self._build_headers(), json=retry_body
                 )
                 self._handle_error(resp)
@@ -181,7 +181,7 @@ class LLMProvider(OpenAICompatibleProvider):
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
             started = time.monotonic()
             try:
-                resp = await self._checked_post(client, 
+                resp = await self._checked_post(client,
                     self._chat_url(),
                     headers=self._build_headers(),
                     json=body,
@@ -233,7 +233,7 @@ class LLMProvider(OpenAICompatibleProvider):
             retry_body = self._budget_exhausted_retry(body, data)
             if retry_body is not None:
                 self._account_usage(data)
-                resp = await self._checked_post(client, 
+                resp = await self._checked_post(client,
                     self._chat_url(), headers=self._build_headers(), json=retry_body
                 )
                 self._handle_error(resp)
@@ -320,7 +320,7 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_prompt_caching(body, conversation=True)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await self._checked_post(client, 
+            resp = await self._checked_post(client,
                 self._chat_url(),
                 headers=self._build_headers(),
                 json=body,
@@ -345,7 +345,7 @@ class LLMProvider(OpenAICompatibleProvider):
             retry_body = self._budget_exhausted_retry(body, data)
             if retry_body is not None:
                 self._account_usage(data)
-                resp = await self._checked_post(client, 
+                resp = await self._checked_post(client,
                     self._chat_url(), headers=self._build_headers(), json=retry_body
                 )
                 self._handle_error(resp)

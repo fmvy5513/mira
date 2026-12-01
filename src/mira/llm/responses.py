@@ -232,7 +232,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
             body.pop("temperature", None)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await self._checked_post(client, 
+            resp = await self._checked_post(client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -296,7 +296,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body, protocol="responses")
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await self._checked_post(client, 
+            resp = await self._checked_post(client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -395,7 +395,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body, protocol="responses")
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await self._checked_post(client, 
+            resp = await self._checked_post(client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
