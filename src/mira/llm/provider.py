@@ -194,7 +194,8 @@ class LLMProvider(OpenAICompatibleProvider):
         ) as client:
             started = time.monotonic()
             try:
-                resp = await client.post(
+                resp = await self._checked_post(
+                    client,
                     self._chat_url(),
                     headers=self._build_headers(),
                     json=body,

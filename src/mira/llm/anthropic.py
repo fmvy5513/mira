@@ -226,6 +226,11 @@ class AnthropicProvider:
         self.config = config
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
+        # Signed thinking blocks of agentic turns, by the turn's first tool
+        # call id: a model that thinks by default must get them back with
+        # the tool result. Kept here, never in the transcript other
+        # providers read.
+        self._thinking: dict[str, list[dict]] = {}
         self._retry = retry(
             stop=stop_after_attempt(config.max_retries),
             wait=wait_exponential(
@@ -269,6 +274,7 @@ class AnthropicProvider:
         omit_temperature: bool = False,
     ) -> dict:
         system, turns = to_anthropic_messages(messages)
+        self._replay_thinking(turns)
         out_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
         body: dict = {
             "model": _strip_model_prefix(self.config.model, self.config.base_url),
@@ -310,6 +316,20 @@ class AnthropicProvider:
             else:
                 body["tool_choice"] = {"type": "auto"}
         return body
+
+    def _replay_thinking(self, turns: list[dict]) -> None:
+        if not self._thinking:
+            return
+        for turn in turns:
+            content = turn.get("content")
+            if turn.get("role") != "assistant" or not isinstance(content, list):
+                continue
+            first = next((b.get("id") for b in content if b.get("type") == "tool_use"), None)
+            blocks = self._thinking.get(first) if first else None
+            if blocks and not any(
+                b.get("type") in ("thinking", "redacted_thinking") for b in content
+            ):
+                turn["content"] = [*blocks, *content]
 
     async def _post(self, body: dict) -> dict:
         async with guarded(
@@ -403,25 +423,31 @@ class AnthropicProvider:
         if not tools:
             raise LLMError("no_tools")
         name = force_tool or (tools[0].get("function") or tools[0])["name"]
-        data = await self._post(
-            self._body(
-                messages,
-                temperature=temperature,
-                max_tokens=None,
-                tools=tools,
-                force_tool=name,
-            )
+        body = self._body(
+            messages,
+            temperature=temperature,
+            max_tokens=None,
+            tools=tools,
+            force_tool=name,
         )
+        forced = body.get("tool_choice", {}).get("type") == "tool"
+        if not forced:
+            # The model may not be made to call the tool: ask in words.
+            ask = f"Answer only by calling the {name} tool."
+            body["system"] = "\n\n".join(p for p in (body.get("system"), ask) if p)
+        data = await self._post(body)
         uses = _tool_uses(data)
         chosen = next((u for u in uses if u.get("name") == name), uses[0] if uses else None)
         if chosen is not None and (not force_tool or chosen.get("name") == force_tool):
             return json.dumps(chosen.get("input") or {})
         text = _response_text(data)
-        if force_tool:
+        if force_tool or not forced:
+            # Prose where a submission tool was required is a failed
+            # completion, so the chain tries the next provider.
             raise StructuredOutputError(
                 "structured_output",
                 model=self.config.model,
-                tool=force_tool,
+                tool=name,
                 excerpt=" ".join(text.split())[:300] or "(empty response)",
             )
         if text.strip():
@@ -452,6 +478,16 @@ class AnthropicProvider:
             )
         )
         message: dict = {"role": "assistant", "content": _response_text(data) or None}
+        uses = _tool_uses(data)
+        thinking = [
+            b
+            for b in data.get("content") or []
+            if isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking")
+        ]
+        if thinking and uses and uses[0].get("id"):
+            if len(self._thinking) >= 256:
+                self._thinking.pop(next(iter(self._thinking)))
+            self._thinking[uses[0]["id"]] = thinking
         calls = [
             {
                 "id": use.get("id") or f"call_{i}",

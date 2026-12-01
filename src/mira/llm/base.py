@@ -19,6 +19,29 @@ from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 logger = logging.getLogger(__name__)
 
 
+_TEMPERATURE_REFUSED = re.compile(
+    r"temperature[^.]{0,80}?(unsupported|not supported|does not support|"
+    r"only the default|not allowed|is not available)|"
+    r"(unsupported|does not support|not supported)[^.]{0,40}?temperature",
+    re.IGNORECASE,
+)
+
+
+def refuses_temperature(body: str) -> bool:
+    """Whether a 400 says the set ``temperature`` itself was refused.
+
+    The error must name ``temperature`` as its parameter, or say in one
+    sentence that temperature is unsupported. A body that only lists or
+    echoes the field is not enough.
+    """
+    from mira.exceptions import refused_param
+
+    param = refused_param(body)
+    if param is not None:
+        return param == "temperature"
+    return bool(_TEMPERATURE_REFUSED.search(body[:4000]))
+
+
 @runtime_checkable
 class LLMProviderProtocol(Protocol):
     """Structural interface for LLM providers.
@@ -457,13 +480,14 @@ class OpenAICompatibleProvider:
             and isinstance(body, dict)
             and "temperature" in body
             and no_temperature is not None
-            and "temperature" in resp.text.lower()
+            and refuses_temperature(resp.text)
         ):
             logger.info("Model %s refused a set temperature; retrying without it", model)
-            no_temperature.add(model)
             body.pop("temperature", None)
             resp = await client.post(url, **kwargs)
             raise_if_http_refusal(resp)
+            if resp.status_code < 400:
+                no_temperature.add(model)
         return resp
 
     @staticmethod

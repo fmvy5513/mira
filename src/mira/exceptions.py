@@ -28,7 +28,11 @@ class DiffParseError(MiraError):
     """Error parsing a diff/patch."""
 
 
-_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+# What the page may show of an error body. A value that could be a credential
+# a gateway echoed (mixed case, digits, dashes) never matches: a parameter
+# path is lower-case words and indexes, a code or type lower-case words.
+_PARAM_RE = re.compile(r"^[a-z_]+(?:\.(?:[a-z_]+|\d{1,4}))*$")
+_WORD_RE = re.compile(r"^[a-z]+(?:_[a-z]+)*$")
 
 
 def _api_detail(body: object) -> str | None:
@@ -37,16 +41,22 @@ def _api_detail(body: object) -> str | None:
         return None
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     error = data.get("error") if isinstance(data, dict) else None
     if not isinstance(error, dict):
         return None
-    for key in ("param", "code", "type"):
+    for key, pattern in (("param", _PARAM_RE), ("code", _WORD_RE), ("type", _WORD_RE)):
         value = error.get(key)
-        if isinstance(value, str) and _IDENTIFIER_RE.match(value):
+        if isinstance(value, str) and len(value) <= 60 and pattern.match(value):
             return f"{key}: {value}"
     return None
+
+
+def refused_param(body: object) -> str | None:
+    """The request field an API error body says was refused, if it says so."""
+    detail = _api_detail(body)
+    return detail[len("param: ") :] if detail and detail.startswith("param: ") else None
 
 
 class LLMError(MiraError):
