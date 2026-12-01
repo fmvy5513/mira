@@ -431,6 +431,7 @@ class OpenAICompatibleProvider:
     def _handle_error(resp: httpx.Response) -> None:
         """Raise LLMError or NonRetriableLLMError on non-200 responses."""
         if resp.status_code != 200:
+            raise_if_http_refusal(resp)
             if 400 <= resp.status_code < 500 and resp.status_code != 429:
                 raise NonRetriableLLMError("api_error", status=resp.status_code, body=resp.text)
             raise LLMError("api_error", status=resp.status_code, body=resp.text)
@@ -649,6 +650,41 @@ def is_blocked(exc: BaseException) -> bool:
     A refusal is an answer, not an outage: no other model or endpoint is
     asked, and no forced or one-shot retry follows it."""
     return getattr(exc, "code", None) == "completion_blocked"
+
+
+# Error codes a provider uses when its content policy rejects the request
+# itself (OpenAI, Azure OpenAI and gateways in front of them).
+_CONTENT_FILTER_CODES = frozenset(
+    {"content_filter", "content_policy_violation", "responsibleaipolicyviolation"}
+)
+
+
+def is_http_refusal(resp: httpx.Response) -> bool:
+    """True when an error response is a content-policy rejection.
+
+    It is a refusal, not an outage, so it must not retire the endpoint or
+    send the request to a backup."""
+    if resp.status_code != 400:
+        return False
+    try:
+        data = resp.json()
+    except ValueError:
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return False
+    inner = error.get("innererror")
+    codes = (
+        error.get("code"),
+        error.get("type"),
+        inner.get("code") if isinstance(inner, dict) else None,
+    )
+    return any(isinstance(c, str) and c.lower() in _CONTENT_FILTER_CODES for c in codes)
+
+
+def raise_if_http_refusal(resp: httpx.Response) -> None:
+    if is_http_refusal(resp):
+        raise NonRetriableLLMError("completion_blocked", protocol="http")
 
 
 def _reraise_if_blocked(exc: BaseException) -> None:

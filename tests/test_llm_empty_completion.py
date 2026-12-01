@@ -397,3 +397,81 @@ async def test_truncated_refusal_is_not_overwritten_by_the_budget_retry(completi
             await provider.complete_agentic(messages, [tool])
     assert error.value.code == "completion_blocked"
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_style", ["chat", "responses", "anthropic"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": "content_filter", "message": "Synthetic"},
+        {"code": None, "type": "content_policy_violation", "message": "Synthetic"},
+        {"code": "invalid_request", "innererror": {"code": "ResponsibleAIPolicyViolation"}},
+    ],
+    ids=["code", "type", "azure"],
+)
+async def test_http_content_filter_is_a_refusal_not_an_outage(monkeypatch, api_style, error):
+    from mira.config import FallbackModelConfig
+    from mira.llm.anthropic import AnthropicProvider
+    from mira.llm.fallback_chain import FallbackChainProvider
+
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        return httpx.Response(400, json={"error": error})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs),
+    )
+    config = LLMConfig(
+        model="primary",
+        base_url="https://llm.example.invalid/v1",
+        api_key_env="",
+        max_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    provider_type = {
+        "chat": LLMProvider,
+        "responses": ResponsesProvider,
+        "anthropic": AnthropicProvider,
+    }[api_style]
+    provider = provider_type(config)
+
+    class Backup:
+        calls = 0
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        config = LLMConfig(model="b")
+
+        async def complete(self, *args, **kwargs):
+            Backup.calls += 1
+            return "{}"
+
+    backup = FallbackModelConfig(model="b", base_url="https://b.example.com", api_key_env="")
+    chain = FallbackChainProvider(provider, [(backup, Backup())])
+    with pytest.raises(NonRetriableLLMError) as raised:
+        await chain.complete([{"role": "user", "content": "Synthetic task"}])
+    assert raised.value.code == "completion_blocked"
+    assert Backup.calls == 0
+    assert len(requests) == 1
+
+
+def test_other_http_400_is_still_an_api_error():
+    from mira.llm.base import is_http_refusal
+
+    request = httpx.Request("POST", "https://llm.example.invalid")
+    for body in (
+        {"error": {"code": "invalid_request", "message": "content_filter mentioned in text"}},
+        {"error": "content_filter"},
+        ["content_filter"],
+    ):
+        assert not is_http_refusal(httpx.Response(400, json=body, request=request))
+    assert not is_http_refusal(httpx.Response(400, text="not json", request=request))
+    assert not is_http_refusal(
+        httpx.Response(500, json={"error": {"code": "content_filter"}}, request=request)
+    )

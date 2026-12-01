@@ -22,13 +22,14 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
-from mira.llm.base import _retriable, _strip_model_prefix
+from mira.llm.base import _retriable, _strip_model_prefix, raise_if_http_refusal
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 from mira.llm.utils import (
     _ensure_json_hint,
     _escape_lone_backslashes,
     reply_json_body,
     strict_json_payload,
+    strict_loads,
     strip_think_blocks,
 )
 
@@ -253,6 +254,7 @@ class AnthropicProvider:
                 messages_url(self.config.base_url), headers=self._headers(), json=body
             )
         if resp.status_code != 200:
+            raise_if_http_refusal(resp)
             if 400 <= resp.status_code < 500 and resp.status_code != 429:
                 raise NonRetriableLLMError("api_error", status=resp.status_code, body=resp.text)
             raise LLMError("api_error", status=resp.status_code, body=resp.text)
@@ -431,13 +433,13 @@ def _usable_json(body: str) -> bool | str | None:
     None: not JSON at all.
     """
     try:
-        json.loads(body)
+        strict_loads(body)
         return True
     except (ValueError, RecursionError):
         pass
     for candidate in (body, _escape_lone_backslashes(body)):
         try:
-            parsed = json.loads(candidate, strict=False)
+            parsed = strict_loads(candidate, strict=False)
         except (ValueError, RecursionError):
             continue
         return json.dumps(parsed, ensure_ascii=False)
