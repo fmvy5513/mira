@@ -250,7 +250,7 @@ export function SettingsPage() {
     setModelsSaved(false)
     const editsAtSave = fallbackEdits.current
     try {
-      await api.saveModels(
+      const saved = await api.saveModels(
         indexingModel,
         reviewModel,
         securityModel,
@@ -263,6 +263,8 @@ export function SettingsPage() {
       if (httpBackend) {
         setTemperatureSource(temperature === null ? "config" : "dashboard")
       }
+      // This save's own revision: the next save from this page names it.
+      if (saved.fallbacks_rev) setFallbacksRev(saved.fallbacks_rev)
       // The typed keys are saved: clear them from the page at once.
       if (fallbackEdits.current === editsAtSave) {
         setFallbacks((rows) =>
@@ -274,11 +276,12 @@ export function SettingsPage() {
       api
         .getModels()
         .then((m) => {
-          // The revision is the server's after this save, so a later save
-          // from this page is not refused as stale.
-          setFallbacksRev(m.fallbacks_rev)
           setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
           if (fallbackEdits.current !== editsAtSave) return
+          // A revision is adopted only with the rows it describes: taking
+          // another admin's revision without their rows would let this
+          // page overwrite their save.
+          setFallbacksRev(m.fallbacks_rev)
           setFallbacks(withSavedUrl(m.fallbacks ?? []))
           setConfigFallbacks(m.config_fallbacks ?? [])
         })

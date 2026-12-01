@@ -99,3 +99,74 @@ def test_guard_is_idempotent_and_skips_mock_transports():
     assert not isinstance(backend._inner, GuardedNetworkBackend)
     mock = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
     assert guarded(mock) is mock
+
+
+@pytest.mark.parametrize("host", ["fd00:ec2::254", "100.100.100.200", "::ffff:100.100.100.200"])
+def test_metadata_ips_outside_link_local_are_blocked(host):
+    assert blocked_host(host)
+
+
+@pytest.mark.parametrize("host", ["fd12:3456::1", "100.64.0.10", "192.168.1.20"])
+def test_private_gateways_stay_allowed(host):
+    assert not blocked_host(host)
+
+
+@pytest.mark.asyncio
+async def test_proxy_route_refuses_blocked_destination_before_the_proxy(monkeypatch):
+    seen: list[str] = []
+
+    class _Proxy(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            seen.append(str(request.url))
+            return httpx.Response(200)
+
+    client = httpx.AsyncClient(mounts={"all://": _Proxy()})
+    async with guarded(client):
+        with pytest.raises(httpx.ConnectError):
+            await client.get("http://169.254.169.254/latest/meta-data/")
+        _resolve_to(monkeypatch, "169.254.169.254")
+        with pytest.raises(httpx.ConnectError):
+            await client.get("https://rebind.example.com/v1")
+        _resolve_to(monkeypatch, "10.0.0.5")
+        assert (await client.get("https://gateway.internal/v1")).status_code == 200
+    assert seen == ["https://gateway.internal/v1"]
+
+
+@pytest.mark.asyncio
+async def test_env_proxy_mounts_are_guarded(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    client = guarded(httpx.AsyncClient())
+    assert client._mounts
+    assert all(
+        isinstance(t, endpoint_guard.GuardedProxyTransport)
+        for t in client._mounts.values()
+        if t is not None
+    )
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_one_deadline_covers_lookup_and_dialing(monkeypatch):
+    import anyio
+
+    async def slow(host, port, **kwargs):
+        await anyio.sleep(5)
+        return []
+
+    monkeypatch.setattr(endpoint_guard.anyio, "getaddrinfo", slow)
+    with pytest.raises(httpcore.ConnectTimeout):
+        await GuardedNetworkBackend(_Inner()).connect_tcp("slow.example.com", 443, timeout=0.1)
+
+    timeouts: list[float | None] = []
+
+    class _Slow(_Inner):
+        async def connect_tcp(self, host, port, timeout=None, **kwargs):
+            timeouts.append(timeout)
+            await anyio.sleep(0.15)
+            raise httpcore.ConnectTimeout("stub")
+
+    _resolve_to(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    with pytest.raises(httpcore.ConnectTimeout):
+        await GuardedNetworkBackend(_Slow()).connect_tcp("multi.example.com", 443, timeout=0.2)
+    assert timeouts[0] <= 0.2
+    assert len(timeouts) <= 2

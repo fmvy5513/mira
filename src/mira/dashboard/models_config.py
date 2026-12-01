@@ -255,10 +255,26 @@ def key_transport_ok(url: str) -> bool:
         return False
 
 
+def _secret_material(name: str) -> str:
+    """The secret an env variable holds; "" if unset or unreadable.
+
+    ``MIRA_GITHUB_PRIVATE_KEY`` may name a PEM file as ``@path`` (as GitHub
+    auth accepts): the file's contents are the secret, never the path.
+    """
+    value = os.environ.get(name, "").strip()
+    if name == "MIRA_GITHUB_PRIVATE_KEY" and value.startswith("@"):
+        try:
+            with open(value[1:], encoding="utf-8") as fh:
+                value = fh.read().strip()
+        except OSError:
+            return ""
+    return value
+
+
 def _key_cipher() -> tuple[Fernet, str] | None:
     """(cipher, key id) from the first deployment secret set, or None."""
     for name in _KEY_SECRET_ENVS:
-        secret = os.environ.get(name, "").strip()
+        secret = _secret_material(name)
         if not secret:
             continue
         derived = HKDF(
@@ -519,8 +535,10 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
                     db_thinking = _app_db.get_setting("review_thinking_mode")
                     db_review = _app_db.get_setting("review_model")
                 db_style = _app_db.get_setting("api_style")
-                db_fallbacks = _app_db.get_setting("fallback_models")
-                db_fallback_keys = _app_db.get_setting(FALLBACK_KEYS_SETTING)
+                # One read: a list and the keys of another save never mix.
+                snap = _app_db.get_settings_many(["fallback_models", FALLBACK_KEYS_SETTING])
+                db_fallbacks = snap["fallback_models"]
+                db_fallback_keys = snap[FALLBACK_KEYS_SETTING]
         except Exception:
             pass  # DB not available — resolve from config fields alone
 

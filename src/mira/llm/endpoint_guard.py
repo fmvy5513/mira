@@ -5,13 +5,15 @@ internal gateways included, but never at a cloud metadata service: that
 service hands out the server's own cloud credentials. Checking the URL text is
 not enough, because a host name can resolve (or later re-resolve) to such an
 address. So the check runs inside the HTTP client, on the address the socket
-actually connects to.
+actually connects to. A request sent through a proxy is checked on the
+destination host before it reaches the proxy.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -22,13 +24,20 @@ import httpx
 # Host names of cloud metadata services, refused before any DNS lookup.
 METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata", "metadata.azure.com"})
 
+# Metadata addresses outside the link-local ranges (169.254.0.0/16 and
+# fe80::/10 are refused as ranges): AWS's IPv6 instance metadata service and
+# Alibaba Cloud's metadata service.
+METADATA_IPS = frozenset(
+    {ipaddress.ip_address("fd00:ec2::254"), ipaddress.ip_address("100.100.100.200")}
+)
+
 
 def blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Link-local (cloud metadata), unspecified or multicast, also IPv4-mapped."""
+    """Link-local, unspecified, multicast or a known metadata address."""
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None:
         ip = mapped
-    return ip.is_link_local or ip.is_unspecified or ip.is_multicast
+    return ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip in METADATA_IPS
 
 
 def blocked_host(host: str) -> bool:
@@ -37,7 +46,7 @@ def blocked_host(host: str) -> bool:
     if host in METADATA_HOSTS:
         return True
     try:
-        return blocked_ip(ipaddress.ip_address(host))
+        return blocked_ip(ipaddress.ip_address(host.split("%", 1)[0]))
     except ValueError:
         return False
 
@@ -46,39 +55,42 @@ class BlockedDestinationError(httpcore.ConnectError):
     """The resolved address is one Mira may never connect to."""
 
 
+async def vetted_addresses(host: str, port: int) -> list[str]:
+    """The addresses ``host`` resolves to; refuse it if any one is blocked."""
+    if blocked_host(host):
+        raise BlockedDestinationError(f"Mira does not connect to {host}.")
+    try:
+        return [str(ipaddress.ip_address(host.strip("[]")))]
+    except ValueError:
+        pass
+    try:
+        infos = await anyio.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise httpcore.ConnectError(str(exc)) from exc
+    addresses: list[str] = []
+    for info in infos:
+        address = str(info[4][0])
+        if blocked_ip(ipaddress.ip_address(address.split("%", 1)[0])):
+            # One bad record refuses the host: never pick around it.
+            raise BlockedDestinationError(f"{host} resolves to an address Mira does not use.")
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise httpcore.ConnectError(f"{host} did not resolve.")
+    return addresses
+
+
 class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
     """Resolve the host itself, refuse a blocked address, connect to the rest.
 
     The connection is opened to the vetted IP address, so the HTTP client
     never resolves the name a second time. TLS still uses the original host
-    name (httpcore passes it to ``start_tls`` separately).
+    name (httpcore passes it to ``start_tls`` separately). One connect
+    timeout covers the lookup and every address tried.
     """
 
     def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
         self._inner = inner
-
-    async def _addresses(self, host: str, port: int) -> list[str]:
-        if blocked_host(host):
-            raise BlockedDestinationError(f"Mira does not connect to {host}.")
-        try:
-            return [str(ipaddress.ip_address(host.strip("[]")))]
-        except ValueError:
-            pass
-        try:
-            infos = await anyio.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
-        except OSError as exc:
-            raise httpcore.ConnectError(str(exc)) from exc
-        addresses: list[str] = []
-        for info in infos:
-            address = str(info[4][0])
-            if blocked_ip(ipaddress.ip_address(address.split("%", 1)[0])):
-                # One bad record refuses the host: never pick around it.
-                raise BlockedDestinationError(f"{host} resolves to an address Mira does not use.")
-            if address not in addresses:
-                addresses.append(address)
-        if not addresses:
-            raise httpcore.ConnectError(f"{host} did not resolve.")
-        return addresses
 
     async def connect_tcp(
         self,
@@ -88,13 +100,28 @@ class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def remaining() -> float | None:
+            if deadline is None:
+                return None
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise httpcore.ConnectTimeout(f"Connecting to {host} timed out.")
+            return left
+
+        try:
+            with anyio.fail_after(timeout):
+                addresses = await vetted_addresses(host, port)
+        except TimeoutError as exc:
+            raise httpcore.ConnectTimeout(f"Looking up {host} timed out.") from exc
         last: Exception | None = None
-        for address in await self._addresses(host, port):
+        for address in addresses:
             try:
                 return await self._inner.connect_tcp(
                     address,
                     port,
-                    timeout=timeout,
+                    timeout=remaining(),
                     local_address=local_address,
                     socket_options=socket_options,
                 )
@@ -117,6 +144,28 @@ class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+class GuardedProxyTransport(httpx.AsyncBaseTransport):
+    """A proxy route that refuses a blocked destination before sending.
+
+    The proxy resolves the destination itself, so this resolves the
+    destination host the same way and refuses it before the proxy sees it.
+    """
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        port = request.url.port or (443 if request.url.scheme == "https" else 80)
+        try:
+            await vetted_addresses(request.url.host, port)
+        except httpcore.ConnectError as exc:
+            raise httpx.ConnectError(str(exc), request=request) from exc
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 def guard_transport(transport: object) -> None:
     """Route a real httpx transport's connections through the guard, in place.
 
@@ -130,11 +179,16 @@ def guard_transport(transport: object) -> None:
 
 
 def guarded(client: httpx.AsyncClient) -> httpx.AsyncClient:
-    """Return ``client`` with its direct connections passing the guard.
+    """Return ``client`` with every route passing the guard.
 
-    Every LLM call wraps its client in this. Proxied requests
-    (``HTTPS_PROXY``) go to the proxy, which makes its own connection; the
-    guard applies to direct connections.
+    Every LLM call wraps its client in this: direct connections are checked
+    on the address they connect to, proxied requests (``HTTPS_PROXY``) on
+    the destination host before the proxy is contacted.
     """
     guard_transport(getattr(client, "_transport", None))
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        for pattern, transport in list(mounts.items()):
+            if transport is not None and not isinstance(transport, GuardedProxyTransport):
+                mounts[pattern] = GuardedProxyTransport(transport)
     return client

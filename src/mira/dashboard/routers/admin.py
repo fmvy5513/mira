@@ -335,12 +335,15 @@ def _checked_fallbacks(raw: object, saved_keys_value: str | None) -> tuple[str, 
         dump_fallbacks,
         fallback_approved,
         key_transport_ok,
-        load_fallback_keys,
         normalize_endpoint,
+        read_fallback_keys,
     )
 
+    read = read_fallback_keys(saved_keys_value)
     if raw is None:
-        return "", ""
+        # Keys this server cannot read are kept: restoring the secret
+        # brings them back.
+        return "", (saved_keys_value or "") if read.unreadable else ""
     if not isinstance(raw, list) or not all(isinstance(r, dict) for r in raw):
         raise HTTPException(status_code=400, detail="Backup models must be a list of backups.")
     if len(raw) > MAX_LLM_FALLBACKS:
@@ -348,7 +351,7 @@ def _checked_fallbacks(raw: object, saved_keys_value: str | None) -> tuple[str, 
             status_code=400,
             detail=f"At most {MAX_LLM_FALLBACKS} backup models are allowed.",
         )
-    saved_keys = load_fallback_keys(saved_keys_value)
+    saved_keys = read.keys
     approved = approved_fallback_endpoints()
     backups: list[FallbackModelConfig] = []
     # Per base URL: the first backup that names it, and what the backups ask
@@ -420,6 +423,12 @@ def _checked_fallbacks(raw: object, saved_keys_value: str | None) -> tuple[str, 
                 )
         backups.append(backup)
 
+    if read.unreadable and not any(actions.values()):
+        # The saved keys cannot be read with this server's secret, and no
+        # backup asks for a new key or a removal: keep them as they are, so
+        # restoring the old secret brings them back. Typing a key or
+        # removing one replaces them.
+        return dump_fallbacks(backups), saved_keys_value or ""
     new_keys: dict[str, str] = {}
     for url, wanted in actions.items():
         if wanted:
@@ -520,6 +529,8 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
     _require_admin(request)
     from mira.dashboard.models_config import API_STYLE_VALUES, THINKING_MODE_VALUES
 
+    if body.indexing_model is None or body.review_model is None:
+        raise HTTPException(status_code=400, detail="indexing_model and review_model are required.")
     if body.review_thinking_mode not in THINKING_MODE_VALUES:
         raise HTTPException(
             status_code=400,
@@ -535,6 +546,7 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
     fallbacks_value: str | None = None
     fallback_keys_value = ""
     fallbacks_rev: str | None = None
+    new_rev = uuid.uuid4().hex
     if "fallbacks" in body.model_fields_set:
         from mira.dashboard.models_config import FALLBACK_KEYS_SETTING, FALLBACK_REV_SETTING
 
@@ -570,9 +582,7 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
     settings["api_style"] = body.api_style if body.api_style != "chat" else ""
     if fallbacks_rev is None:
         _api._app_db.set_settings(settings)
-    elif not _api._app_db.set_settings_if(
-        FALLBACK_REV_SETTING, fallbacks_rev, uuid.uuid4().hex, settings
-    ):
+    elif not _api._app_db.set_settings_if(FALLBACK_REV_SETTING, fallbacks_rev, new_rev, settings):
         raise HTTPException(
             status_code=409,
             detail=(
@@ -582,7 +592,10 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
         )
 
     _api._app_db.mark_setup_complete()
-    return {"ok": True}
+    if fallbacks_rev is None:
+        return {"ok": True}
+    # The revision this save committed: the page's next save names it.
+    return {"ok": True, "fallbacks_rev": new_rev}
 
 
 @router.get("/api/admin/webhooks")

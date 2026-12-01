@@ -471,9 +471,11 @@ class ModelsResponse(BaseModel):
 
 
 class ModelsUpdate(BaseModel):
-    indexing_model: str
+    # Optional here and required by the handler: a missing-field error from
+    # the model would echo the whole request body, typed API keys included.
+    indexing_model: str | None = None
     indexing_temperature: IndexingTemperature | None = None
-    review_model: str
+    review_model: str | None = None
     security_model: str = ""
     review_thinking_mode: str = "off"
     api_style: str = "chat"

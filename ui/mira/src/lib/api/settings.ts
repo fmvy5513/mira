@@ -88,7 +88,8 @@ export const settingsApi = {
     // The backup revision the page loaded; a stale one is refused (409).
     fallbacks_rev?: string
   ) =>
-    putJson<{ ok: boolean }>("/api/settings/models", {
+    // fallbacks_rev: the revision this save committed (when backups were sent).
+    putJson<{ ok: boolean; fallbacks_rev?: string }>("/api/settings/models", {
       indexing_model,
       review_model,
       security_model,

@@ -654,6 +654,88 @@ class TestFallbackSettings:
         assert second.status_code == 409
         assert in_memory_db.get_setting("fallback_models") != "[]"
 
+    @pytest.mark.asyncio
+    async def test_save_returns_its_own_revision(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        loaded = (await self._client_call(models_http_app, "get")).json()["fallbacks_rev"]
+        first = await self._put_raw(models_http_app, {"fallbacks": [], "fallbacks_rev": loaded})
+        rev = first.json()["fallbacks_rev"]
+        assert rev and rev != loaded
+        # The page saves again with the revision its own save returned.
+        again = await self._put_raw(models_http_app, {"fallbacks": [], "fallbacks_rev": rev})
+        assert again.status_code == 200
+        plain = await self._put_raw(models_http_app, {})
+        assert "fallbacks_rev" not in plain.json()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("send_list", [True, False])
+    async def test_unrelated_save_keeps_unreadable_keys(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch, send_list
+    ):
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        monkeypatch.setenv("MIRA_SECRET_KEY", "a-different-secret")
+        current = (await self._client_call(models_http_app, "get")).json()
+        payload = {"review_thinking_mode": "off"}
+        if send_list:
+            # The page sends its rows back with blank key fields.
+            rows = [
+                {k: r[k] for k in ("model", "api_style", "base_url", "api_key_env")}
+                for r in current["fallbacks"]
+            ]
+            payload["fallbacks"] = rows
+        response = await self._put_raw(models_http_app, payload)
+        assert response.status_code == 200
+        monkeypatch.setenv("MIRA_SECRET_KEY", "test-deployment-secret")
+        assert (
+            llm_config_for("review", LLMConfig()).fallbacks[0].api_key.get_secret_value()
+            == self._KEY
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_required_field_does_not_echo_the_key(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        import httpx
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=models_http_app, raise_app_exceptions=False),
+            base_url="http://test.invalid",
+        ) as client:
+            response = await client.put(
+                "/api/settings/models",
+                json={"fallbacks": [{**self._TYPED, "api_key": self._KEY}]},
+            )
+        assert response.status_code == 400
+        assert self._KEY not in response.text
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    def test_runtime_reads_list_and_keys_in_one_read(self, in_memory_db, monkeypatch):
+        calls = []
+        real = in_memory_db.get_settings_many
+
+        def spy(keys):
+            calls.append(list(keys))
+            return real(keys)
+
+        monkeypatch.setattr(in_memory_db, "get_settings_many", spy)
+        llm_config_for("review", LLMConfig())
+        assert any({"fallback_models", "fallback_keys"} <= set(c) for c in calls)
+
+    def test_secret_from_a_private_key_file_uses_its_contents(self, tmp_path, monkeypatch):
+        from mira.dashboard import models_config
+
+        monkeypatch.delenv("MIRA_SECRET_KEY")
+        pem = tmp_path / "app.pem"
+        pem.write_text("-----BEGIN KEY-----\nabc\n-----END KEY-----\n")
+        monkeypatch.setenv("MIRA_GITHUB_PRIVATE_KEY", f"@{pem}")
+        _, kid_file = models_config._key_cipher()
+        pem.write_text("-----BEGIN KEY-----\nother\n-----END KEY-----\n")
+        _, kid_changed = models_config._key_cipher()
+        assert kid_file != kid_changed
+        monkeypatch.setenv("MIRA_GITHUB_PRIVATE_KEY", f"@{tmp_path / 'missing.pem'}")
+        assert models_config._key_cipher() is None
+
     def test_conditional_write_on_a_file_database(self, tmp_path, monkeypatch):
         monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
         db = AppDatabase(url="", admin_password="admin")
