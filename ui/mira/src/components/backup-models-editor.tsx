@@ -7,19 +7,69 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import {
+  type BackupRow,
+  endpointKey,
+  hasSavedKey,
+  usesServerVariable,
+} from "@/lib/backup-rows"
 import type { ApprovedEndpoint, FallbackModelView } from "@/lib/api/settings"
 
 export type BackupMode = "config" | "dashboard"
 
+/** How the key of one base URL is recovered while saved keys are unreadable. */
+type Recovery = {
+  // 1-based number of the first backup that uses this base URL.
+  first: number
+  choice: "key" | "none" | null
+  // 1-based number of the backup that holds the typed key, if any.
+  keyRow: number | null
+}
+
+function keyStatus(
+  row: BackupRow,
+  recovery: Recovery | null,
+  number: number
+): string {
+  if (usesServerVariable(row)) {
+    const name = row.api_key_env.trim()
+    if (!name)
+      return "Enter the name of the server variable that holds the key."
+    if (row.key_source !== "env") return `Uses the server variable ${name}.`
+    return row.key_set
+      ? `Uses the server variable ${name}.`
+      : `The server variable ${name} is not set. Mira skips this backup.`
+  }
+  if (row.api_key?.trim()) return "The new key is saved when you save."
+  if (recovery) {
+    if (recovery.choice === "key") {
+      return `Uses the key entered on Backup ${recovery.keyRow}, which has the same base URL.`
+    }
+    if (recovery.choice === "none") return "Mira sends this base URL no key."
+    return recovery.first === number
+      ? "Enter the key again, or choose Use no key."
+      : `Same base URL as Backup ${recovery.first}: choose its key there.`
+  }
+  if (hasSavedKey(row)) {
+    return `A key is saved${row.key_hint ? ` (${row.key_hint})` : ""}. Leave the field blank to keep it.`
+  }
+  if (row.key_source === "stored" && !row.clear_key) {
+    return "The saved key belongs to the old base URL. Enter the key again."
+  }
+  if (row.clear_key) return "The saved key is removed when you save."
+  return "No key. Mira sends the request without a key."
+}
+
 type Props = {
   mode: BackupMode
   onModeChange: (mode: BackupMode) => void
-  rows: FallbackModelView[]
-  onRowsChange: (rows: FallbackModelView[]) => void
+  rows: BackupRow[]
+  onRowsChange: (rows: BackupRow[]) => void
   configRows: FallbackModelView[]
   styleOptions: { value: string; label: string }[]
-  max: number
   approved: ApprovedEndpoint[]
+  keysUnreadable: boolean
+  max: number
   error: string
 }
 
@@ -31,54 +81,72 @@ export function BackupModelsEditor({
   onRowsChange,
   configRows,
   styleOptions,
-  max,
   approved,
+  keysUnreadable,
+  max,
   error,
 }: Props) {
   const editable = mode === "dashboard"
-  const shown = editable ? rows : configRows
-  const update = (i: number, patch: Partial<FallbackModelView>) =>
+  const shown: BackupRow[] = editable ? rows : configRows
+  const update = (i: number, patch: Partial<BackupRow>) =>
     onRowsChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
+
+  // While the saved keys cannot be read, the server needs one choice per base
+  // URL (backups with one base URL share one key): a new key or no key.
+  const recovering = editable && keysUnreadable
+  const recoveries = new Map<string, Recovery>()
+  if (recovering) {
+    rows.forEach((r, i) => {
+      if (usesServerVariable(r)) return
+      const k = endpointKey(r.base_url)
+      const rec: Recovery = recoveries.get(k) ?? {
+        first: i + 1,
+        choice: null,
+        keyRow: null,
+      }
+      if (r.api_key?.trim()) {
+        rec.choice = "key"
+        rec.keyRow ??= i + 1
+      } else if (r.clear_key && rec.choice === null) rec.choice = "none"
+      recoveries.set(k, rec)
+    })
+  }
+  const recoveryOf = (r: BackupRow) =>
+    recovering && !usesServerVariable(r)
+      ? (recoveries.get(endpointKey(r.base_url)) ?? null)
+      : null
+  // Apply a key choice to every backup that shares this base URL.
+  const chooseForUrl = (i: number, patch: Partial<BackupRow>) => {
+    const k = endpointKey(rows[i].base_url)
+    onRowsChange(
+      rows.map((r, j) =>
+        j === i
+          ? { ...r, ...patch }
+          : !usesServerVariable(r) && endpointKey(r.base_url) === k
+            ? { ...r, api_key: "", clear_key: patch.clear_key === true }
+            : r
+      )
+    )
+  }
 
   return (
     <div className="space-y-3">
       <label className="text-sm font-medium">Backup models</label>
       <p className="text-xs text-muted-foreground">
         When the primary model fails (outage, quota, bad key), Mira tries these
-        endpoints in order. Up to {max}. Each backup reads its API key from an
-        environment variable on the server, for example{" "}
-        <code className="text-xs">MIRA_FALLBACK_1_KEY</code>. You never enter
-        the key itself here. The server allows only the endpoints listed in
-        mira.yaml or in <code className="text-xs">MIRA_FALLBACK_ENDPOINTS</code>
-        , each with the one key variable it was approved with.
+        endpoints in order. Up to {max}. Each one can be an OpenAI-compatible or
+        Claude-compatible API. Enter its base URL, model and API key here. The
+        key is saved encrypted on the server, sent only to that base URL over
+        https, and never shown again. If you change the base URL, enter the key
+        again.
       </p>
-      {editable && (
-        <div className="text-xs text-muted-foreground">
-          {approved.length === 0 ? (
-            "No endpoints are approved on the server yet."
-          ) : (
-            <>
-              Approved endpoints:
-              <ul className="mt-1 list-disc pl-5">
-                {approved.map((a) => (
-                  <li key={`${a.url}=${a.api_key_env}`}>
-                    <code className="text-xs">
-                      {a.any_path ? `${a.url}/…` : a.url}
-                    </code>
-                    {a.api_key_env ? (
-                      <>
-                        {" "}
-                        with <code className="text-xs">{a.api_key_env}</code>
-                      </>
-                    ) : (
-                      " with no key"
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
+      {recovering && recoveries.size > 0 && (
+        <p role="alert" className="text-sm text-destructive">
+          The saved API keys cannot be read with this server&apos;s secret. Mira
+          sends these backups no key. Restore the secret and reload, or, for
+          each base URL below, enter its key again or choose Use no key, then
+          save. Backups with one base URL share one key.
+        </p>
       )}
       <Select value={mode} onValueChange={(v) => onModeChange(v as BackupMode)}>
         <SelectTrigger>
@@ -91,73 +159,168 @@ export function BackupModelsEditor({
           <SelectItem value="dashboard">Set here</SelectItem>
         </SelectContent>
       </Select>
-      {shown.map((f, i) => (
-        <div key={i} className="space-y-2 rounded-md border p-3 text-sm">
-          <div className="flex items-center justify-between">
-            <span className="font-medium">Backup {i + 1}</span>
-            {editable && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => onRowsChange(rows.filter((_, j) => j !== i))}
-              >
-                Remove
-              </Button>
+      {shown.map((f, i) => {
+        const envMode = usesServerVariable(f)
+        const recovery = editable ? recoveryOf(f) : null
+        return (
+          <div key={i} className="space-y-2 rounded-md border p-3 text-sm">
+            <div className="flex items-center justify-between">
+              <span className="font-medium">Backup {i + 1}</span>
+              {editable && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => onRowsChange(rows.filter((_, j) => j !== i))}
+                >
+                  Remove
+                </Button>
+              )}
+            </div>
+            <Select
+              value={f.api_style}
+              disabled={!editable}
+              onValueChange={(v) =>
+                update(i, { api_style: v as FallbackModelView["api_style"] })
+              }
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {styleOptions.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Input
+              aria-label={`Backup ${i + 1} base URL`}
+              placeholder="Base URL, e.g. https://api.anthropic.com"
+              value={f.base_url}
+              disabled={!editable}
+              // A key typed for one URL is never sent to another: changing
+              // the URL drops the draft key and any pending removal.
+              onChange={(e) =>
+                update(i, {
+                  base_url: e.target.value,
+                  api_key: "",
+                  clear_key: false,
+                })
+              }
+            />
+            <Input
+              aria-label={`Backup ${i + 1} model`}
+              placeholder="Model, e.g. claude-sonnet-5-5"
+              value={f.model}
+              disabled={!editable}
+              onChange={(e) => update(i, { model: e.target.value })}
+            />
+            {editable && !envMode && (
+              <Input
+                type="password"
+                autoComplete="new-password"
+                aria-label={`Backup ${i + 1} API key`}
+                placeholder={
+                  hasSavedKey(f)
+                    ? "API key (leave blank to keep the saved key)"
+                    : "API key (leave blank if the endpoint needs none)"
+                }
+                value={f.api_key ?? ""}
+                onChange={(e) =>
+                  recovery
+                    ? chooseForUrl(i, {
+                        api_key: e.target.value,
+                        clear_key: false,
+                      })
+                    : update(i, { api_key: e.target.value, clear_key: false })
+                }
+              />
+            )}
+            {editable && envMode && (
+              <Input
+                aria-label={`Backup ${i + 1} server variable`}
+                placeholder="Server variable name, e.g. MIRA_FALLBACK_1_KEY"
+                value={f.api_key_env}
+                onChange={(e) =>
+                  update(i, { api_key_env: e.target.value, key_source: "none" })
+                }
+              />
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs text-muted-foreground">
+                {keyStatus(f, recovery, i + 1)}
+              </p>
+              {editable && envMode && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    update(i, {
+                      key_mode: "typed",
+                      api_key_env: "",
+                      key_set: false,
+                      key_source: "none",
+                    })
+                  }
+                >
+                  Enter a key instead
+                </Button>
+              )}
+              {editable && !envMode && (
+                <div className="flex gap-1">
+                  {recovery &&
+                    recovery.first === i + 1 &&
+                    recovery.choice !== "none" && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          chooseForUrl(i, { clear_key: true, api_key: "" })
+                        }
+                      >
+                        Use no key
+                      </Button>
+                    )}
+                  {hasSavedKey(f) && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        update(i, { clear_key: true, api_key: "" })
+                      }
+                    >
+                      Remove saved key
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      update(i, {
+                        key_mode: "env",
+                        api_key: "",
+                        clear_key: false,
+                      })
+                    }
+                  >
+                    Use a server variable
+                  </Button>
+                </div>
+              )}
+            </div>
+            {editable && envMode && approved.length > 0 && (
+              <p className="text-xs text-muted-foreground">
+                The server approves these pairs:{" "}
+                {approved
+                  .map((a) => `${a.url} = ${a.api_key_env || "(no key)"}`)
+                  .join("; ")}
+                .
+              </p>
             )}
           </div>
-          <Select
-            value={f.api_style}
-            disabled={!editable}
-            onValueChange={(v) =>
-              update(i, { api_style: v as FallbackModelView["api_style"] })
-            }
-          >
-            <SelectTrigger>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {styleOptions.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value}>
-                  {opt.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Input
-            aria-label={`Backup ${i + 1} base URL`}
-            placeholder="Base URL, e.g. https://api.anthropic.com"
-            value={f.base_url}
-            disabled={!editable}
-            onChange={(e) => update(i, { base_url: e.target.value })}
-          />
-          <Input
-            aria-label={`Backup ${i + 1} model`}
-            placeholder="Model, e.g. claude-sonnet-5-5"
-            value={f.model}
-            disabled={!editable}
-            onChange={(e) => update(i, { model: e.target.value })}
-          />
-          <Input
-            aria-label={`Backup ${i + 1} key variable`}
-            placeholder="Key variable, e.g. MIRA_FALLBACK_1_KEY"
-            value={f.api_key_env}
-            disabled={!editable}
-            onChange={(e) =>
-              update(i, {
-                api_key_env: e.target.value.toUpperCase(),
-                key_set: false,
-              })
-            }
-          />
-          <p className="text-xs text-muted-foreground">
-            {!f.api_key_env
-              ? "No key variable. Mira sends the request without a key."
-              : f.key_set
-                ? `${f.api_key_env} is set on the server.`
-                : `${f.api_key_env} is not set on the server, or not saved yet. Mira skips this backup until the variable is set.`}
-          </p>
-        </div>
-      ))}
+        )
+      })}
       {editable && rows.length < max && (
         <Button
           size="sm"
@@ -169,8 +332,10 @@ export function BackupModelsEditor({
                 model: "",
                 api_style: "chat",
                 base_url: "",
-                api_key_env: `MIRA_FALLBACK_${rows.length + 1}_KEY`,
+                api_key_env: "",
                 key_set: false,
+                key_source: "none",
+                key_mode: "typed",
               },
             ])
           }

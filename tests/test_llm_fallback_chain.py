@@ -934,3 +934,68 @@ def test_json_repair_never_writes_infinity():
     body = '{"score": 1e400, "summary": "line one' + nl + 'line two"}'
     result = _usable_json(body)
     assert result is None or "Infinity" not in result
+
+
+# ── Keys typed on the dashboard (no environment variable) ───────────────────
+
+
+def test_stored_key_is_the_only_key_sent(monkeypatch):
+    from pydantic import SecretStr
+
+    from mira.llm.base import _get_api_key
+    from mira.llm.fallback_chain import backup_llm_config
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "server-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "server-key")
+    backup = FallbackModelConfig(
+        model="m", base_url="https://b.example.com/v1", api_key=SecretStr("typed-key")
+    )
+    cfg = backup_llm_config(LLMConfig(api_key_env="OPENROUTER_API_KEY"), backup)
+    assert _get_api_key(cfg) == "typed-key"
+    # Without a stored key the backup sends none, never a server key.
+    no_key = backup_llm_config(LLMConfig(), backup.model_copy(update={"api_key": None}))
+    assert _get_api_key(no_key) == ""
+
+
+def test_stored_key_never_leaves_in_a_dump_or_repr():
+    from pydantic import SecretStr
+
+    backup = FallbackModelConfig(
+        model="m", base_url="https://b.example.com/v1", api_key=SecretStr("typed-key")
+    )
+    cfg = LLMConfig(fallbacks=[backup], api_key=SecretStr("typed-key"))
+    assert "typed-key" not in json.dumps(cfg.model_dump())
+    assert "typed-key" not in repr(cfg)
+
+
+@pytest.mark.asyncio
+async def test_backup_with_stored_key_is_not_skipped(monkeypatch):
+    from pydantic import SecretStr
+
+    p = _Fake("p", [LLMError("api_error", status=500, body="x")])
+    b = _Fake("b", ["ok"])
+    backup = _backup("b").model_copy(update={"api_key": SecretStr("typed-key")})
+    chain = FallbackChainProvider(p, [(backup, b)])
+    assert await chain.complete([]) == "b:ok"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_sends_the_stored_key(anthropic, monkeypatch):
+    from pydantic import SecretStr
+
+    provider, requests = anthropic([(200, _msg([{"type": "text", "text": '{"ok": 1}'}]))], env="")
+    provider.config = provider.config.model_copy(update={"api_key": SecretStr("typed-key")})
+    await provider.complete([{"role": "user", "content": "q"}])
+    assert requests[0][0].headers["x-api-key"] == "typed-key"
+
+
+def test_repo_overlay_cannot_set_an_api_key(tmp_path, monkeypatch):
+    import mira.config as mira_config
+    from mira.config import load_config
+
+    monkeypatch.setattr(
+        mira_config, "_global_defaults", {"llm": {"base_url": "https://gw.example.com/v1"}}
+    )
+    (tmp_path / ".mira.yml").write_text("llm:\n  api_key: repo-chosen\n", encoding="utf-8")
+    cfg = load_config(tmp_path / ".mira.yml")
+    assert cfg.llm.api_key is None

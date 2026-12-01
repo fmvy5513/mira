@@ -17,6 +17,7 @@ import httpx
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm.base import OpenAICompatibleProvider, _strip_model_prefix
+from mira.llm.endpoint_guard import guarded
 from mira.llm.utils import _ensure_json_hint
 
 logger = logging.getLogger(__name__)
@@ -231,7 +232,10 @@ class ResponsesProvider(OpenAICompatibleProvider):
         if omit_temperature:
             body.pop("temperature", None)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._url,
@@ -296,7 +300,10 @@ class ResponsesProvider(OpenAICompatibleProvider):
         }
         self._apply_reasoning(body, protocol="responses")
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._url,
@@ -400,7 +407,10 @@ class ResponsesProvider(OpenAICompatibleProvider):
         }
         self._apply_reasoning(body, protocol="responses")
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._url,

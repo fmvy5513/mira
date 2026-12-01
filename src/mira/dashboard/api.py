@@ -416,6 +416,11 @@ class FallbackModelView(BaseModel):
     base_url: str
     api_key_env: str
     key_set: bool
+    # "stored": a key typed on the Models page is saved for this base URL;
+    # "env": read from the server variable api_key_env; "none": no key.
+    key_source: str = "none"
+    # The stored key's last four characters, e.g. "…a1b2". Never the key.
+    key_hint: str = ""
 
 
 class ApprovedEndpointView(BaseModel):
@@ -459,20 +464,28 @@ class ModelsResponse(BaseModel):
     max_fallbacks: int = 3
     # Endpoints (origin + key variable) the deployment lets the dashboard use.
     approved_fallback_endpoints: list[ApprovedEndpointView] = []
+    # Revision of the saved backup list; send it back with a save.
+    fallbacks_rev: str = "0"
+    # Saved keys exist but this deployment's secret cannot read them.
+    fallback_keys_unreadable: bool = False
 
 
 class ModelsUpdate(BaseModel):
-    indexing_model: str
+    # Optional here and required by the handler: a missing-field error from
+    # the model would echo the whole request body, typed API keys included.
+    indexing_model: str | None = None
     indexing_temperature: IndexingTemperature | None = None
-    review_model: str
+    review_model: str | None = None
     security_model: str = ""
     review_thinking_mode: str = "off"
     api_style: str = "chat"
     # Omitted by older clients (left unchanged); null clears the dashboard
     # override so mira.yaml's list applies; [] turns backups off.
-    # Raw rows: the handler validates them so a refused URL (which may carry
-    # credentials) is never echoed back in a validation error.
-    fallbacks: list[dict[str, Any]] | None = None
+    # Raw value: the handler checks its shape and rows itself, so a refused
+    # URL or a typed API key is never echoed back in a validation error.
+    fallbacks: Any = None
+    # The backup revision the page loaded; a save over a newer one is refused.
+    fallbacks_rev: str | None = None
 
     @field_validator("indexing_temperature", mode="wrap")
     @classmethod

@@ -25,6 +25,11 @@ import {
 import { useParams } from "react-router"
 
 import { api } from "@/lib/api"
+import {
+  type BackupRow,
+  usesServerVariable,
+  withSavedUrl,
+} from "@/lib/backup-rows"
 import type {
   ApprovedEndpoint,
   FallbackModel,
@@ -66,7 +71,7 @@ export function SettingsPage() {
   const [modelsError, setModelsError] = useState("")
   // Backup endpoints tried in order when the primary model fails.
   const [fallbackMode, setFallbackMode] = useState<BackupMode>("config")
-  const [fallbacks, setFallbacks] = useState<FallbackModelView[]>([])
+  const [fallbacks, setFallbacks] = useState<BackupRow[]>([])
   const [configFallbacks, setConfigFallbacks] = useState<FallbackModelView[]>(
     []
   )
@@ -74,13 +79,17 @@ export function SettingsPage() {
     { value: string; label: string }[]
   >([])
   const [maxFallbacks, setMaxFallbacks] = useState(3)
-  const [fallbacksError, setFallbacksError] = useState("")
   const [approvedEndpoints, setApprovedEndpoints] = useState<
     ApprovedEndpoint[]
   >([])
+  const [fallbacksRev, setFallbacksRev] = useState<string | undefined>()
+  const [keysUnreadable, setKeysUnreadable] = useState(false)
+  const [fallbacksError, setFallbacksError] = useState("")
   // Bumped on every backup edit, so a refresh that returns after an edit
   // does not overwrite it.
   const fallbackEdits = useRef(0)
+  // Counts saves: a refresh from an older save is dropped.
+  const saveGeneration = useRef(0)
 
   const [effective, setEffective] = useState<{
     filter?: Record<string, number | boolean | string | string[]>
@@ -127,11 +136,13 @@ export function SettingsPage() {
         setFallbackMode(
           m.fallbacks_source === "dashboard" ? "dashboard" : "config"
         )
-        setFallbacks(m.fallbacks ?? [])
+        setFallbacks(withSavedUrl(m.fallbacks ?? []))
         setConfigFallbacks(m.config_fallbacks ?? [])
         setFallbackStyleOptions(m.fallback_api_style_options ?? [])
         setMaxFallbacks(m.max_fallbacks ?? 3)
         setApprovedEndpoints(m.approved_fallback_endpoints ?? [])
+        setFallbacksRev(m.fallbacks_rev)
+        setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
         const temperature = m.indexing_temperature
         setConfigTemperature(m.config_indexing_temperature)
         setTemperatureSource(m.indexing_temperature_source)
@@ -198,12 +209,28 @@ export function SettingsPage() {
     setFallbacksError("")
     let fallbackPayload: FallbackModel[] | null = null
     if (fallbackMode === "dashboard") {
-      fallbackPayload = fallbacks.map((f) => ({
-        model: f.model.trim(),
-        api_style: f.api_style,
-        base_url: f.base_url.trim(),
-        api_key_env: f.api_key_env.trim(),
-      }))
+      fallbackPayload = fallbacks.map((f) => {
+        const env = usesServerVariable(f)
+        const key = env ? "" : (f.api_key ?? "").trim()
+        const row: FallbackModel = {
+          model: f.model.trim(),
+          api_style: f.api_style,
+          base_url: f.base_url.trim(),
+          api_key_env: env ? f.api_key_env.trim() : "",
+        }
+        if (key) row.api_key = key
+        else if (f.clear_key && !env) row.clear_key = true
+        return row
+      })
+      const noVar = fallbacks.findIndex(
+        (f) => usesServerVariable(f) && !f.api_key_env.trim()
+      )
+      if (noVar >= 0) {
+        setFallbacksError(
+          `Backup ${noVar + 1}: enter the server variable name, or enter a key instead.`
+        )
+        return
+      }
       const bad = fallbackPayload.findIndex((f) => !f.model || !f.base_url)
       if (bad >= 0) {
         setFallbacksError(
@@ -211,41 +238,59 @@ export function SettingsPage() {
         )
         return
       }
+      const badKey = fallbackPayload.findIndex(
+        (f) => f.api_key !== undefined && /[^\x21-\x7e]/.test(f.api_key)
+      )
+      if (badKey >= 0) {
+        setFallbacksError(
+          `Backup ${badKey + 1}: the API key must be printable characters with no spaces.`
+        )
+        return
+      }
     }
     setSavingModels(true)
     setModelsSaved(false)
     const editsAtSave = fallbackEdits.current
+    const generation = ++saveGeneration.current
     try {
-      await api.saveModels(
+      const saved = await api.saveModels(
         indexingModel,
         reviewModel,
         securityModel,
         thinkingMode,
         apiStyle,
         httpBackend ? temperature : undefined,
-        fallbackPayload
+        fallbackPayload,
+        fallbacksRev
       )
       if (httpBackend) {
         setTemperatureSource(temperature === null ? "config" : "dashboard")
       }
-      // Re-read only "is set on the server" for the saved key variables. A
-      // response that comes back after a later edit or save is dropped.
+      // This save's own revision: the next save from this page names it.
+      if (saved.fallbacks_rev) setFallbacksRev(saved.fallbacks_rev)
+      // The typed keys are saved: clear them from the page at once.
+      if (fallbackEdits.current === editsAtSave) {
+        setFallbacks((rows) =>
+          rows.map((r) => ({ ...r, api_key: "", clear_key: false }))
+        )
+      }
+      // Then show what the server now holds. A response that comes back
+      // after a later edit or save is dropped.
       api
         .getModels()
         .then((m) => {
+          if (saveGeneration.current !== generation) return
+          setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
           if (fallbackEdits.current !== editsAtSave) return
-          const keySet = new Map(
-            [...(m.fallbacks ?? []), ...(m.config_fallbacks ?? [])].map(
-              (f) => [f.api_key_env, f.key_set] as const
-            )
+          // The revision, the mode and the rows are adopted together: taking
+          // another admin's revision without their mode or rows would let
+          // this page undo their save without a conflict.
+          setFallbacksRev(m.fallbacks_rev)
+          setFallbackMode(
+            m.fallbacks_source === "dashboard" ? "dashboard" : "config"
           )
-          const withKeySet = (rows: FallbackModelView[]) =>
-            rows.map((r) => ({
-              ...r,
-              key_set: keySet.get(r.api_key_env) ?? r.key_set,
-            }))
-          setFallbacks(withKeySet)
-          setConfigFallbacks(withKeySet)
+          setFallbacks(withSavedUrl(m.fallbacks ?? []))
+          setConfigFallbacks(m.config_fallbacks ?? [])
         })
         .catch(() => {})
       setModelsSaved(true)
@@ -277,7 +322,10 @@ export function SettingsPage() {
     // a reset clicked while the PUT is in flight belongs to the next one.
     const savedResets = resetFields
     try {
-      const body: Record<string, Record<string, number | boolean | string | string[]>> = {}
+      const body: Record<
+        string,
+        Record<string, number | boolean | string | string[]>
+      > = {}
       if (Object.keys(overrides.filter).length > 0)
         body.filter = overrides.filter
       if (Object.keys(overrides.review).length > 0)
@@ -335,7 +383,9 @@ export function SettingsPage() {
     max?: number
   ) => {
     const fieldKey = `${section}.${key}`
-    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[key]
+    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[
+      key
+    ]
     const override = overrides[section][key]
     const overridden = override !== undefined
     const committed = typeof override === "number" ? override : eff
@@ -418,7 +468,9 @@ export function SettingsPage() {
     label: string,
     description: string
   ) => {
-    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[key]
+    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[
+      key
+    ]
     const override = overrides[section][key]
     const overridden = override !== undefined
     const checked = typeof override === "boolean" ? override : Boolean(eff)
@@ -469,7 +521,9 @@ export function SettingsPage() {
     description: string
   ) => {
     const fieldKey = `${section}.${key}`
-    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[key]
+    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[
+      key
+    ]
     const override = overrides[section][key]
     const overridden = override !== undefined
     const committed = Array.isArray(override)
@@ -482,8 +536,7 @@ export function SettingsPage() {
     // Distinguishes "override deleted locally, not yet saved" from a value
     // that simply comes from config: only the former needs the pending hint,
     // because `effective` still contains the persisted override until Save.
-    const resetPending =
-      !draft && !overridden && resetFields.has(fieldKey)
+    const resetPending = !draft && !overridden && resetFields.has(fieldKey)
     const error = fieldErrors[fieldKey]
 
     const commit = () => {
@@ -768,8 +821,9 @@ export function SettingsPage() {
               }}
               configRows={configFallbacks}
               styleOptions={fallbackStyleOptions}
-              max={maxFallbacks}
               approved={approvedEndpoints}
+              keysUnreadable={keysUnreadable}
+              max={maxFallbacks}
               error={fallbacksError}
             />
             {!modelsLoaded && !modelsError && (

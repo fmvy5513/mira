@@ -7,13 +7,19 @@ model there; this file picks it up automatically.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import ipaddress
 import json
 import logging
 import os
 from typing import Literal, NamedTuple
 from urllib.parse import urlsplit
 
-from pydantic import TypeAdapter, ValidationError
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 from mira.config import (
     _ENV_NAME_RE,
@@ -23,6 +29,7 @@ from mira.config import (
     deployment_llm_config,
 )
 from mira.llm import registry
+from mira.llm.endpoint_guard import blocked_host
 
 logger = logging.getLogger(__name__)
 _INDEXING_TEMPERATURE: TypeAdapter[IndexingTemperature] = TypeAdapter(IndexingTemperature)
@@ -189,21 +196,202 @@ def fallback_approved(backup: FallbackModelConfig, approved: list[ApprovedEndpoi
     )
 
 
+# Settings row holding the API keys admins typed for backup models: an
+# encrypted JSON object {normalized base URL: key}. It is its own row so no
+# settings dump or Models response ever carries it, and a key is bound to the
+# base URL it was saved for: change the URL and the key is no longer used.
+FALLBACK_KEYS_SETTING = "fallback_keys"
+
+# Settings row bumped on every backup save. A save names the revision it
+# loaded; a stale one is refused, so two admins never overwrite each other.
+FALLBACK_REV_SETTING = "fallback_rev"
+
+# Deployment secrets the key-encryption key may be derived from, in order.
+# MIRA_SECRET_KEY is the dedicated one; the others are secrets every
+# deployment already holds and never stores in the database.
+_KEY_SECRET_ENVS = (
+    "MIRA_SECRET_KEY",
+    "MIRA_GITHUB_PRIVATE_KEY",
+    "MIRA_WEBHOOK_SECRET",
+    "MIRA_GITLAB_WEBHOOK_SECRET",
+    "MIRA_FORGEJO_WEBHOOK_SECRET",
+    "MIRA_BITBUCKET_WEBHOOK_SECRET",
+    "MIRA_GITLAB_TOKEN",
+    "MIRA_FORGEJO_TOKEN",
+    "MIRA_BITBUCKET_TOKEN",
+    "MIRA_GIT_TOKEN",
+)
+
+
+def dashboard_endpoint_allowed(url: str) -> bool:
+    """Whether an admin may point a backup with its own (or no) key at ``url``.
+
+    No server-held key goes there, so any usable http(s) endpoint is allowed
+    except a link-local address or a cloud metadata host, which can hand out
+    the server's own cloud credentials. The HTTP client checks the resolved
+    address again when it connects (``mira.llm.endpoint_guard``).
+    """
+    if _split_endpoint(url) is None:
+        return False
+    return not blocked_host(urlsplit(url.strip()).hostname or "")
+
+
+def key_transport_ok(url: str) -> bool:
+    """Whether a saved key may be sent to ``url``: https, or this machine."""
+    try:
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if parsed.scheme == "https":
+        return True
+    if parsed.scheme != "http":
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _secret_material(name: str) -> str:
+    """The secret an env variable holds; "" if unset or unreadable.
+
+    ``MIRA_GITHUB_PRIVATE_KEY`` may name a PEM file as ``@path`` (as GitHub
+    auth accepts): the file's contents are the secret, never the path.
+    """
+    value = os.environ.get(name, "").strip()
+    if name == "MIRA_GITHUB_PRIVATE_KEY" and value.startswith("@"):
+        try:
+            with open(value[1:], encoding="utf-8") as fh:
+                value = fh.read().strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+    return value
+
+
+def _key_cipher() -> tuple[Fernet, str] | None:
+    """(cipher, key id) from the first deployment secret set, or None."""
+    for name in _KEY_SECRET_ENVS:
+        secret = _secret_material(name)
+        if not secret:
+            continue
+        derived = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=b"mira fallback keys v1",
+        ).derive(secret.encode())
+        kid = hashlib.sha256(derived).hexdigest()[:12]
+        return Fernet(base64.urlsafe_b64encode(derived)), kid
+    return None
+
+
+def can_store_fallback_keys() -> bool:
+    """Whether this deployment can encrypt a typed key (a secret is set)."""
+    return _key_cipher() is not None
+
+
+class FallbackKeys(NamedTuple):
+    keys: dict[str, str]
+    unreadable: bool  # a stored value exists but cannot be decrypted here
+
+
+def read_fallback_keys(db_value: str | None) -> FallbackKeys:
+    """Decrypt the stored backup keys."""
+    if not db_value:
+        return FallbackKeys({}, False)
+    cipher = _key_cipher()
+    try:
+        box = json.loads(db_value)
+        if not isinstance(box, dict) or box.get("v") != 1 or cipher is None:
+            raise ValueError("unreadable")
+        fernet, kid = cipher
+        if box.get("kid") != kid:
+            raise ValueError("other key")
+        data = json.loads(fernet.decrypt(str(box.get("data", "")).encode()))
+        if not isinstance(data, dict):
+            raise ValueError("unreadable")
+    except (ValueError, InvalidToken):
+        logger.warning(
+            "Saved backup model keys cannot be read with this deployment's secret. "
+            "Enter the keys again in Models settings."
+        )
+        return FallbackKeys({}, True)
+    keys = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v}
+    return FallbackKeys(keys, False)
+
+
+def load_fallback_keys(db_value: str | None) -> dict[str, str]:
+    """The stored backup keys, {normalized base URL: key}; {} if unreadable."""
+    return read_fallback_keys(db_value).keys
+
+
+def dump_fallback_keys(keys: dict[str, str]) -> str:
+    """Encrypt the backup keys for storage ("" when there are none).
+
+    Raises RuntimeError when no deployment secret is set to encrypt with.
+    """
+    if not keys:
+        return ""
+    cipher = _key_cipher()
+    if cipher is None:
+        raise RuntimeError("no secret to encrypt backup keys with")
+    fernet, kid = cipher
+    token = fernet.encrypt(json.dumps(keys, sort_keys=True).encode()).decode()
+    return json.dumps({"v": 1, "kid": kid, "data": token})
+
+
+def stored_key_for(backup: FallbackModelConfig, keys: dict[str, str]) -> str | None:
+    """The key an admin saved for this backup's base URL, if any."""
+    if backup.api_key_env:
+        return None
+    normalized = normalize_endpoint(backup.base_url)
+    return keys.get(normalized) if normalized else None
+
+
+def dashboard_fallback_allowed(
+    backup: FallbackModelConfig, approved: list[ApprovedEndpoint]
+) -> bool:
+    """A backup set on the Models page.
+
+    With a key variable it reads a server-held key, so the endpoint must be
+    one the deployment approved for that variable. Without one it sends only
+    the key the admin typed for it (or none), so any endpoint the admin
+    chose is allowed except a metadata or link-local address.
+    """
+    if backup.api_key_env:
+        return fallback_approved(backup, approved)
+    return dashboard_endpoint_allowed(backup.base_url)
+
+
 def resolve_fallbacks(
-    config: LLMConfig, db_value: str | None = None
+    config: LLMConfig, db_value: str | None = None, db_keys: str | None = None
 ) -> tuple[list[FallbackModelConfig], Literal["dashboard", "config"]]:
     """Resolve the backup endpoints: DB → mira.yaml → none.
 
     A stored list (also an empty one, which turns backups off) is the admin's
     override; "" means "use mira.yaml". A stored value that no longer
-    validates falls back to the config and says so in the log.
+    validates falls back to the config and says so in the log. Each stored
+    backup without a key variable gets the key saved for its base URL.
     """
     if db_value:
         try:
             stored = _FALLBACKS.validate_json(db_value)
             approved = approved_fallback_endpoints()
-            if all(fallback_approved(b, approved) for b in stored):
-                return stored, "dashboard"
+            if all(dashboard_fallback_allowed(b, approved) for b in stored):
+                keys = load_fallback_keys(db_keys)
+                attached = []
+                for b in stored:
+                    key = stored_key_for(b, keys)
+                    if key and not key_transport_ok(b.base_url):
+                        key = None
+                    update: dict = {"direct_connect": True}
+                    if key:
+                        update["api_key"] = SecretStr(key)
+                    attached.append(b.model_copy(update=update))
+                return attached, "dashboard"
             logger.warning(
                 "Saved backup models name an endpoint the deployment has not approved. "
                 "Using deployment config."
@@ -333,6 +521,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
     db_style: str | None = None
     db_temperature: str | None = None
     db_fallbacks: str | None = None
+    db_fallback_keys: str | None = None
     if use_dashboard:
         try:
             from mira.dashboard.api import _app_db
@@ -349,14 +538,17 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
                     db_thinking = _app_db.get_setting("review_thinking_mode")
                     db_review = _app_db.get_setting("review_model")
                 db_style = _app_db.get_setting("api_style")
-                db_fallbacks = _app_db.get_setting("fallback_models")
+                # One read: a list and the keys of another save never mix.
+                snap = _app_db.get_settings_many(["fallback_models", FALLBACK_KEYS_SETTING])
+                db_fallbacks = snap["fallback_models"]
+                db_fallback_keys = snap[FALLBACK_KEYS_SETTING]
         except Exception:
             pass  # DB not available — resolve from config fields alone
 
     # Thinking mode only applies to reviews; other purposes leave it off.
     thinking_mode: str | None = None
     resolved_style = resolve_api_style(base, db_style)
-    fallbacks = resolve_fallbacks(base, db_fallbacks)[0]
+    fallbacks = resolve_fallbacks(base, db_fallbacks, db_fallback_keys)[0]
     if purpose == "indexing":
         resolved = get_indexing_model(base, db_model)
         config_model = base.indexing_model

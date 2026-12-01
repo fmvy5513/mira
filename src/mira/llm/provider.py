@@ -20,6 +20,7 @@ from mira.llm.base import (
     _strip_model_prefix,
     raise_if_http_refusal,
 )
+from mira.llm.endpoint_guard import guarded
 from mira.llm.prompt_cache import apply_cache_control, caching_enabled
 from mira.llm.utils import _ensure_json_hint
 
@@ -80,7 +81,10 @@ class LLMProvider(OpenAICompatibleProvider):
         if omit_temperature:
             body.pop("temperature", None)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._chat_url(),
@@ -184,7 +188,10 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body)
         self._apply_prompt_caching(body)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             started = time.monotonic()
             try:
                 resp = await client.post(
@@ -333,7 +340,10 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body)
         self._apply_prompt_caching(body, conversation=True)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._chat_url(),

@@ -80,12 +80,16 @@ class LLMProviderProtocol(Protocol):
 def _get_api_key(config: LLMConfig, profile: dict | None = None) -> str:
     """Resolve the API key for the configured endpoint.
 
-    Reads `config.api_key_env` first, then the matched provider profile's
+    A run-time `config.api_key` (a dashboard-stored backup key) wins and no
+    environment variable is read. Otherwise reads `config.api_key_env` first, then the matched provider profile's
     `api_key_env`, then the legacy `OPENROUTER_API_KEY` / `OPENAI_API_KEY`
     lookup for backward compatibility. If `api_key_env` is explicitly "" the
     empty string is returned without error — useful for local endpoints
     (Ollama, llama.cpp server) that don't require auth.
     """
+    if config.api_key is not None:
+        # A key handed over at run time is the only one this endpoint gets.
+        return config.api_key.get_secret_value()
     if config.api_key_env == "":
         return ""
     key = os.environ.get(config.api_key_env, "")

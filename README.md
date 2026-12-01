@@ -246,18 +246,41 @@ llm:
   whose variable is not set is skipped; Mira never sends it another key.
 - An endpoint that fails is skipped for the rest of that review or indexing
   run. When every endpoint has failed, the next call tries them all again.
-- The dashboard's **Models → Backup models** setting overrides this list. It
-  never shows or stores a key. It can use only endpoints the deployment
-  approved, each with the one key variable it was approved with: the primary
-  endpoint (unless it is Bedrock or Codex), the entries above, and
-  `MIRA_FALLBACK_ENDPOINTS`, for example
-  `MIRA_FALLBACK_ENDPOINTS=https://api.anthropic.com=MIRA_FALLBACK_1_KEY,http://llm-gateway:4000/v1`
-  (an entry with no `=KEY` is keyless). An approved URL with a path approves
-  that base URL only; a bare origin such as `https://api.anthropic.com`
-  approves every path on that host. Approvals come only from the server's own
-  configuration, never from a repository's `.mira.yaml`. This keeps a
-  dashboard user from pointing a server-side request, or a key, at a host of
-  their choice.
+- The dashboard's **Models → Backup models** setting overrides this list. An
+  admin enters each backup's base URL, model and API key on that page; no
+  environment variable or restart is needed. The key is stored encrypted in
+  Mira's database, is sent only to the base URL it was entered for, and is
+  never shown again (admins see its last four characters). If the base URL
+  changes, the key is dropped and must be entered again. A blank key field
+  keeps the saved key. Removing a backup removes its key. Backups that share
+  one base URL share one key.
+- The encryption key is derived from `MIRA_SECRET_KEY`, or, when it is not
+  set, from a secret the deployment already holds (the GitHub App private
+  key, a webhook secret or a forge token). Set `MIRA_SECRET_KEY` to keep the
+  saved keys readable when you rotate those. If the secret changes, the page
+  says the saved keys cannot be read. Restoring the secret brings them back;
+  a save that changes no key keeps them. To change keys before that, enter
+  (or remove) the key of every backup that uses one, or remove all backups.
+- A typed key is sent only over https, or to this machine (`localhost`,
+  `127.0.0.1`). A keyless backup may use plain http.
+- A backup set on the page may point at any host except a link-local or cloud
+  metadata address (such as `169.254.169.254` or `metadata.google.internal`).
+  The check runs again on the address each connection resolves to, so a host
+  name that resolves to such an address is refused too. A backup set on the
+  page never uses a proxy: Mira cannot check the address a proxy dials, and
+  going around the proxy would skip its egress rules. If the server sends LLM
+  traffic through `HTTPS_PROXY`, set the backup in mira.yaml instead, or
+  exempt its host with `NO_PROXY`. Private and internal
+  hosts, such as an LLM gateway on the same network, are allowed: only admins
+  can change this setting.
+- Two admins saving at once cannot overwrite each other: a save over a newer
+  list is refused, and the page asks to reload.
+- A page backup may still name a server variable instead of a key, but only
+  for an endpoint the deployment approved with that variable: the primary
+  endpoint (unless it is Bedrock or Codex), the mira.yaml entries above, or
+  `MIRA_FALLBACK_ENDPOINTS` (for example
+  `https://api.anthropic.com=MIRA_FALLBACK_1_KEY`). This keeps a server-held
+  key from being sent to another host.
 - A backup base URL may not contain a user name, a password, a query string
   or a fragment.
 - A repository's `.mira.yaml` cannot set `llm.fallbacks`, `llm.base_url` or

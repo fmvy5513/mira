@@ -7,9 +7,19 @@ export type FallbackModel = {
   api_style: "chat" | "responses" | "anthropic"
   base_url: string
   api_key_env: string
+  // Write-only: a key typed on the Models page. Blank keeps the saved key.
+  api_key?: string
+  // Remove the key saved for this base URL.
+  clear_key?: boolean
 }
 
-export type FallbackModelView = FallbackModel & { key_set: boolean }
+export type FallbackModelView = FallbackModel & {
+  key_set: boolean
+  // "stored": typed on this page; "env": a server variable; "none": no key.
+  key_source?: "stored" | "env" | "none"
+  // The stored key's last four characters, e.g. "…abcd". Never the key.
+  key_hint?: string
+}
 export type ApprovedEndpoint = {
   url: string
   api_key_env: string
@@ -62,6 +72,8 @@ export const settingsApi = {
       fallback_api_style_options?: { value: string; label: string }[]
       max_fallbacks?: number
       approved_fallback_endpoints?: ApprovedEndpoint[]
+      fallbacks_rev?: string
+      fallback_keys_unreadable?: boolean
     }>("/api/settings/models"),
 
   saveModels: (
@@ -72,16 +84,19 @@ export const settingsApi = {
     api_style: string = "chat",
     indexing_temperature?: IndexingTemperature | null,
     // undefined = leave unchanged, null = use mira.yaml, [] = no backups.
-    fallbacks?: FallbackModel[] | null
+    fallbacks?: FallbackModel[] | null,
+    // The backup revision the page loaded; a stale one is refused (409).
+    fallbacks_rev?: string
   ) =>
-    putJson<{ ok: boolean }>("/api/settings/models", {
+    // fallbacks_rev: the revision this save committed (when backups were sent).
+    putJson<{ ok: boolean; fallbacks_rev?: string }>("/api/settings/models", {
       indexing_model,
       review_model,
       security_model,
       review_thinking_mode,
       api_style,
       indexing_temperature,
-      ...(fallbacks === undefined ? {} : { fallbacks }),
+      ...(fallbacks === undefined ? {} : { fallbacks, fallbacks_rev }),
     }),
 
   getCostEstimate: () =>

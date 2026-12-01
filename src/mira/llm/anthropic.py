@@ -23,6 +23,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm.base import _retriable, _strip_model_prefix, raise_if_http_refusal
+from mira.llm.endpoint_guard import guarded
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 from mira.llm.utils import (
     _ensure_json_hint,
@@ -198,7 +199,9 @@ class AnthropicProvider:
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "anthropic-version": ANTHROPIC_VERSION}
         env = self.config.api_key_env
-        if env:
+        if self.config.api_key is not None:
+            headers["x-api-key"] = self.config.api_key.get_secret_value()
+        elif env:
             key = os.environ.get(env, "")
             if not key:
                 raise LLMError("no_api_key", api_key_env=env)
@@ -249,7 +252,10 @@ class AnthropicProvider:
         return body
 
     async def _post(self, body: dict) -> dict:
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await client.post(
                 messages_url(self.config.base_url), headers=self._headers(), json=body
             )

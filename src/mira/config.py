@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from mira.exceptions import ConfigError
 
@@ -90,9 +90,10 @@ class FallbackModelConfig(BaseModel):
     ``api_style`` picks the wire protocol: ``chat`` (OpenAI Chat
     Completions), ``responses`` (OpenAI Responses API) or ``anthropic``
     (Anthropic Messages API, also served by Claude-compatible gateways).
-    ``api_key_env`` names the environment variable holding the key; the key
-    itself is never stored in config or the dashboard database. Set it to
-    "" for an endpoint that needs no auth.
+    ``api_key_env`` names the environment variable holding the key. Set it
+    to "" for an endpoint that needs no auth, or for a backup whose key an
+    admin typed on the dashboard's Models page: that key travels in
+    ``api_key``, which is never written by ``model_dump`` and never shown.
     """
 
     # A base URL can carry credentials; never repeat inputs in errors.
@@ -102,6 +103,18 @@ class FallbackModelConfig(BaseModel):
     api_style: Literal["chat", "responses", "anthropic"] = "chat"
     base_url: str
     api_key_env: str = ""
+    # Set at run time from the dashboard's stored keys, never from a config
+    # file; excluded from every dump so it is not echoed or re-saved.
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    # Set at run time for a backup an admin set on the dashboard: it never
+    # uses an environment proxy (a proxied destination is refused). Never
+    # read from a config file: any input value validates to False.
+    direct_connect: bool = Field(default=False, exclude=True, repr=False)
+
+    @field_validator("direct_connect", mode="before")
+    @classmethod
+    def _direct_connect_is_run_time_only(cls, v: object) -> bool:
+        return False
 
     @field_validator("model")
     @classmethod
@@ -133,6 +146,18 @@ class LLMConfig(BaseModel):
     # URL, key and model. When a call to the primary endpoint fails (after
     # its own retries and `fallback_model`), they are tried in order.
     fallbacks: list[FallbackModelConfig] = Field(default_factory=list, max_length=MAX_LLM_FALLBACKS)
+    # A key handed over at run time (a backup's dashboard-stored key). When
+    # set it is the only key sent; no environment variable is read.
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    # A dashboard-set backup: never use an environment proxy. Run time only
+    # (set by model_copy); any input value validates to False.
+    direct_connect: bool = Field(default=False, exclude=True, repr=False)
+
+    @field_validator("direct_connect", mode="before")
+    @classmethod
+    def _direct_connect_is_run_time_only(cls, v: object) -> bool:
+        return False
+
     # Optional per-purpose overrides. Fall back to `model` if not set.
     indexing_model: str | None = None
     review_model: str | None = None
@@ -541,11 +566,14 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "fallbacks",
         "base_url",
         "api_key_env",
+        "api_key",
+        # Run-time only: a repository must not route around the proxy.
+        "direct_connect",
     }
 )
 
 
-_ENDPOINT_LLM_KEYS = ("base_url", "api_key_env", "fallbacks")
+_ENDPOINT_LLM_KEYS = ("base_url", "api_key_env", "api_key", "fallbacks")
 
 
 # Providers that carry their own destination. Any other provider string
