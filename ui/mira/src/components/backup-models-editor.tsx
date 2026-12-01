@@ -94,10 +94,11 @@ type Props = {
 type ListState =
   { busy: true } | { busy: false; models: string[]; text: string; ok: boolean }
 
-// A list belongs to the row, endpoint and key it was read with: a new base
-// URL, API style or key needs a new list.
-const listKey = (i: number, rows: BackupRow[]) =>
-  `${i}|${listIdentity(listRequest(rows, i))}`
+// A list belongs to the row, endpoint and key it was read with, and to the
+// saved list revision: a new base URL, API style, key or saved key needs a
+// new list.
+const listKey = (i: number, rows: BackupRow[], saved: string) =>
+  rows[i] ? `${saved}|${i}|${listIdentity(listRequest(rows, i))}` : ""
 
 type TestState = { busy: true } | { busy: false; ok: boolean; text: string }
 
@@ -130,7 +131,7 @@ export function BackupModelsEditor({
   // Rows whose model is typed although a list was read ("Type the name").
   const [typing, setTyping] = useState<Record<string, boolean>>({})
   const runList = async (i: number) => {
-    const id = listKey(i, rows)
+    const id = listKey(i, rows, testKey)
     setLists((l) => ({ ...l, [id]: { busy: true } }))
     let next: ListState
     try {
@@ -248,7 +249,8 @@ export function BackupModelsEditor({
         const envMode = usesServerVariable(f)
         const recovery = editable ? recoveryOf(f) : null
         const test = testState(i)
-        const lkey = listKey(i, rows)
+        // Configuration mode shows mira.yaml, not the dashboard draft.
+        const lkey = editable ? listKey(i, rows, testKey) : ""
         const list = editable ? lists[lkey] : undefined
         const picker =
           list && !list.busy && list.ok && !typing[lkey] ? list.models : null

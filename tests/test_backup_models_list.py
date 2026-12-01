@@ -31,7 +31,7 @@ class TestModelsUrl:
             ("responses", "https://responses", "https://responses/models"),
             ("anthropic", "https://api.anthropic.com", "https://api.anthropic.com/v1/models"),
             ("anthropic", "https://api.anthropic.com/v1", "https://api.anthropic.com/v1/models"),
-            ("anthropic", "https://p.test/v1/messages", "https://p.test/v1/messages/v1/models"),
+            ("anthropic", "https://p.test/v1/messages", None),
             ("anthropic", "https://v1", "https://v1/v1/models"),
         ],
     )
@@ -172,7 +172,7 @@ class TestListModels:
         )
         result = await list_models("chat", "https://api.openai.com/v1", "sk-secret")
         assert (result.ok, result.result, result.http_status) == (False, "auth", 401)
-        assert result.detail == "code: invalid_api_key"
+        assert result.detail is None
         assert "sk-secret" not in repr(result)
 
     @pytest.mark.asyncio
@@ -185,11 +185,24 @@ class TestListModels:
     async def test_key_in_a_detail_field_is_dropped(self, monkeypatch):
         _mock(
             monkeypatch,
-            lambda r: httpx.Response(400, json={"error": {"code": "abcdefghijkl"}}),
+            lambda r: httpx.Response(400, json={"error": {"code": "key_abcdefgh"}}),
         )
-        result = await list_models("chat", "https://x.test/v1", "abcdefghijkl")
+        result = await list_models("chat", "https://x.test/v1", "sk-abcdefghijkl")
         assert result.detail is None
-        assert "abcdefghijkl" not in repr(result)
+        assert "abcdefgh" not in repr(result)
+
+    @pytest.mark.asyncio
+    async def test_full_messages_url_is_not_probed(self, monkeypatch):
+        seen = _mock(monkeypatch, lambda r: httpx.Response(200, json={"data": []}))
+        result = await list_models("anthropic", "https://api.anthropic.com/v1/messages", "k")
+        assert result.result == "base_url_needed" and seen == []
+
+    @pytest.mark.asyncio
+    async def test_body_asked_uncompressed_and_error_bounded(self, monkeypatch):
+        seen = _mock(monkeypatch, lambda r: httpx.Response(500, content=b"e" * 100_000))
+        result = await list_models("chat", "https://x.test/v1", "")
+        assert seen[0].headers["accept-encoding"] == "identity"
+        assert result.http_status == 500
 
     @pytest.mark.asyncio
     async def test_oversized_list_is_not_buffered(self, monkeypatch):

@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from mira.dashboard.backup_probe import MESSAGES, api_detail, classify
+from mira.dashboard.backup_probe import MESSAGES, classify
 from mira.exceptions import NonRetriableLLMError
 
 LIST_TIMEOUT_SECONDS = 15
@@ -43,6 +43,10 @@ _LIST_MESSAGES = {
     "no_models": "The endpoint listed no models. Type the model name.",
     "failed": "Mira could not read the model list.",
     "too_large": "The model list is too large to read. Type the model name.",
+    "base_url_needed": (
+        "To list models, use the API base URL (for example https://api.anthropic.com),"
+        " not the /messages URL. Or type the model name."
+    ),
 }
 
 
@@ -57,7 +61,7 @@ class ModelList:
     models: list[str] = field(default_factory=list)
 
 
-def models_url(api_style: str, base_url: str) -> str:
+def models_url(api_style: str, base_url: str) -> str | None:
     """``GET`` address of the model list for this endpoint.
 
     Always INSIDE the base URL: the key was given for that base URL (and a
@@ -67,6 +71,10 @@ def models_url(api_style: str, base_url: str) -> str:
     """
     base = base_url.strip().rstrip("/")
     path = urlsplit(base).path.rstrip("/")
+    if api_style == "anthropic" and path.endswith("/messages"):
+        # A full Messages URL: its model list is a sibling path the key was
+        # not given for, and a child path is not a list.
+        return None
     if api_style == "anthropic" and not path.endswith("/v1"):
         return f"{base}/v1/models"
     return f"{base}/models"
@@ -89,30 +97,28 @@ def model_ids(payload: object) -> list[str]:
 async def _read_bounded(
     client: httpx.AsyncClient, url: str, headers: dict, params: dict | None
 ) -> tuple[int, bytes | None]:
-    """Status and body, reading at most MAX_LIST_BYTES (None: more than that)."""
-    async with client.stream("GET", url, headers=headers, params=params) as resp:
-        limit = 4000 if resp.status_code >= 400 else MAX_LIST_BYTES
+    """Status and body, holding at most MAX_LIST_BYTES (None: more than that).
+
+    The body is asked for uncompressed and read in bounded chunks, so a
+    small compressed answer cannot grow past the limit in memory.
+    """
+    async with client.stream(
+        "GET", url, headers={**headers, "Accept-Encoding": "identity"}, params=params
+    ) as resp:
+        error = resp.status_code >= 400
+        limit = 4000 if error else MAX_LIST_BYTES
         chunks: list[bytes] = []
         size = 0
-        async for chunk in resp.aiter_bytes():
-            size += len(chunk)
-            if size > limit:
-                if resp.status_code >= 400:
-                    chunks.append(chunk)
-                    break
-                return resp.status_code, None
+        async for chunk in resp.aiter_bytes(chunk_size=65536):
+            room = limit - size
+            if len(chunk) > room:
+                if not error:
+                    return resp.status_code, None
+                chunks.append(chunk[:room])
+                break
             chunks.append(chunk)
+            size += len(chunk)
         return resp.status_code, b"".join(chunks)
-
-
-def _safe_detail(detail: str | None, key: str) -> str | None:
-    """Drop a detail that repeats any part of the key that was sent."""
-    if not detail or not key:
-        return detail
-    value = detail.split(": ", 1)[-1]
-    if key in detail or (len(value) >= 8 and value in key):
-        return None
-    return detail
 
 
 async def list_models(api_style: str, base_url: str, key: str, *, direct: bool = True) -> ModelList:
@@ -137,6 +143,8 @@ async def list_models(api_style: str, base_url: str, key: str, *, direct: bool =
     elif key:
         headers["Authorization"] = f"Bearer {key}"
     url = models_url(api_style, base_url)
+    if url is None:
+        return done("base_url_needed")
     params = {"limit": "1000"} if api_style == "anthropic" else None
     try:
         async with guarded(
@@ -159,7 +167,9 @@ async def list_models(api_style: str, base_url: str, key: str, *, direct: bool =
             ids = []
     except Exception as exc:
         result, status = classify(exc)
-        return done(result, http_status=status, detail=_safe_detail(api_detail(exc), key))
+        # Only the status, never a provider field: a field can carry part of
+        # the key that was sent.
+        return done(result, http_status=status)
     if not ids:
         return done("no_models")
     return done("ok", models=ids)

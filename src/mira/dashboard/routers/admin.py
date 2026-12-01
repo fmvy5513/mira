@@ -669,6 +669,10 @@ async def list_fallback_models(request: Request) -> dict:
     from mira.dashboard.models_config import FALLBACK_KEYS_SETTING, read_fallback_keys
 
     _require_admin(request)
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media != "application/json" and not media.endswith("+json"):
+        # A form post cannot make the server call an endpoint.
+        raise HTTPException(status_code=415, detail="Send the request as JSON.")
     try:
         body = BackupListModelsRequest.model_validate(json.loads(await request.body()))
     except ValueError as exc:
