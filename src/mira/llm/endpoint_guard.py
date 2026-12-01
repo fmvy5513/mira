@@ -5,9 +5,10 @@ internal gateways included, but never at a cloud metadata service: that
 service hands out the server's own cloud credentials. Checking the URL text is
 not enough, because a host name can resolve (or later re-resolve) to such an
 address. So the check runs inside the HTTP client, on the address the socket
-actually connects to. A dashboard-set backup never goes through a proxy;
-for deployment-configured endpoints a proxied request is checked on the
-destination host before it reaches the proxy.
+actually connects to. For deployment-configured endpoints a proxied request
+is checked on the destination host before it reaches the proxy. A backup set
+on the dashboard never uses a proxy: where the environment would proxy it, it
+is refused.
 """
 
 from __future__ import annotations
@@ -145,6 +146,22 @@ class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+class ProxyRefusedTransport(httpx.AsyncBaseTransport):
+    """A proxy route a dashboard-set backup may not use.
+
+    The proxy resolves the host itself, so Mira cannot check the address it
+    dials; going direct instead would skip the operator's egress policy. So
+    the request is refused: such an endpoint belongs in mira.yaml.
+    """
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            "This server sends LLM traffic through a proxy. A backup set on the "
+            "dashboard does not use the proxy; set this backup in mira.yaml.",
+            request=request,
+        )
+
+
 class GuardedProxyTransport(httpx.AsyncBaseTransport):
     """A proxy route that refuses a blocked destination before sending.
 
@@ -183,17 +200,23 @@ def guarded(client: httpx.AsyncClient, *, direct: bool = False) -> httpx.AsyncCl
     """Return ``client`` with every route passing the guard.
 
     Every LLM call wraps its client in this. Direct connections are checked
-    on the address they connect to. With ``direct`` (a backup an admin set on
-    the dashboard) environment proxies are dropped, so every request is a
-    direct, checked connection: a proxy resolves the host itself, and Mira
-    cannot check the address the proxy dials. Otherwise (endpoints the
-    deployment configured) proxied requests are checked on the destination
-    host before the proxy is contacted.
+    on the address they connect to. Proxied requests to endpoints the
+    deployment configured are checked on the destination host before the
+    proxy is contacted.
+
+    With ``direct`` (a backup an admin set on the dashboard) a request the
+    environment would send through a proxy is refused, never sent through the
+    proxy (Mira cannot check the address the proxy dials) and never sent
+    direct (that would skip the operator's egress policy). Hosts the
+    environment exempts from the proxy (``NO_PROXY``) connect directly,
+    checked on the address dialed.
     """
     guard_transport(getattr(client, "_transport", None))
     mounts = getattr(client, "_mounts", None)
     if direct and isinstance(mounts, dict):
-        mounts.clear()
+        for pattern, transport in list(mounts.items()):
+            if transport is not None:
+                mounts[pattern] = ProxyRefusedTransport()
     elif isinstance(mounts, dict):
         for pattern, transport in list(mounts.items()):
             if transport is not None and not isinstance(transport, GuardedProxyTransport):

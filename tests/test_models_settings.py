@@ -792,7 +792,13 @@ class TestFallbackSettings:
     ):
         import httpx
 
-        body = json.dumps({"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        body = json.dumps(
+            {
+                "indexing_model": "",
+                "review_model": "",
+                "fallbacks": [{**self._TYPED, "api_key": self._KEY}],
+            }
+        )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=models_http_app, raise_app_exceptions=False),
             base_url="http://test.invalid",
@@ -809,12 +815,22 @@ class TestFallbackSettings:
                     "fallbacks": [{**self._TYPED, "api_key": self._KEY}],
                 },
             )
+        assert plain.status_code == 415
         for response in (plain, broken, wrong):
-            assert response.status_code in (400, 422)
+            assert response.status_code in (400, 415, 422)
             assert self._KEY not in response.text
         assert wrong.status_code == 422
         assert wrong.json()["detail"][0]["loc"] == ["indexing_model"]
         assert not in_memory_db.get_setting("fallback_keys")
+        assert not in_memory_db.get_setting("fallback_models")
+
+    def test_direct_connect_cannot_come_from_config(self):
+        from mira.config import FallbackModelConfig
+
+        assert LLMConfig.model_validate({"direct_connect": True}).direct_connect is False
+        fb = FallbackModelConfig.model_validate({**self._TYPED, "direct_connect": True})
+        assert fb.direct_connect is False
+        assert fb.model_copy(update={"direct_connect": True}).direct_connect is True
 
     def test_dashboard_backups_connect_directly(self, in_memory_db):
         from mira.dashboard.models_config import resolve_fallbacks

@@ -572,6 +572,9 @@ async def put_models(request: Request) -> dict:
     from pydantic import ValidationError
 
     _require_admin(request)
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media and media != "application/json" and not media.endswith("+json"):
+        raise HTTPException(status_code=415, detail="Send the settings as JSON.")
     try:
         payload = json.loads(await request.body())
     except ValueError:

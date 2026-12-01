@@ -173,9 +173,32 @@ async def test_one_deadline_covers_lookup_and_dialing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_direct_clients_drop_environment_proxies(monkeypatch):
+async def test_direct_clients_refuse_proxied_destinations(monkeypatch):
+    from mira.llm.endpoint_guard import ProxyRefusedTransport
+
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("NO_PROXY", "exempt.example")
+    client = guarded(httpx.AsyncClient(), direct=True)
+    routes = list(client._mounts.values())
+    assert any(isinstance(t, ProxyRefusedTransport) for t in routes)
+    assert all(t is None or isinstance(t, ProxyRefusedTransport) for t in routes)
+    assert any(t is None for t in routes)  # NO_PROXY host stays direct
+    assert isinstance(client._transport._pool._network_backend, GuardedNetworkBackend)
+    with pytest.raises(httpx.ConnectError, match="mira.yaml"):
+        await client.get("https://api.example.com/v1/models")
+    await client.aclose()
+
+
+async def test_direct_clients_without_proxy_are_unchanged(monkeypatch):
+    for name in (
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
     client = guarded(httpx.AsyncClient(), direct=True)
     assert not client._mounts
-    assert isinstance(client._transport._pool._network_backend, GuardedNetworkBackend)
     await client.aclose()

@@ -16,7 +16,7 @@ import type { ApprovedEndpoint, FallbackModelView } from "@/lib/api/settings"
 
 export type BackupMode = "config" | "dashboard"
 
-function keyStatus(row: BackupRow): string {
+function keyStatus(row: BackupRow, keysUnreadable: boolean): string {
   if (usesServerVariable(row)) {
     const name = row.api_key_env.trim()
     if (!name)
@@ -27,6 +27,11 @@ function keyStatus(row: BackupRow): string {
       : `The server variable ${name} is not set. Mira skips this backup.`
   }
   if (row.api_key?.trim()) return "The new key is saved when you save."
+  if (keysUnreadable) {
+    return row.clear_key
+      ? "Mira sends this backup no key."
+      : "Enter the key again, or choose Use no key."
+  }
   if (hasSavedKey(row)) {
     return `A key is saved${row.key_hint ? ` (${row.key_hint})` : ""}. Leave the field blank to keep it.`
   }
@@ -82,8 +87,9 @@ export function BackupModelsEditor({
       {keysUnreadable && (
         <p role="alert" className="text-sm text-destructive">
           The saved API keys cannot be read with this server&apos;s secret. Mira
-          sends these backups no key. Restore the secret, or enter (or remove)
-          the key of every backup that uses one and save.
+          sends these backups no key. Restore the secret and reload, or, for
+          every backup below, enter its key again or choose Use no key, then
+          save.
         </p>
       )}
       <Select value={mode} onValueChange={(v) => onModeChange(v as BackupMode)}>
@@ -180,7 +186,9 @@ export function BackupModelsEditor({
               />
             )}
             <div className="flex items-center justify-between gap-2">
-              <p className="text-xs text-muted-foreground">{keyStatus(f)}</p>
+              <p className="text-xs text-muted-foreground">
+                {keyStatus(f, keysUnreadable)}
+              </p>
               {editable && envMode && (
                 <Button
                   size="sm"
@@ -199,6 +207,17 @@ export function BackupModelsEditor({
               )}
               {editable && !envMode && (
                 <div className="flex gap-1">
+                  {keysUnreadable && !f.clear_key && !f.api_key?.trim() && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        update(i, { clear_key: true, api_key: "" })
+                      }
+                    >
+                      Use no key
+                    </Button>
+                  )}
                   {hasSavedKey(f) && (
                     <Button
                       size="sm"

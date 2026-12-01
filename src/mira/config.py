@@ -106,10 +106,15 @@ class FallbackModelConfig(BaseModel):
     # Set at run time from the dashboard's stored keys, never from a config
     # file; excluded from every dump so it is not echoed or re-saved.
     api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    # Set at run time for a backup an admin set on the dashboard: it connects
-    # directly, never through an environment proxy, so the destination check
-    # runs on the address actually dialed. Never read from a config file.
+    # Set at run time for a backup an admin set on the dashboard: it never
+    # uses an environment proxy (a proxied destination is refused). Never
+    # read from a config file: any input value validates to False.
     direct_connect: bool = Field(default=False, exclude=True, repr=False)
+
+    @field_validator("direct_connect", mode="before")
+    @classmethod
+    def _direct_connect_is_run_time_only(cls, v: object) -> bool:
+        return False
 
     @field_validator("model")
     @classmethod
@@ -144,8 +149,15 @@ class LLMConfig(BaseModel):
     # A key handed over at run time (a backup's dashboard-stored key). When
     # set it is the only key sent; no environment variable is read.
     api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    # Connect without environment proxies (a dashboard-set backup). Run time only.
+    # A dashboard-set backup: never use an environment proxy. Run time only
+    # (set by model_copy); any input value validates to False.
     direct_connect: bool = Field(default=False, exclude=True, repr=False)
+
+    @field_validator("direct_connect", mode="before")
+    @classmethod
+    def _direct_connect_is_run_time_only(cls, v: object) -> bool:
+        return False
+
     # Optional per-purpose overrides. Fall back to `model` if not set.
     indexing_model: str | None = None
     review_model: str | None = None
@@ -555,6 +567,8 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "base_url",
         "api_key_env",
         "api_key",
+        # Run-time only: a repository must not route around the proxy.
+        "direct_connect",
     }
 )
 

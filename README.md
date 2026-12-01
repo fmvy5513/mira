@@ -267,8 +267,10 @@ llm:
   metadata address (such as `169.254.169.254` or `metadata.google.internal`).
   The check runs again on the address each connection resolves to, so a host
   name that resolves to such an address is refused too. A backup set on the
-  page always connects directly, never through `HTTPS_PROXY`, because Mira
-  cannot check the address a proxy dials. Private and internal
+  page never uses a proxy: Mira cannot check the address a proxy dials, and
+  going around the proxy would skip its egress rules. If the server sends LLM
+  traffic through `HTTPS_PROXY`, set the backup in mira.yaml instead, or
+  exempt its host with `NO_PROXY`. Private and internal
   hosts, such as an LLM gateway on the same network, are allowed: only admins
   can change this setting.
 - Two admins saving at once cannot overwrite each other: a save over a newer
