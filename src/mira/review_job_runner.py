@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 INTERRUPTED_TITLE = "Review interrupted"
 
-PayloadHandler = Callable[[dict[str, Any], Any, str], Awaitable[None]]
+PayloadHandler = Callable[..., Awaitable[None]]
 
 
 def _db() -> Any:
@@ -50,13 +50,22 @@ def _provider(app_auth: Any, installation_id: int) -> Any:
 
 
 def build_payload(
-    ref: OpenPRRef, owner: str, repo: str, installation_id: int, private: bool
+    ref: OpenPRRef,
+    owner: str,
+    repo: str,
+    installation_id: int,
+    private: bool,
+    sender: str = "",
 ) -> dict[str, Any]:
-    """A ``pull_request``-shaped payload for :func:`handle_pull_request`."""
+    """A ``pull_request``-shaped payload for :func:`handle_pull_request`.
+
+    ``sender`` is the original event's sender, which a retry re-checks
+    against the author filters; the PR author stands in when it is unknown.
+    """
     return {
         "action": "synchronize",
         "installation": {"id": installation_id},
-        "sender": {"login": ref.author},
+        "sender": {"login": sender or ref.author},
         "pull_request": {
             "number": ref.number,
             "title": ref.title,
@@ -159,8 +168,22 @@ async def recover_interrupted_jobs(
     started = time.time()
     if not cfg.resume_on_startup:
         # Not resumed, but not left "active" either: that would block the
-        # sweep from ever retrying these heads.
+        # sweep from ever retrying these heads. Their checks are closed
+        # first, since nothing will look at these rows again.
         try:
+            closed_keys: set[tuple[str, str, str]] = set()
+            for job in review_jobs.list_active(db):
+                key = (job.owner, job.repo, job.head_sha)
+                if job.created_at > started or key in closed_keys:
+                    continue
+                closed_keys.add(key)
+                try:
+                    provider = _provider(app_auth, job.installation_id)
+                    stats["checks_closed"] += await close_stale_check_runs(provider, job, bot_name)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not close checks of job %s: %s", job.id, review_jobs.error_code(exc)
+                    )
             stats["abandoned"] = review_jobs.abandon_active_before(db, started, "RESUME_OFF")
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not close interrupted jobs: %s", review_jobs.error_code(exc))
@@ -171,14 +194,13 @@ async def recover_interrupted_jobs(
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
         return stats
     handler = handler or await _default_handler()
-    policy_cfg = load_config()
     try:
         names = mention_names(bot_name, await app_auth.get_bot_identity())
     except Exception:  # noqa: BLE001
         names = [bot_name]
     max_age = cfg.resume_max_age_hours * 3600
     closed_shas: set[tuple[str, str, str]] = set()
-    to_resume: list[tuple[review_jobs.ReviewJob, OpenPRRef, Any]] = []
+    to_resume: list[tuple[review_jobs.ReviewJob, Any]] = []
 
     for job in jobs:
         try:
@@ -187,36 +209,13 @@ async def recover_interrupted_jobs(
             if key not in closed_shas:
                 closed_shas.add(key)
                 stats["checks_closed"] += await close_stale_check_runs(provider, job, bot_name)
-
-            resumable = started - job.created_at <= max_age
-            ref: OpenPRRef | None = None
-            if resumable:
-                ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
-            # A retarget review is due although this head was already reviewed
-            # against the old base.
-            retarget = job.source == review_jobs.RETARGET_SOURCE
-            already = (
-                not retarget
-                and db.get_last_reviewed_sha(job.owner, job.repo, job.pr_number) == job.head_sha
-            )
-            # The policy may have changed since the job was accepted (pause
-            # label, ignore marker, branch filter): re-apply it first.
-            policy = (
-                _policy_reason(ref, job.owner, job.repo, policy_cfg, names, bot_name, sender=False)
-                if ref is not None and ref.head_sha == job.head_sha
-                else None
-            )
-            if ref is None or ref.head_sha != job.head_sha or already or policy:
-                code = "NOT_RESUMED_STALE" if not resumable else "NOT_RESUMED_PR_CHANGED"
-                if policy:
-                    code = "NOT_RESUMED_" + policy.upper().replace("-", "_")
-                if already:
-                    review_jobs.set_status(db, job.id, review_jobs.DONE)
-                else:
-                    review_jobs.set_status(db, job.id, review_jobs.ABANDONED, code)
-                    stats["abandoned"] += 1
-                continue
-            to_resume.append((job, ref, provider))
+            if _already_reviewed(job, db):
+                review_jobs.set_status(db, job.id, review_jobs.DONE)
+            elif started - job.created_at > max_age:
+                review_jobs.set_status(db, job.id, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
+                stats["abandoned"] += 1
+            else:
+                to_resume.append((job, provider))
         except Exception as exc:  # noqa: BLE001 - one bad job must not stop the rest
             logger.warning(
                 "Recovery of review job %s failed: %s", job.id, review_jobs.error_code(exc)
@@ -226,8 +225,22 @@ async def recover_interrupted_jobs(
             )
             stats["abandoned"] += 1
 
-    for job, ref, _provider_unused in to_resume:
+    for job, provider in to_resume:
         try:
+            # Read the PR and the policy now, not before the earlier resumed
+            # reviews ran: a pause label, an ignore marker or a push may have
+            # arrived while they did.
+            ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
+            outcome = _resume_outcome(job, ref, db, load_config(), names, bot_name)
+            if outcome == review_jobs.DONE:
+                review_jobs.set_status(db, job.id, review_jobs.DONE)
+                continue
+            if outcome or ref is None:
+                review_jobs.set_status(
+                    db, job.id, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED"
+                )
+                stats["abandoned"] += 1
+                continue
             retarget = job.source == review_jobs.RETARGET_SOURCE
             source = review_jobs.RETARGET_SOURCE if retarget else "resume"
             if not review_jobs.requeue(db, job.id, source):
@@ -238,12 +251,13 @@ async def recover_interrupted_jobs(
                 job.repo,
                 job.installation_id,
                 _visibility(ref, db, job.owner, job.repo),
+                sender=job.sender,
             )
             logger.info("Resuming interrupted review %s/%s#%s", job.owner, job.repo, job.pr_number)
             if retarget:
-                await handler(payload, app_auth, bot_name, full_diff=True)  # type: ignore[call-arg]
+                await handler(payload, app_auth, bot_name, full_diff=True, job_id=job.id)
             else:
-                await handler(payload, app_auth, bot_name)
+                await handler(payload, app_auth, bot_name, job_id=job.id)
             stats["resumed"] += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -251,6 +265,35 @@ async def recover_interrupted_jobs(
             )
     logger.info("Review job recovery: %s", stats)
     return stats
+
+
+def _already_reviewed(job: review_jobs.ReviewJob, db: Any) -> bool:
+    # A retarget review is due although this head was already reviewed
+    # against the old base.
+    if job.source == review_jobs.RETARGET_SOURCE:
+        return False
+    return bool(db.get_last_reviewed_sha(job.owner, job.repo, job.pr_number) == job.head_sha)
+
+
+def _resume_outcome(
+    job: review_jobs.ReviewJob,
+    ref: OpenPRRef | None,
+    db: Any,
+    cfg: MiraConfig,
+    names: list[str],
+    bot_name: str,
+) -> str | None:
+    """``None`` to resume the job, ``DONE``, or a ``NOT_RESUMED_*`` code."""
+    if _already_reviewed(job, db):
+        return review_jobs.DONE
+    if ref is None or ref.head_sha != job.head_sha:
+        return "NOT_RESUMED_PR_CHANGED"
+    # The policy may have changed since the job was accepted (pause label,
+    # ignore marker, filters): re-apply it to the original sender.
+    policy = _policy_reason(ref, job.owner, job.repo, cfg, names, bot_name, sender=job.sender)
+    if policy:
+        return "NOT_RESUMED_" + policy.upper().replace("-", "_")
+    return None
 
 
 def with_suppress(fn: Callable[..., Any], *args: Any) -> None:
@@ -271,14 +314,14 @@ def _policy_reason(
     names: list[str],
     bot_name: str,
     *,
-    sender: bool = True,
+    sender: str = "",
 ) -> str | None:
     """The automatic-review policy applied to an open PR, or ``None``.
 
     ``sender``: the webhook filters authors on the event's *sender* (the
-    pusher), which a listed PR does not carry. With author filters set, the
-    sweep therefore skips rather than guess. Recovery re-runs a job whose
-    sender already passed, so it re-checks only the PR author.
+    pusher), not the PR author. Recovery passes the sender it stored; a
+    listed PR carries none, so with author filters set an unknown sender is
+    skipped rather than guessed.
     """
     if not ref.head_sha:
         return "no-head"
@@ -288,10 +331,11 @@ def _policy_reason(
         return "labels-unknown"
     if PAUSE_LABEL in ref.labels:
         return "paused"
-    if author_is_filtered(ref.author, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
-        return "author-filtered"
-    if sender and (cfg.filter.allowed_authors or cfg.filter.blocked_authors):
-        return "sender-unknown"
+    if cfg.filter.allowed_authors or cfg.filter.blocked_authors:
+        if not sender:
+            return "sender-unknown"
+        if author_is_filtered(sender, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
+            return "author-filtered"
     if base_branch_is_filtered_for_repo(owner, repo, ref.base_ref, cfg, platform="github"):
         return "branch-filtered"
     if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", ref.body or "", re.I) for n in names):
@@ -316,9 +360,11 @@ def _skip_reason(
     if last == ref.head_sha or review_jobs.has_done_job(db, owner, repo, ref.number, ref.head_sha):
         return "already-reviewed"
     # With synchronize reviews off only the head the PR was opened with is
-    # reviewed automatically: an earlier review or job means this is a push.
-    if not cfg.review.review_on_synchronize and (
-        last or review_jobs.has_job_for_other_head(db, owner, repo, ref.number, ref.head_sha)
+    # reviewed automatically. A missing history proves nothing (a missed
+    # "opened" delivery looks like an ignored push), so the sweep needs a
+    # review an event accepted for this very head.
+    if not cfg.review.review_on_synchronize and not review_jobs.has_accepted_job_for_head(
+        db, owner, repo, ref.number, ref.head_sha
     ):
         return "synchronize-off"
     if review_jobs.has_active_job(db, owner, repo, ref.number, ref.head_sha):
@@ -410,6 +456,7 @@ async def sweep_once(
                     ),
                     app_auth,
                     bot_name,
+                    job_id=job_id,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Sweep review failed: %s", review_jobs.error_code(exc))

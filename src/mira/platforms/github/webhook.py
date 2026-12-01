@@ -563,16 +563,24 @@ async def dispatch_github_event(
             return "paused"
         # Persist the job before the webhook is acknowledged, so a restart
         # between the 200 and the background task still finds it.
-        review_jobs.queue_from_payload(payload, full_diff=retargeted)
+        try:
+            job_id = review_jobs.queue_from_payload(payload, full_diff=retargeted)
+        except review_jobs.JobPersistError:
+            # Not acknowledged: a 2xx for a job that was never saved would be
+            # lost by a restart before the background task runs.
+            logger.warning("PR %s/%s#%s not accepted — review job not saved", owner, repo, number)
+            return "unavailable"
         if retargeted:
             # The head may be unchanged, so the review must not narrow itself
             # to the commits since the last reviewed SHA: the diff against the
             # new base is what has not been reviewed.
             background_tasks.add_task(
-                handle_pull_request, payload, app_auth, bot_name, full_diff=True
+                handle_pull_request, payload, app_auth, bot_name, full_diff=True, job_id=job_id
             )
         else:
-            background_tasks.add_task(handle_pull_request, payload, app_auth, bot_name)
+            background_tasks.add_task(
+                handle_pull_request, payload, app_auth, bot_name, job_id=job_id
+            )
         return "processing"
 
     if event == "issue_comment" and action == "created":
@@ -638,18 +646,28 @@ async def handle_pull_request(
     bot_name: str,
     *,
     full_diff: bool = False,
+    job_id: int | None = None,
 ) -> None:
     """Handle a pull_request event by running a full review.
 
     ``full_diff`` reviews the whole PR diff even when a later round would
     otherwise review only the commits since the last reviewed head (a PR
     retargeted to a new base).
+
+    ``job_id`` is the job queued before the webhook was acknowledged. Only
+    the handler that claims it closes it: a duplicate delivery for the same
+    head still runs, but must not finish another attempt's job.
     """
     installation_id: int = payload.get("installation", {}).get("id", 0)
     pr_url = ""
     repo_full = ""
     # Durable job row (best-effort); a retarget is resumed as a full review.
-    job_id = review_jobs.begin_from_payload(payload, full_diff=full_diff)
+    job_id, claim = review_jobs.start_from_payload(payload, job_id=job_id, full_diff=full_diff)
+    if claim == review_jobs.CLOSED:
+        # A newer head superseded it (or it finished) before this task started.
+        logger.info("Review job %s closed before it started; skipped", job_id)
+        return
+    owned = claim == review_jobs.CLAIMED
     try:
         pr = payload["pull_request"]
         owner = payload["repository"]["owner"]["login"]
@@ -735,7 +753,9 @@ async def handle_pull_request(
                     head_sha=head_sha,
                 ),
                 state.check_run_id,
-                "neutral",
+                # Cancelled, not neutral: no review finished, and a neutral
+                # conclusion satisfies a required check.
+                "cancelled",
                 title="Code Review Retry Cancelled",
                 summary="The PR was closed, changed or is no longer eligible for automatic review.",
             )
@@ -749,9 +769,11 @@ async def handle_pull_request(
         )
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
-        review_jobs.complete_job(job_id, not_run=review_jobs.not_run_code(result))
+        if owned:
+            review_jobs.complete_job(job_id, not_run=review_jobs.not_run_code(result))
     except Exception as exc:
-        review_jobs.complete_job(job_id, exc)
+        if owned:
+            review_jobs.complete_job(job_id, exc)
         logger.exception("Error handling pull_request event")
         if pr_url:
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event

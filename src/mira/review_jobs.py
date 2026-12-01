@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     installation_id INTEGER NOT NULL DEFAULT 0,
     pr_title TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'webhook',
+    sender TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'queued',
     attempts INTEGER NOT NULL DEFAULT 0,
     error_code TEXT NOT NULL DEFAULT '',
@@ -50,10 +51,16 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
 """
 
 _PG_DDL = _SQLITE_DDL.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+_ADD_SENDER = "ALTER TABLE review_jobs ADD COLUMN sender TEXT NOT NULL DEFAULT ''"
+
+
+class JobPersistError(Exception):
+    """An accepted review could not be written (raised only on request)."""
+
 
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, "
-    "source, status, attempts, error_code, created_at, started_at, finished_at"
+    "source, status, attempts, error_code, created_at, started_at, finished_at, sender"
 )
 
 
@@ -83,6 +90,7 @@ class ReviewJob:
         "created_at",
         "started_at",
         "finished_at",
+        "sender",
     )
 
     def __init__(self, row: Any) -> None:
@@ -105,14 +113,34 @@ def _ensure(db: Any) -> None:
         return
     if _is_sqlite(db):
         db._sqlite_conn.executescript(_SQLITE_DDL)
+        cols = {r[1] for r in db._sqlite_conn.execute("PRAGMA table_info(review_jobs)")}
+        if "sender" not in cols:
+            # Tables created before the column existed.
+            db._sqlite_conn.execute(_ADD_SENDER)
         db._sqlite_conn.commit()
     else:
         with db._pg_cursor() as cur:
             for stmt in _PG_DDL.split(";"):
                 if stmt.strip():
                     cur.execute(stmt)
+            cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
         db._pg_commit()
     db._review_jobs_ready = True
+
+
+def _update(db: Any, sql: str, params: tuple[Any, ...]) -> int:
+    """Execute an UPDATE (``?`` placeholders) and return the affected row count."""
+    _ensure(db)
+    if _is_sqlite(db):
+        cur = db._sqlite_conn.execute(sql, params)
+        count = int(cur.rowcount or 0)
+        db._sqlite_conn.commit()
+        return count
+    with db._pg_cursor() as cur:
+        cur.execute(sql.replace("?", "%s"), params)
+        count = int(cur.rowcount or 0)
+    db._pg_commit()
+    return count
 
 
 def _run(db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False) -> list[Any]:
@@ -134,17 +162,17 @@ def _insert(db: Any, params: tuple[Any, ...]) -> int:
     _ensure(db)
     cols = (
         "platform, owner, repo, pr_number, head_sha, installation_id, pr_title, source, "
-        "status, attempts, created_at, updated_at"
+        "status, attempts, created_at, updated_at, sender"
     )
     if _is_sqlite(db):
         cur = db._sqlite_conn.execute(
-            f"INSERT INTO review_jobs ({cols}) VALUES (?,?,?,?,?,?,?,?,?,0,?,?)", params
+            f"INSERT INTO review_jobs ({cols}) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)", params
         )
         db._sqlite_conn.commit()
         return int(cur.lastrowid or 0)
     with db._pg_cursor() as cur:
         cur.execute(
-            f"INSERT INTO review_jobs ({cols}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s) "
+            f"INSERT INTO review_jobs ({cols}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s) "
             "RETURNING id",
             params,
         )
@@ -164,8 +192,14 @@ def record_job(
     pr_title: str = "",
     source: str = "webhook",
     platform: str = "github",
+    sender: str = "",
+    strict: bool = False,
 ) -> int | None:
     """Record an accepted review. Returns the job id, or ``None`` on failure.
+
+    ``sender`` is the login of the event's sender, which the author filters
+    apply to. ``strict`` raises :class:`JobPersistError` instead of returning
+    ``None`` when the database write fails.
 
     Older queued/running jobs for the same PR with a different head SHA are
     marked ``superseded``. An already-active job for the same SHA is reused
@@ -209,10 +243,13 @@ def record_job(
                 QUEUED,
                 now,
                 now,
+                (sender or "")[:100],
             ),
         )
     except Exception as exc:  # noqa: BLE001 - bookkeeping must never break a review
         logger.warning("review job record failed: %s", error_code(exc))
+        if strict:
+            raise JobPersistError(error_code(exc)) from exc
         return None
 
 
@@ -321,6 +358,20 @@ def has_done_job(db: Any, owner: str, repo: str, pr_number: int, head_sha: str) 
     return bool(rows)
 
 
+def has_accepted_job_for_head(
+    db: Any, owner: str, repo: str, pr_number: int, head_sha: str
+) -> bool:
+    """True when an event (not the sweep) accepted a review of this head."""
+    rows = _run(
+        db,
+        "SELECT 1 FROM review_jobs WHERE owner=? AND repo=? AND pr_number=? AND head_sha=? "
+        "AND source<>'sweep' LIMIT 1",
+        (owner, repo, pr_number, head_sha),
+        fetch=True,
+    )
+    return bool(rows)
+
+
 def has_job_for_other_head(db: Any, owner: str, repo: str, pr_number: int, head_sha: str) -> bool:
     """True when this PR already had a review job for a different head."""
     rows = _run(
@@ -364,7 +415,9 @@ def purge_old(db: Any, max_age_seconds: float) -> None:
 RETARGET_SOURCE = "retarget"
 
 
-def _record_from_payload(payload: dict[str, Any], full_diff: bool) -> tuple[Any, int | None]:
+def _record_from_payload(
+    payload: dict[str, Any], full_diff: bool, *, strict: bool = False
+) -> tuple[Any, int | None]:
     pr = payload.get("pull_request") or {}
     head_sha = (pr.get("head") or {}).get("sha") or ""
     if not head_sha:
@@ -382,6 +435,8 @@ def _record_from_payload(payload: dict[str, Any], full_diff: bool) -> tuple[Any,
         installation_id=int((payload.get("installation") or {}).get("id") or 0),
         pr_title=pr.get("title") or "",
         source=RETARGET_SOURCE if full_diff else "webhook",
+        sender=(payload.get("sender") or {}).get("login", "") or "",
+        strict=strict,
     )
     if full_diff and job_id is not None:
         # An active job reused for this head keeps its old source: mark it.
@@ -396,13 +451,59 @@ def _record_from_payload(payload: dict[str, Any], full_diff: bool) -> tuple[Any,
 def queue_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> int | None:
     """Record a queued job for an accepted webhook, before it is acknowledged.
 
-    The background handler's :func:`begin_from_payload` then reuses the row.
+    The background handler claims the row with :func:`start_from_payload`.
+    Returns ``None`` only for a payload with no head SHA (not tracked); a
+    failed write raises :class:`JobPersistError`, so the webhook is not
+    acknowledged for a job that does not exist.
     """
     try:
-        return _record_from_payload(payload, full_diff)[1]
+        return _record_from_payload(payload, full_diff, strict=True)[1]
+    except JobPersistError:
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("review job queue failed: %s", error_code(exc))
-        return None
+        raise JobPersistError(error_code(exc)) from exc
+
+
+# Outcomes of claim_job.
+CLAIMED = "claimed"  # this handler owns the job and closes it
+SHARED = "shared"  # another handler is running it: review, do not close it
+CLOSED = "closed"  # superseded or finished before this handler started
+
+
+def claim_job(db: Any, job_id: int) -> str:
+    """Atomically move a queued job to running for this handler."""
+    now = time.time()
+    claimed = _update(
+        db,
+        "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=? "
+        "WHERE id=? AND status='queued'",
+        (RUNNING, now, now, job_id),
+    )
+    if claimed:
+        return CLAIMED
+    job = get_job(db, job_id)
+    return SHARED if job is not None and job.status == RUNNING else CLOSED
+
+
+def start_from_payload(
+    payload: dict[str, Any], *, job_id: int | None = None, full_diff: bool = False
+) -> tuple[int | None, str]:
+    """Claim the job queued before the webhook was acknowledged.
+
+    Without a ``job_id`` (a caller that queued nothing) the job is recorded
+    here, as :func:`begin_from_payload` does. Returns ``(job_id, outcome)``.
+    """
+    if job_id is None:
+        return begin_from_payload(payload, full_diff=full_diff), CLAIMED
+    try:
+        from mira.platforms.index_handlers import _get_app_db
+
+        return job_id, claim_job(_get_app_db(), job_id)
+    except Exception as exc:  # noqa: BLE001
+        # Ownership unknown: review, but leave the row to whoever owns it.
+        logger.warning("review job claim failed: %s", error_code(exc))
+        return job_id, SHARED
 
 
 def begin_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> int | None:

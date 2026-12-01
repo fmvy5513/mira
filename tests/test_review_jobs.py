@@ -267,7 +267,7 @@ class TestRecovery:
         )
 
         assert stats["resumed"] == 1
-        assert handler.await_args.kwargs == {"full_diff": True}
+        assert handler.await_args.kwargs == {"full_diff": True, "job_id": jid}
         job = review_jobs.get_job(db, jid)
         assert job is not None and job.source == review_jobs.RETARGET_SOURCE
 
@@ -293,7 +293,8 @@ class TestRecovery:
             app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=handler
         )
         handler.assert_not_awaited()
-        assert provider.finished == []
+        # Nothing will look at the row again: its check is closed now.
+        assert [f[1] for f in provider.finished] == ["cancelled"]
         # Not resumed, but no longer "active": the sweep may retry the head.
         job = review_jobs.get_job(db, jid)
         assert (job.status, job.error_code) == ("abandoned", "RESUME_OFF")
@@ -439,11 +440,36 @@ class TestSweep:
         review_jobs.finish_job(db, old, RuntimeError("x"))
         assert (await run([_ref()], cfg))["enqueued"] == 0
 
-    async def test_synchronize_off_still_reviews_the_opening_head(self, db, sweep_env):
+    async def test_synchronize_off_retries_an_accepted_opening_head(self, db, sweep_env):
         run, handler = sweep_env
         cfg = MiraConfig()
         cfg.review.review_on_synchronize = False
+        # The "opened" event was accepted for this head and its review failed.
+        jid = _job(db)
+        review_jobs.finish_job(db, jid, RuntimeError("x"))
         assert (await run([_ref()], cfg))["enqueued"] == 1
+
+    async def test_synchronize_off_skips_a_head_of_unknown_origin(self, db, sweep_env):
+        # No history at all: a missed "opened" delivery and an ignored push
+        # look the same, so the sweep does not guess.
+        run, handler = sweep_env
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        assert (await run([_ref()], cfg))["enqueued"] == 0
+
+    async def test_sweep_job_is_not_evidence_of_the_opening_head(self, db, sweep_env):
+        run, handler = sweep_env
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        jid = _job(db, source="sweep")
+        review_jobs.finish_job(db, jid, RuntimeError("x"))
+        assert (await run([_ref()], cfg))["enqueued"] == 0
+
+    async def test_sweep_hands_its_job_to_the_handler(self, db, sweep_env):
+        run, handler = sweep_env
+        await run([_ref()])
+        jid = handler.await_args.kwargs["job_id"]
+        assert review_jobs.get_job(db, jid).source == "sweep"
 
     async def test_sweep_uses_the_prs_own_visibility(self, db, sweep_env):
         run, handler = sweep_env
@@ -522,3 +548,182 @@ def test_webhook_source_has_no_control_characters() -> None:
     text = pathlib.Path(webhook.__file__).read_text(encoding="utf-8")
     assert "\x08" not in text
     assert "\t" not in text
+
+
+# ── follow-up: claim, persistence, sender, recovery timing ─────────────
+
+
+def _pr_payload(sha="d" * 40, sender="dev"):
+    return {
+        "installation": {"id": 3},
+        "sender": {"login": sender},
+        "pull_request": {"number": 9, "title": "t", "head": {"sha": sha}},
+        "repository": {"owner": {"login": "o"}, "name": "r"},
+    }
+
+
+class TestClaim:
+    def test_only_one_handler_claims_a_queued_job(self, db):
+        jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        assert _status(db, jid) == "running"
+        # A duplicate delivery's handler finds it running: it may review,
+        # but it does not own the row.
+        assert review_jobs.claim_job(db, jid) == review_jobs.SHARED
+
+    def test_a_superseded_job_is_not_claimed(self, db):
+        jid = _job(db)
+        review_jobs.set_status(db, jid, review_jobs.SUPERSEDED)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLOSED
+
+    def test_older_head_started_late_does_not_supersede_the_newer(self, db, monkeypatch):
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        a = review_jobs.queue_from_payload(_pr_payload("a" * 40))
+        b = review_jobs.queue_from_payload(_pr_payload("b" * 40))
+        assert _status(db, a) == "superseded"
+        # A's background task starts after B was queued: it must not re-record.
+        assert review_jobs.start_from_payload(_pr_payload("a" * 40), job_id=a) == (
+            a,
+            review_jobs.CLOSED,
+        )
+        assert _status(db, b) == "queued"
+        assert review_jobs.has_active_job(db, "o", "r", 9, "b" * 40)
+
+    def test_sender_is_stored(self, db, monkeypatch):
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        jid = review_jobs.queue_from_payload(_pr_payload(sender="boss"))
+        assert review_jobs.get_job(db, jid).sender == "boss"
+
+    def test_old_table_gains_the_sender_column(self, tmp_path):
+        import sqlite3
+
+        path = tmp_path / "old.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            review_jobs._SQLITE_DDL.replace("    sender TEXT NOT NULL DEFAULT '',\n", "")
+        )
+        conn.commit()
+        conn.close()
+        database = AppDatabase(url=f"sqlite:///{path}", admin_password="admin")
+        try:
+            jid = _job(database, sender="x")
+            assert review_jobs.get_job(database, jid).sender == "x"
+        finally:
+            database.close()
+
+
+class TestPersistBeforeAck:
+    def test_failed_write_raises(self, db, monkeypatch):
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+
+        def boom(*_a, **_k):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(review_jobs, "_insert", boom)
+        with pytest.raises(review_jobs.JobPersistError):
+            review_jobs.queue_from_payload(_pr_payload())
+
+    def test_no_head_is_not_an_error(self, db, monkeypatch):
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert review_jobs.queue_from_payload({"pull_request": {"number": 1}}) is None
+
+    async def test_dispatch_does_not_acknowledge_an_unsaved_job(self, monkeypatch):
+        from mira.platforms.github import webhook
+
+        def boom(*_a, **_k):
+            raise review_jobs.JobPersistError("x")
+
+        monkeypatch.setattr(review_jobs, "queue_from_payload", boom)
+        monkeypatch.setattr(webhook, "load_config", MiraConfig)
+        auth = MagicMock()
+        auth.get_bot_identity = AsyncMock(return_value="mira")
+        tasks = MagicMock()
+        payload = {
+            "action": "opened",
+            "sender": {"login": "dev"},
+            "pull_request": {"number": 9, "head": {"sha": "d" * 40}, "base": {"ref": "main"}},
+            "repository": {"owner": {"login": "o"}, "name": "r"},
+        }
+        status = await webhook.dispatch_github_event("pull_request", payload, auth, "mira", tasks)
+        assert status == "unavailable"
+        scheduled = [c.args[0] for c in tasks.add_task.call_args_list]
+        assert webhook.handle_pull_request not in scheduled
+
+    def test_unavailable_is_not_a_2xx(self):
+        from mira.platforms.server import _json_status
+
+        assert _json_status("unavailable").status_code == 503
+        assert _json_status("processing").status_code == 200
+
+
+class _PerPRProvider(FakeProvider):
+    def __init__(self, refs):
+        super().__init__()
+        self.refs = refs
+
+    async def get_open_pr(self, owner, repo, number):
+        return self.refs.get(number)
+
+
+class TestRecoveryFollowups:
+    async def test_policy_is_rechecked_right_before_each_review(self, db, app_auth, monkeypatch):
+        first = _job(db, number=1, sha="a" * 40)
+        second = _job(db, number=2, sha="b" * 40)
+        provider = _PerPRProvider({1: _ref(1, "a" * 40), 2: _ref(2, "b" * 40)})
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+
+        async def first_review(payload, *_a, **_k):
+            # While the first resumed review runs, PR 2 opts out.
+            provider.refs[2] = _ref(2, "b" * 40, body="@mira ignore")
+
+        handler = AsyncMock(side_effect=first_review)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        assert handler.await_count == 1
+        assert handler.await_args.kwargs["job_id"] == first
+        job = review_jobs.get_job(db, second)
+        assert (job.status, job.error_code) == ("abandoned", "NOT_RESUMED_IGNORED")
+
+    def _filters(self, monkeypatch, **kw):
+        cfg = MiraConfig()
+        for k, v in kw.items():
+            setattr(cfg.filter, k, v)
+        monkeypatch.setattr(runner, "load_config", lambda: cfg)
+
+    async def test_author_filter_uses_the_stored_sender(self, db, app_auth, monkeypatch):
+        # A maintainer on the allow list pushed to someone else's PR.
+        self._filters(monkeypatch, allowed_authors=["boss"])
+        _job(db, sender="boss")
+        provider = FakeProvider(open_pr=_ref(author="dev"))
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        assert stats["resumed"] == 1
+        assert handler.await_args.args[0]["sender"]["login"] == "boss"
+
+    async def test_blocked_sender_is_not_resumed(self, db, app_auth, monkeypatch):
+        self._filters(monkeypatch, blocked_authors=["bad"])
+        jid = _job(db, sender="bad")
+        provider = FakeProvider(open_pr=_ref(author="dev"))
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert review_jobs.get_job(db, jid).error_code == "NOT_RESUMED_AUTHOR_FILTERED"
+
+    async def test_unknown_sender_with_filters_is_not_resumed(self, db, app_auth, monkeypatch):
+        self._filters(monkeypatch, allowed_authors=["dev"])
+        jid = _job(db)  # a row written before the sender was stored
+        provider = FakeProvider(open_pr=_ref(author="dev"))
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert review_jobs.get_job(db, jid).error_code == "NOT_RESUMED_SENDER_UNKNOWN"

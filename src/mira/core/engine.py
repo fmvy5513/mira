@@ -1088,7 +1088,9 @@ class ReviewEngine:
                 await self.provider.finish_check_run(
                     pr_info,
                     run_id,
-                    "neutral",
+                    # Not neutral: that reads as a pass, and the PR may move
+                    # back to this commit without it ever being reviewed.
+                    "cancelled",
                     title="Code Review Superseded",
                     summary="A newer push replaced this commit. The new commit has its own review.",
                 )
@@ -1136,8 +1138,17 @@ class ReviewEngine:
             try:
                 assert self.provider is not None
                 return await resolve_verified_threads(
-                    self.provider, self.llm, pr_info, self.bot_name, self.dry_run
+                    self.provider,
+                    self.llm,
+                    pr_info,
+                    self.bot_name,
+                    self.dry_run,
+                    # Verification can take long: re-check the head before
+                    # resolving anything it justified.
+                    before_resolve=lambda: self._ensure_head_unchanged(pr_info),
                 )
+            except _HeadMoved:
+                raise
             except Exception as exc:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
                 return 0, 0, [], []

@@ -515,7 +515,7 @@ async def test_pr_retargeted_to_allowed_branch_is_reviewed_in_full(
     result = await _post(client, "pull_request", payload)
     assert result["status"] == "processing"
     mock_handler.assert_awaited_once()
-    assert mock_handler.call_args.kwargs == {"full_diff": True}
+    assert mock_handler.call_args.kwargs["full_diff"] is True
 
 
 @patch("mira.platforms.github.webhook.load_config")

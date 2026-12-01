@@ -35,8 +35,11 @@ _SAFE_BOT_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
 def _json_status(status: str) -> Response:
+    # "unavailable": the event was not accepted (its job could not be saved);
+    # a non-2xx tells the sender to deliver it again.
+    code = 503 if status == "unavailable" else 200
     return Response(
-        content=f'{{"status": "{status}"}}', status_code=200, media_type="application/json"
+        content=f'{{"status": "{status}"}}', status_code=code, media_type="application/json"
     )
 
 
