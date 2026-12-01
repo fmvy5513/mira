@@ -14,7 +14,9 @@ from datetime import datetime
 from functools import partial
 from typing import Any, Protocol
 
+from mira import review_jobs
 from mira.config import load_config
+from mira.core.review_retry import RetryAttempt, RetryPolicy, RetryState, run_with_retry
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
 from mira.models import PRInfo
@@ -643,6 +645,8 @@ async def handle_pull_request(
     installation_id: int = payload.get("installation", {}).get("id", 0)
     pr_url = ""
     repo_full = ""
+    # Durable job row (best-effort); a retarget is resumed as a full review.
+    job_id = review_jobs.begin_from_payload(payload, full_diff=full_diff)
     try:
         pr = payload["pull_request"]
         owner = payload["repository"]["owner"]["login"]
@@ -660,18 +664,89 @@ async def handle_pull_request(
         # the review itself fails. Idempotent on every synchronize re-fire.
         _record_pr_contribution(payload, "pr_opened")
 
-        await run_pr_review(
-            provider,
-            owner,
-            repo,
-            number,
-            pr_url,
-            is_private,
-            bot_name,
-            pr_title=pr.get("title", ""),
-            full_diff=full_diff,
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
+
+        sender = payload.get("sender", {}).get("login", "")
+
+        async def _attempt(retry: RetryAttempt) -> Any:
+            return await run_pr_review(
+                provider,
+                owner,
+                repo,
+                number,
+                pr_url,
+                # Visibility comes from the original event; a retry does not replay it.
+                is_private if retry.number == 1 else None,
+                bot_name,
+                pr_title=pr.get("title", ""),
+                retry=retry,
+                # Bind every attempt to the head this event was about.
+                expected_head_sha=head_sha,
+                full_diff=full_diff,
+            )
+
+        async def _still_current() -> bool:
+            # A closed/merged PR needs no review, and a newer push triggers
+            # its own review, so a pending retry of the old head is dropped.
+            # When the PR cannot be re-read, nothing is known: do not retry.
+            try:
+                info = await provider.get_pr_info(pr_url)
+            except Exception as exc:
+                logger.warning("Could not re-check %s before retry: %s", pr_url, type(exc).__name__)
+                return False
+            if info.pr_state in {"closed", "merged"}:
+                return False
+            if head_sha and info.head_sha and info.head_sha != head_sha:
+                return False
+            # Automatic-review eligibility may have changed during the backoff.
+            cfg = load_config()
+            if author_is_filtered(sender, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
+                return False
+            if base_branch_is_filtered_for_repo(
+                owner, repo, info.base_branch, cfg, platform="github"
+            ):
+                return False
+            try:
+                names = mention_names(bot_name, await app_auth.get_bot_identity())
+            except Exception:
+                names = [bot_name]
+            body = info.description or ""
+            return not any(
+                re.search(rf"@{re.escape(n)}[ 	]+ignore", body, re.IGNORECASE) for n in names
+            )
+
+        async def _abandon(state: RetryState) -> None:
+            # The waiting retry was dropped: close the check run kept in progress.
+            if state.check_run_id is None:
+                return
+            await provider.finish_check_run(
+                PRInfo(
+                    title="",
+                    description="",
+                    base_branch="",
+                    head_branch="",
+                    url=pr_url,
+                    number=number,
+                    owner=owner,
+                    repo=repo,
+                    head_sha=head_sha,
+                ),
+                state.check_run_id,
+                "neutral",
+                title="Code Review Retry Cancelled",
+                summary="The PR was closed, changed or is no longer eligible for automatic review.",
+            )
+
+        await run_with_retry(
+            _attempt,
+            policy=RetryPolicy.from_config(load_config().review),
+            still_current=_still_current,
+            label=pr_url,
+            on_abandon=_abandon,
         )
+        review_jobs.complete_job(job_id)
     except Exception as exc:
+        review_jobs.complete_job(job_id, exc)
         logger.exception("Error handling pull_request event")
         if pr_url:
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event

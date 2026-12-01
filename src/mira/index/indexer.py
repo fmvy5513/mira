@@ -28,7 +28,14 @@ from mira.index.store import (
     SymbolInfo,
 )
 from mira.llm import create_llm
-from mira.llm.utils import strip_think_blocks
+from mira.llm.utils import (
+    _escape_lone_backslashes,
+    reply_json_body,
+    strict_json_payload,
+    strict_loads,
+    strip_code_fences,
+    strip_think_blocks,
+)
 from mira.platforms.fetch import EmptyRepoError, RepoFetcher, make_fetcher
 
 logger = logging.getLogger(__name__)
@@ -169,8 +176,15 @@ def _safe_call(call: Any) -> tuple[str, str]:
 
 
 def _strip_code_fences(raw: str) -> str:
-    """Strip markdown code fences (```json ... ```) from LLM output."""
+    """Strip markdown code fences (```json ... ```) from LLM output.
+
+    A ```json block anywhere wins, so a prose preamble does not hide it;
+    an opening fence that never closes is still removed.
+    """
     text = raw.strip()
+    fenced = strip_code_fences(text)
+    if fenced != text:
+        return fenced
     if text.startswith("```"):
         # Remove opening fence (```json or ```)
         first_newline = text.find("\n")
@@ -182,58 +196,57 @@ def _strip_code_fences(raw: str) -> str:
     return text.strip()
 
 
-_VALID_JSON_ESCAPES = set('"\\/bfnrtu')
+def _strict_reply_json(raw: str) -> Any:
+    """Decode a reply that is strict JSON once any leading reasoning is gone.
 
-
-def _escape_lone_backslashes(text: str) -> str:
-    """Escape backslashes that aren't part of a valid JSON escape sequence.
-
-    Models like DeepSeek mention PHP namespaces (``\\App\\Models``) or Windows
-    paths in summaries and emit the backslashes unescaped, so json.loads bails
-    with "Invalid \\escape". We walk string literals and double any backslash
-    that doesn't start a real escape, consuming valid escapes as pairs so an
-    escaped quote is never mistaken for a string boundary.
+    Bare, in a code fence, or after a leading reasoning block. Tried before
+    ``strip_think_blocks``, which also removes reasoning tags that are
+    literal text inside JSON string values. Raises ValueError when the
+    reply needs that cleanup or a repair.
     """
-    out: list[str] = []
-    in_string = False
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if not in_string:
-            if ch == '"':
-                in_string = True
-            out.append(ch)
-            i += 1
-        elif ch == "\\":
-            nxt = text[i + 1] if i + 1 < n else ""
-            if nxt in _VALID_JSON_ESCAPES:
-                out.append(ch + nxt)
-                i += 2
-            else:
-                out.append("\\\\")
-                i += 1
-        else:
-            if ch == '"':
-                in_string = False
-            out.append(ch)
-            i += 1
-    return "".join(out)
+    if not isinstance(raw, str):
+        raise TypeError("reply is not text")
+    payload = strict_json_payload(raw, _strip_code_fences)
+    if payload is None:
+        raise ValueError("reply is not strict JSON")
+    return json.loads(payload)
+
+
+def _load_reply_json(raw: str) -> Any:
+    """Decode a JSON reply, cleaning reasoning blocks only when needed."""
+    try:
+        return _strict_reply_json(raw)
+    except (ValueError, TypeError):
+        try:
+            return strict_loads(strip_think_blocks(reply_json_body(raw, _strip_code_fences)))
+        except RecursionError as exc:
+            raise ValueError("reply JSON is nested too deeply") from exc
 
 
 def _parse_summarize_response(raw: str) -> list[dict[str, Any]]:
     """Parse the LLM response from the summarization prompt."""
-    text = strip_think_blocks(_strip_code_fences(raw))
-    # strict=False tolerates raw newlines in strings; a repair pass for lone
-    # backslashes salvages otherwise-valid responses from models that don't
-    # escape paths/namespaces, so one bad string doesn't drop the whole batch.
+    text = raw
     data: Any = None
-    for candidate in (text, _escape_lone_backslashes(text)):
-        try:
-            data = json.loads(candidate, strict=False)
-            break
-        except (json.JSONDecodeError, TypeError):
-            continue
-    else:
+    try:
+        data = _strict_reply_json(raw)
+    except (ValueError, TypeError):
+        # strict=False tolerates raw newlines in strings; a repair pass for
+        # lone backslashes salvages otherwise-valid responses from models
+        # that don't escape paths/namespaces, so one bad string doesn't drop
+        # the whole batch. The reasoning-free body is repaired first, so
+        # literal tags in its strings survive; reasoning is cleaned out of
+        # the strings only when that fails.
+        body = reply_json_body(raw, _strip_code_fences)
+        for text in dict.fromkeys((body, strip_think_blocks(body))):
+            for candidate in (text, _escape_lone_backslashes(text)):
+                try:
+                    data = strict_loads(candidate, strict=False)
+                    break
+                except (ValueError, TypeError, RecursionError):
+                    continue
+            if data is not None:
+                break
+    if data is None:
         logger.warning("Failed to parse summarization response: %s", raw[:300])
         return []
 
@@ -921,7 +934,7 @@ async def _summarize_directories(
                     **_indexing_temperature_kwargs(llm),
                     max_tokens=4096,
                 )
-                data = json.loads(strip_think_blocks(_strip_code_fences(raw)))
+                data = _load_reply_json(raw)
             except Exception as exc:
                 if run.needs_reconciliation:
                     raise
@@ -1223,7 +1236,7 @@ async def _summarize_directories_selective(
                 raw = await llm.complete(
                     messages, json_mode=True, **_indexing_temperature_kwargs(llm)
                 )
-                data = json.loads(strip_think_blocks(_strip_code_fences(raw)))
+                data = _load_reply_json(raw)
                 summary_text = data.get("summary", "")
             except Exception as exc:
                 logger.warning("Directory summary failed for %s: %s", display_path, exc)

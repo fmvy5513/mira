@@ -18,7 +18,7 @@ from mira.config import load_config
 from mira.dashboard.models_config import llm_config_for
 from mira.exceptions import ResponseParseError, StructuredOutputError
 from mira.llm import create_llm
-from mira.llm.base import LLMProviderProtocol
+from mira.llm.base import LLMProviderProtocol, is_blocked
 from mira.llm.prompts.review import (
     build_dependency_review_prompt,
     build_security_review_prompt,
@@ -49,6 +49,8 @@ class AgenticLoopResult:
     tool_calls: list[dict] = field(default_factory=list)
     last_content: str = ""
     error: str | None = None
+    # The provider refused (content policy): nothing is forced or retried.
+    blocked: bool = False
 
 
 class PassResult(list):
@@ -80,6 +82,7 @@ def _agentic_result(value: object) -> AgenticLoopResult:
         tool_calls=getattr(value, "tool_calls", []) or [],
         last_content=getattr(value, "last_content", "") or "",
         error=getattr(value, "error", None),
+        blocked=bool(getattr(value, "blocked", False)),
     )
 
 
@@ -107,6 +110,8 @@ async def _force_submit_review(
             logger.debug("Forced submit_review returned prose: %s", exc)
             last_error = f"structured output failed: {_response_excerpt(str(exc))}"
         except Exception as exc:
+            if is_blocked(exc):
+                raise
             logger.warning("Forced submit_review call failed: %s", exc)
             return "", f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
         else:
@@ -308,7 +313,21 @@ async def _force_and_finish(
 ) -> AgenticLoopResult:
     """Force the submission over the transcript, record it, then run the second look."""
     logger.info("Agentic loop forcing submit_review (%s) after %d messages", why, len(convo))
-    raw, error = await _force_submit_review(llm, convo, tools, hit_hop_cap=hit_hop_cap)
+    try:
+        raw, error = await _force_submit_review(llm, convo, tools, hit_hop_cap=hit_hop_cap)
+    except Exception as exc:
+        if not is_blocked(exc):
+            raise
+        # A refusal is an answer: nothing is retried after it.
+        return AgenticLoopResult(
+            conversation=convo,
+            hops=hops,
+            hit_hop_cap=hit_hop_cap,
+            tool_calls=calls_made,
+            last_content=last_content,
+            error=f"{type(exc).__name__}: {_response_excerpt(str(exc))}",
+            blocked=True,
+        )
     if raw:
         convo.append({"role": "assistant", "content": "Submitted review:\n" + raw})
         raw = await _finish_submission(llm, convo, raw, executor, second_look)
@@ -365,7 +384,7 @@ async def agentic_review_loop(
         except Exception as exc:
             logger.warning("Agentic hop %d failed: %s", hop + 1, exc)
             error = f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
-            if not investigated:
+            if is_blocked(exc) or not investigated:
                 # Nothing gathered yet: report it; the caller's single-shot
                 # path is the better recovery than forcing an empty transcript.
                 return AgenticLoopResult(
@@ -374,6 +393,7 @@ async def agentic_review_loop(
                     tool_calls=calls_made,
                     last_content=last_content,
                     error=error,
+                    blocked=is_blocked(exc),
                 )
             # Evidence already gathered is worth a submission.
             return await _force_and_finish(
@@ -660,6 +680,7 @@ async def _security_scan_once(
     raw = ""
     hops: int | None = None
     loop_error = ""
+    blocked = False
     if executor is not None:
         try:
             result = _agentic_result(
@@ -668,6 +689,7 @@ async def _security_scan_once(
             raw = result.raw_arguments
             hops = result.hops or None
             loop_error = result.error or ""
+            blocked = result.blocked
             if not raw:
                 logger.debug(
                     "Security agentic loop ended without submit_review (hops=%s, cap=%s): %s",
@@ -681,7 +703,13 @@ async def _security_scan_once(
                 exc,
             )
             loop_error = f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
+            blocked = is_blocked(exc)
             raw = ""
+    if blocked:
+        # A refusal is an answer: no one-shot or main-LLM retry.
+        return _SecurityScanOutcome(
+            failure=_chunk_failure(files, "security pass blocked", hops=hops, excerpt=loop_error)
+        )
     try:
         if not raw:
             raw = await sec_llm.complete_with_tools(
@@ -692,7 +720,7 @@ async def _security_scan_once(
             )
     except Exception as exc:
         # Retry on the main LLM rather than drop the security pass entirely.
-        if sec_llm is not fallback_llm:
+        if sec_llm is not fallback_llm and not is_blocked(exc):
             logger.warning(
                 "Security pass on security tier failed (%s); retrying on review LLM",
                 exc,
@@ -807,8 +835,9 @@ async def dependency_review_pass(
             force_tool="submit_review",
         )
     except Exception as exc:
-        # Retry on the main LLM rather than drop the pass entirely.
-        if dep_llm is not llm:
+        # Retry on the main LLM rather than drop the pass entirely; a refusal
+        # is an answer and is not retried.
+        if dep_llm is not llm and not is_blocked(exc):
             logger.warning(
                 "Dependency pass on indexing tier failed (%s); retrying on review LLM",
                 exc,

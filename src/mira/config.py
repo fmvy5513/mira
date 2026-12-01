@@ -5,12 +5,13 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from mira.exceptions import ConfigError
 
@@ -26,21 +27,137 @@ IndexingTemperature = (
 _DEFAULT_CONFIG_FILENAMES = (".mira.yaml", ".mira.yml")
 
 
+_LEGACY_NUMERIC_HOST_RE = re.compile(r"^(0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
+
+
 def _is_local_host(host: str) -> bool:
     """Loopback, private/link-local IP literals, and dotless hostnames
     (docker-compose services) — where a plain-http endpoint is legitimate."""
-    if host == "localhost" or "." not in host:
-        return True
+    # IP literals first: an IPv6 address has no dots, so the dotless-name
+    # rule below would otherwise treat every public IPv6 address as local.
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return False
+        # Resolvers read a dotless number ("3232235777", "0x7f000001") as an
+        # IPv4 address, which may be public: not a service name.
+        if _LEGACY_NUMERIC_HOST_RE.match(host):
+            return False
+        return host == "localhost" or "." not in host
     return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+# How many backup endpoints `llm.fallbacks` may list.
+MAX_LLM_FALLBACKS = 3
+# Wire protocols a backup endpoint can speak.
+FALLBACK_API_STYLES = ("chat", "responses", "anthropic")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+
+def _check_endpoint_url(v: str, field: str, *, path_only: bool = False) -> str:
+    # Error messages never repeat the URL: it may carry credentials.
+    try:
+        parsed = urlsplit(v)
+        host = parsed.hostname
+        parsed.port  # noqa: B018 — raises on a malformed port
+    except ValueError as exc:
+        raise ValueError(f"{field} is not a valid URL") from exc
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError(f"{field} must be an http(s) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"{field} must not contain a user name or password; "
+            "put the key in an environment variable instead"
+        )
+    if path_only and (parsed.query or parsed.fragment or "?" in v or "#" in v):
+        raise ValueError(
+            f"{field} must not contain a query string or fragment; "
+            "put any key in an environment variable instead"
+        )
+    if path_only and ";" in parsed.path:
+        raise ValueError(f"{field} must not contain path parameters (;)")
+    if parsed.scheme == "http" and not _is_local_host(host):
+        raise ValueError(
+            f"{field} uses plain http to a public host — use https "
+            "(http is allowed only for localhost, private IPs, and dotless "
+            "hostnames like docker-compose services)"
+        )
+    return v
+
+
+class FallbackModelConfig(BaseModel):
+    """One backup endpoint, tried in order when the primary call fails.
+
+    ``api_style`` picks the wire protocol: ``chat`` (OpenAI Chat
+    Completions), ``responses`` (OpenAI Responses API) or ``anthropic``
+    (Anthropic Messages API, also served by Claude-compatible gateways).
+    ``api_key_env`` names the environment variable holding the key. Set it
+    to "" for an endpoint that needs no auth, or for a backup whose key an
+    admin typed on the dashboard's Models page: that key travels in
+    ``api_key``, which is never written by ``model_dump`` and never shown.
+    """
+
+    # A base URL can carry credentials; never repeat inputs in errors.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    model: str = Field(min_length=1, max_length=200)
+    api_style: Literal["chat", "responses", "anthropic"] = "chat"
+    base_url: str
+    api_key_env: str = ""
+    # Set at run time from the dashboard's stored keys, never from a config
+    # file; excluded from every dump so it is not echoed or re-saved.
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    # Set at run time for a backup an admin set on the dashboard: it never
+    # uses an environment proxy (a proxied destination is refused). Never
+    # read from a config file: any input value validates to False.
+    direct_connect: bool = Field(default=False, exclude=True, repr=False)
+
+    @field_validator("direct_connect", mode="before")
+    @classmethod
+    def _direct_connect_is_run_time_only(cls, v: object) -> bool:
+        return False
+
+    @field_validator("model")
+    @classmethod
+    def _strip_model(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("fallback model must not be empty")
+        return v
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        return _check_endpoint_url(v.strip(), "llm.fallbacks[].base_url", path_only=True)
+
+    @field_validator("api_key_env")
+    @classmethod
+    def _validate_key_env(cls, v: str) -> str:
+        v = v.strip()
+        if v and not _ENV_NAME_RE.match(v):
+            # Never echo the value: a key pasted here by mistake would leak.
+            raise ValueError("api_key_env is not a valid environment variable name")
+        return v
 
 
 class LLMConfig(BaseModel):
     model: str = "anthropic/claude-sonnet-4-6"
     fallback_model: str | None = None
+    # Up to MAX_LLM_FALLBACKS backup endpoints, each with its own protocol,
+    # URL, key and model. When a call to the primary endpoint fails (after
+    # its own retries and `fallback_model`), they are tried in order.
+    fallbacks: list[FallbackModelConfig] = Field(default_factory=list, max_length=MAX_LLM_FALLBACKS)
+    # A key handed over at run time (a backup's dashboard-stored key). When
+    # set it is the only key sent; no environment variable is read.
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    # A dashboard-set backup: never use an environment proxy. Run time only
+    # (set by model_copy); any input value validates to False.
+    direct_connect: bool = Field(default=False, exclude=True, repr=False)
+
+    @field_validator("direct_connect", mode="before")
+    @classmethod
+    def _direct_connect_is_run_time_only(cls, v: object) -> bool:
+        return False
+
     # Optional per-purpose overrides. Fall back to `model` if not set.
     indexing_model: str | None = None
     review_model: str | None = None
@@ -101,16 +218,7 @@ class LLMConfig(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _validate_base_url(cls, v: str) -> str:
-        parsed = urlparse(v)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"llm.base_url must be an http(s) URL, got {v!r}")
-        if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
-            raise ValueError(
-                f"llm.base_url {v!r} uses plain http to a public host — use https "
-                "(http is allowed only for localhost, private IPs, and dotless "
-                "hostnames like docker-compose services)"
-            )
-        return v
+        return _check_endpoint_url(v, "llm.base_url")
 
 
 class FilterConfig(BaseModel):
@@ -266,6 +374,12 @@ class ReviewConfig(BaseModel):
     # into more chunks, only the top-priority N are reviewed; the rest are
     # listed as skipped.
     max_chunks_per_review: int = Field(default=5, ge=1, le=20)
+    # Automatic retry of a review that failed for a transient reason (model
+    # timeout, 5xx, rate limit). Total attempts including the first; 1 turns
+    # retries off. The delay list is the wait after each failed attempt (the
+    # last value repeats if there are more retries than delays).
+    retry_max_attempts: int = Field(default=3, ge=1, le=6)
+    retry_delays_seconds: list[float] = Field(default_factory=lambda: [60.0, 300.0])
     include_summary: bool = True
     # List findings the self-critique graded "plausible" but did not post in a
     # collapsed "Worth a look (not verified)" walkthrough section (max 5).
@@ -400,6 +514,32 @@ class IndexConfig(BaseModel):
     max_file_size: int = Field(default=1024 * 1024, ge=0)
 
 
+class JobsConfig(BaseModel):
+    """Durable review jobs: restart recovery and the periodic catch-up sweep.
+
+    The sweep runs inside the server process and assumes ONE Mira instance
+    (the shipped single-container deployment). Run several instances and
+    each would sweep, so set ``sweep_enabled: false`` on all but one.
+    """
+
+    # On startup, resume reviews a restart interrupted and close their stale
+    # "in progress" check runs.
+    resume_on_startup: bool = True
+    # Interrupted jobs older than this are not resumed (the check run is still closed).
+    resume_max_age_hours: float = Field(default=24.0, gt=0)
+    # Periodically review open PRs whose current head has no review (missed webhooks).
+    sweep_enabled: bool = True
+    sweep_interval_minutes: float = Field(default=10.0, ge=1)
+    # Hard cap on reviews started by one sweep.
+    sweep_max_prs: int = Field(default=5, ge=1, le=100)
+    # Only PRs updated within this window are considered.
+    sweep_max_age_hours: float = Field(default=48.0, gt=0)
+    # Open PRs fetched per repository per sweep (most recently updated first).
+    sweep_prs_per_repo: int = Field(default=30, ge=1, le=100)
+    # Stop retrying one head SHA after this many failed/abandoned jobs.
+    sweep_max_failures: int = Field(default=3, ge=1)
+
+
 class ProviderConfig(BaseModel):
     type: str = "github"
 
@@ -419,6 +559,7 @@ class MiraConfig(BaseModel):
     index: IndexConfig = Field(default_factory=IndexConfig)
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    jobs: JobsConfig = Field(default_factory=JobsConfig)
 
 
 def find_config_file(start_dir: Path | None = None) -> Path | None:
@@ -453,8 +594,74 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "codex_home",
         "codex_sandbox",
         "codex_timeout_seconds",
+        # Endpoints carry URLs and key env names: a repository must not be
+        # able to point the deployment's keys at its own host.
+        "fallbacks",
+        "base_url",
+        "api_key_env",
+        "api_key",
+        # Run-time only: a repository must not route around the proxy.
+        "direct_connect",
     }
 )
+
+
+_ENDPOINT_LLM_KEYS = ("base_url", "api_key_env", "api_key", "fallbacks")
+
+
+# Providers that carry their own destination. Any other provider string
+# selects the OpenAI-compatible client, which without a base URL sends the
+# review to the built-in default endpoint.
+_SELF_ROUTED_PROVIDERS = frozenset({"bedrock", "codex-cli", "codex_cli", "codex"})
+
+
+def _trusted_destination() -> bool:
+    """Whether the deployment itself chose where reviews are sent."""
+    llm = _global_defaults.get("llm")
+    if not isinstance(llm, dict):
+        return False
+    if llm.get("base_url") not in (None, ""):
+        return True
+    # Exact match, as the LLM factory routes: "Bedrock" is the default client.
+    return str(llm.get("provider") or "") in _SELF_ROUTED_PROVIDERS
+
+
+def _names_provider(llm: dict[str, Any]) -> bool:
+    """Whether a config picks a provider other than the default client."""
+    value = llm.get("provider")
+    return value is not None and str(value).strip().lower() != "openai"
+
+
+def _refuse_discarded_endpoint(overlay: dict[str, Any], source: Path) -> None:
+    """Fail closed when an untrusted config names an endpoint and nothing
+    trusted chose the destination.
+
+    Dropping a repository's endpoint is right, but silently using the
+    built-in default instead could send a private diff, or a server-held
+    key, somewhere the user never picked. ``api_key_env: ""`` counts: it
+    is the choice to send no key; so does a provider other than the default
+    client. When the deployment set a base URL, or a provider that routes
+    itself (Bedrock, Codex), that destination applies and nothing is refused.
+    """
+    if _trusted_destination():
+        return
+    llm = overlay.get("llm")
+    if not isinstance(llm, dict):
+        return
+    named = [
+        k
+        for k in _ENDPOINT_LLM_KEYS
+        if k in llm and llm[k] is not None and (k != "fallbacks" or llm[k])
+    ]
+    if _names_provider(llm):
+        named.append("provider")
+    if named:
+        keys = ", ".join(f"llm.{k}" for k in named)
+        raise ConfigError(
+            f"{source} sets {keys}, which only a trusted config may set. "
+            "If you trust this file, rerun with --config <that file> "
+            "--trust-execution-settings; otherwise remove the setting."
+        )
 
 
 def _strip_deployment_only_settings(overlay: dict[str, Any]) -> dict[str, Any]:
@@ -538,6 +745,7 @@ def load_config(
             raise ConfigError(f"Config file not found: {path}")
         overlay = _load_yaml(path)
         if not trust_execution_settings:
+            _refuse_discarded_endpoint(overlay, path)
             overlay = _strip_deployment_only_settings(overlay)
         data = _deep_merge(data, overlay)
     else:
@@ -545,6 +753,7 @@ def load_config(
         if found:
             overlay = _load_yaml(found)
             if not trust_execution_settings:
+                _refuse_discarded_endpoint(overlay, found)
                 overlay = _strip_deployment_only_settings(overlay)
             data = _deep_merge(data, overlay)
 
@@ -568,8 +777,25 @@ def load_config(
 
     try:
         return MiraConfig.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(f"Invalid configuration: {_redacted_errors(e)}") from None
     except Exception as e:
         raise ConfigError(f"Invalid configuration: {e}") from e
+
+
+def _redacted_errors(exc: ValidationError) -> str:
+    """Validation errors without the rejected values: a URL may hold a password."""
+    parts = []
+    for err in exc.errors(include_input=False, include_url=False, include_context=False):
+        loc = ".".join(str(p) for p in err.get("loc", ()))
+        parts.append(f"{loc}: {err.get('msg', 'invalid')}" if loc else str(err.get("msg")))
+    return "; ".join(parts) or "invalid value"
+
+
+def deployment_llm_config() -> LLMConfig:
+    """The LLM settings the deployment itself chose (mira.yaml given at
+    startup), without any repository overlay or dashboard override."""
+    return LLMConfig.model_validate(dict(_global_defaults.get("llm") or {}))
 
 
 def _set_nested(d: dict[str, Any], keys: list[str], value: Any) -> None:

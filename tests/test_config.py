@@ -144,7 +144,12 @@ class TestLoadConfig:
         assert config.filter.confidence_threshold == 0.8
         assert config.filter.max_comments == 3
 
-    def test_repo_file_cannot_enable_or_repoint_cli_provider(self, tmp_path: Path):
+    def test_repo_file_cannot_enable_or_repoint_cli_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import mira.config as mira_config
+        from mira.exceptions import ConfigError
+
         repo_file = tmp_path / ".mira.yaml"
         repo_file.write_text(
             "llm:\n"
@@ -153,6 +158,14 @@ class TestLoadConfig:
             "  codex_home: ./repo-auth\n"
         )
 
+        # With nothing trusted choosing the destination, refuse outright.
+        monkeypatch.setattr(mira_config, "_global_defaults", {})
+        with pytest.raises(ConfigError):
+            load_config(repo_file)
+        # Under a deployment endpoint, the repository's choice is dropped.
+        monkeypatch.setattr(
+            mira_config, "_global_defaults", {"llm": {"base_url": "https://gw.example.com/v1"}}
+        )
         config = load_config(repo_file)
 
         assert config.llm.provider == "openai"

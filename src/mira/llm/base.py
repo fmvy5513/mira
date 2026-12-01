@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
@@ -17,6 +17,29 @@ from mira.llm import provider_profiles as profiles
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 
 logger = logging.getLogger(__name__)
+
+
+_TEMPERATURE_REFUSED = re.compile(
+    r"temperature[^.]{0,80}?(unsupported|not supported|does not support|"
+    r"only the default|not allowed|is not available)|"
+    r"(unsupported|does not support|not supported)[^.]{0,40}?temperature",
+    re.IGNORECASE,
+)
+
+
+def refuses_temperature(body: str) -> bool:
+    """Whether a 400 says the set ``temperature`` itself was refused.
+
+    The error must name ``temperature`` as its parameter, or say in one
+    sentence that temperature is unsupported. A body that only lists or
+    echoes the field is not enough.
+    """
+    from mira.exceptions import refused_param
+
+    param = refused_param(body)
+    if param is not None:
+        return param == "temperature"
+    return bool(_TEMPERATURE_REFUSED.search(body[:4000]))
 
 
 @runtime_checkable
@@ -80,12 +103,16 @@ class LLMProviderProtocol(Protocol):
 def _get_api_key(config: LLMConfig, profile: dict | None = None) -> str:
     """Resolve the API key for the configured endpoint.
 
-    Reads `config.api_key_env` first, then the matched provider profile's
+    A run-time `config.api_key` (a dashboard-stored backup key) wins and no
+    environment variable is read. Otherwise reads `config.api_key_env` first, then the matched provider profile's
     `api_key_env`, then the legacy `OPENROUTER_API_KEY` / `OPENAI_API_KEY`
     lookup for backward compatibility. If `api_key_env` is explicitly "" the
     empty string is returned without error — useful for local endpoints
     (Ollama, llama.cpp server) that don't require auth.
     """
+    if config.api_key is not None:
+        # A key handed over at run time is the only one this endpoint gets.
+        return config.api_key.get_secret_value()
     if config.api_key_env == "":
         return ""
     key = os.environ.get(config.api_key_env, "")
@@ -217,6 +244,8 @@ class OpenAICompatibleProvider:
         self.total_cache_write_tokens = 0
         self._no_forced_tool_choice: set[str] = set()
         self._no_reasoning: set[str] = set()
+        # Models whose endpoint refused a set ``temperature`` (reasoning models).
+        self._no_temperature: set[str] = set()
         # Per-model output budget after an endpoint rejected the configured one.
         self._budget_caps: dict[str, int] = {}
 
@@ -282,6 +311,11 @@ class OpenAICompatibleProvider:
         """
         choice = (data.get("choices") or [{}])[0]
         if choice.get("finish_reason") != "length":
+            return None
+        refusal = (choice.get("message") or {}).get("refusal")
+        if isinstance(refusal, str) and refusal:
+            # A refusal cut off at the budget is still a refusal: a retry
+            # must not overwrite it with an answer.
             return None
         model = str(body.get("model"))
         field = self._max_tokens_field()
@@ -476,10 +510,46 @@ class OpenAICompatibleProvider:
                     usage.get("prompt_tokens", 0),
                 )
 
+    async def _checked_post(
+        self, client: httpx.AsyncClient, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        """POST, then raise at once on a content-policy refusal, before any
+        compatibility retry can read the 400 and send the prompt again.
+
+        Reasoning models (OpenAI's o- and gpt-5-and-later lines, among
+        others) refuse any ``temperature`` but their default with a 400. A
+        400 naming ``temperature`` on a request that sent one is sent again
+        without it, and the model is remembered, so later requests leave it
+        out from the start.
+        """
+        body = kwargs.get("json")
+        model = str(body.get("model")) if isinstance(body, dict) else ""
+        no_temperature = getattr(self, "_no_temperature", None)
+        if isinstance(body, dict) and no_temperature is not None and model in no_temperature:
+            body.pop("temperature", None)
+        resp = await client.post(url, **kwargs)
+        raise_if_http_refusal(resp)
+        if (
+            resp.status_code == 400
+            and isinstance(body, dict)
+            and "temperature" in body
+            and no_temperature is not None
+            and refuses_temperature(resp.text)
+        ):
+            logger.info("Model %s refused a set temperature; retrying without it", model)
+            body.pop("temperature", None)
+            resp = await client.post(url, **kwargs)
+            raise_if_http_refusal(resp)
+            # The provider's own success rule: a redirect is not a success.
+            if resp.status_code == 200:
+                no_temperature.add(model)
+        return resp
+
     @staticmethod
     def _handle_error(resp: httpx.Response) -> None:
         """Raise LLMError or NonRetriableLLMError on non-200 responses."""
         if resp.status_code != 200:
+            raise_if_http_refusal(resp)
             if 400 <= resp.status_code < 500 and resp.status_code != 429:
                 raise NonRetriableLLMError("api_error", status=resp.status_code, body=resp.text)
             raise LLMError("api_error", status=resp.status_code, body=resp.text)
@@ -558,6 +628,7 @@ class OpenAICompatibleProvider:
                         omit_temperature=omit_temperature,
                     )
                 except Exception as fallback_err:
+                    _reraise_if_blocked(fallback_err)
                     raise LLMError(
                         "both_models_failed",
                         primary_model=self.config.model,
@@ -609,6 +680,7 @@ class OpenAICompatibleProvider:
                         force_tool=force_tool,
                     )
                 except Exception as fallback_err:
+                    _reraise_if_blocked(fallback_err)
                     if isinstance(primary_err, StructuredOutputError) or isinstance(
                         fallback_err, StructuredOutputError
                     ):
@@ -656,6 +728,7 @@ class OpenAICompatibleProvider:
                         self.config.fallback_model, messages, tools, temperature=temperature
                     )
                 except Exception as fallback_err:
+                    _reraise_if_blocked(fallback_err)
                     raise LLMError(
                         "both_models_failed",
                         primary_model=self.config.model,
@@ -687,3 +760,51 @@ class OpenAICompatibleProvider:
             "completion_tokens": self.total_completion_tokens,
             "total_tokens": self.total_prompt_tokens + self.total_completion_tokens,
         }
+
+
+def is_blocked(exc: BaseException) -> bool:
+    """True when ``exc`` is a content-policy refusal (``completion_blocked``).
+
+    A refusal is an answer, not an outage: no other model or endpoint is
+    asked, and no forced or one-shot retry follows it."""
+    return getattr(exc, "code", None) == "completion_blocked"
+
+
+# Error codes a provider uses when its content policy rejects the request
+# itself (OpenAI, Azure OpenAI and gateways in front of them).
+_CONTENT_FILTER_CODES = frozenset(
+    {"content_filter", "content_policy_violation", "responsibleaipolicyviolation"}
+)
+
+
+def is_http_refusal(resp: httpx.Response) -> bool:
+    """True when an error response is a content-policy rejection.
+
+    It is a refusal, not an outage, so it must not retire the endpoint or
+    send the request to a backup."""
+    if resp.status_code != 400:
+        return False
+    try:
+        data = resp.json()
+    except (ValueError, RecursionError):
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return False
+    inner = error.get("innererror")
+    codes = (
+        error.get("code"),
+        error.get("type"),
+        inner.get("code") if isinstance(inner, dict) else None,
+    )
+    return any(isinstance(c, str) and c.lower() in _CONTENT_FILTER_CODES for c in codes)
+
+
+def raise_if_http_refusal(resp: httpx.Response) -> None:
+    if is_http_refusal(resp):
+        raise NonRetriableLLMError("completion_blocked", protocol="http")
+
+
+def _reraise_if_blocked(exc: BaseException) -> None:
+    if is_blocked(exc):
+        raise exc

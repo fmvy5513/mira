@@ -163,7 +163,7 @@ class TestGetModelsEndpoint:
     @pytest.mark.asyncio
     async def test_api_style_fields_present_in_response(self, in_memory_db: AppDatabase):
         """GET /api/settings/models response must include api_style fields."""
-        result = await get_models()
+        result = await get_models(_admin_req())
         assert hasattr(result, "api_style")
         assert hasattr(result, "api_style_options")
         assert result.api_style == "chat"  # default

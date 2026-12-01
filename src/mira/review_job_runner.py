@@ -1,0 +1,377 @@
+"""Restart recovery and the periodic catch-up sweep for review jobs.
+
+Two jobs, both for GitHub App installations:
+
+* :func:`recover_interrupted_jobs` runs once at startup. Reviews the previous
+  process left ``queued``/``running`` are resumed when they are recent, the PR
+  is still open and its head SHA is unchanged. Every interrupted job's
+  still-``in_progress`` Mira check run is closed first, so a review that will
+  not be resumed does not leave a check spinning for ever.
+* :func:`run_forever` sweeps installed repositories every few minutes for open
+  PRs whose current head has no review (a missed webhook, a failed review) and
+  enqueues them, applying the same filters as the webhook path.
+
+The sweep assumes a single Mira instance; see ``JobsConfig``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import Any
+
+from mira import review_jobs
+from mira.config import JobsConfig, MiraConfig, load_config
+from mira.models import OpenPRRef, PRInfo
+from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
+from mira.platforms.handlers import PAUSE_LABEL
+from mira.platforms.mentions import author_is_filtered, mention_names
+from mira.providers import create_provider
+
+logger = logging.getLogger(__name__)
+
+INTERRUPTED_TITLE = "Review interrupted"
+
+PayloadHandler = Callable[[dict[str, Any], Any, str], Awaitable[None]]
+
+
+def _db() -> Any:
+    from mira.platforms.index_handlers import _get_app_db
+
+    return _get_app_db()
+
+
+def _provider(app_auth: Any, installation_id: int) -> Any:
+    return create_provider("github", partial(app_auth.get_installation_token, installation_id))
+
+
+def build_payload(
+    ref: OpenPRRef, owner: str, repo: str, installation_id: int, private: bool
+) -> dict[str, Any]:
+    """A ``pull_request``-shaped payload for :func:`handle_pull_request`."""
+    return {
+        "action": "synchronize",
+        "installation": {"id": installation_id},
+        "sender": {"login": ref.author},
+        "pull_request": {
+            "number": ref.number,
+            "title": ref.title,
+            "body": ref.body,
+            "draft": ref.draft,
+            "state": "open",
+            "html_url": ref.url,
+            # No "user": the contribution analytics need the real creation
+            # date, which a recovered/swept PR payload does not carry.
+            "head": {"sha": ref.head_sha, "ref": ref.head_ref},
+            "base": {"ref": ref.base_ref},
+            "labels": [{"name": n} for n in ref.labels],
+        },
+        "repository": {"owner": {"login": owner}, "name": repo, "private": private},
+    }
+
+
+async def _default_handler() -> PayloadHandler:
+    from mira.platforms.github.webhook import handle_pull_request
+
+    return handle_pull_request
+
+
+async def close_stale_check_runs(provider: Any, job: review_jobs.ReviewJob, bot_name: str) -> int:
+    """Close this commit's lingering ``in_progress`` Mira check runs as neutral."""
+    try:
+        run_ids = await provider.list_in_progress_check_runs(job.owner, job.repo, job.head_sha)
+    except Exception as exc:  # noqa: BLE001 - best effort
+        logger.warning(
+            "Could not list check runs for %s/%s#%s: %s",
+            job.owner,
+            job.repo,
+            job.pr_number,
+            review_jobs.error_code(exc),
+        )
+        return 0
+    pr_info = PRInfo(
+        title=job.pr_title,
+        description="",
+        base_branch="",
+        head_branch="",
+        url=f"https://github.com/{job.owner}/{job.repo}/pull/{job.pr_number}",
+        number=job.pr_number,
+        owner=job.owner,
+        repo=job.repo,
+        head_sha=job.head_sha,
+    )
+    closed = 0
+    for run_id in run_ids:
+        try:
+            await provider.finish_check_run(
+                pr_info,
+                run_id,
+                "neutral",
+                title=INTERRUPTED_TITLE,
+                summary=(
+                    "The review was interrupted by a restart. "
+                    f"Comment `@{bot_name} review` to run it again."
+                ),
+            )
+            closed += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not close check run %s: %s", run_id, review_jobs.error_code(exc))
+    return closed
+
+
+def _private_flag(db: Any, owner: str, repo: str) -> bool:
+    try:
+        rec = db.get_repo(owner, repo, platform="github")
+    except Exception:  # noqa: BLE001
+        return True
+    # Unknown visibility is treated as private (the blast-radius filter's rule).
+    return True if rec is None or rec.private is None else bool(rec.private)
+
+
+async def recover_interrupted_jobs(
+    app_auth: Any,
+    bot_name: str,
+    *,
+    cfg: JobsConfig | None = None,
+    db: Any = None,
+    handler: PayloadHandler | None = None,
+) -> dict[str, int]:
+    """Resume or close the jobs a previous process left unfinished."""
+    cfg = cfg or load_config().jobs
+    db = db or _db()
+    stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0}
+    if not cfg.resume_on_startup:
+        return stats
+    started = time.time()
+    try:
+        jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
+        return stats
+    handler = handler or await _default_handler()
+    max_age = cfg.resume_max_age_hours * 3600
+    closed_shas: set[tuple[str, str, str]] = set()
+    to_resume: list[tuple[review_jobs.ReviewJob, OpenPRRef, Any]] = []
+
+    for job in jobs:
+        try:
+            provider = _provider(app_auth, job.installation_id)
+            key = (job.owner, job.repo, job.head_sha)
+            if key not in closed_shas:
+                closed_shas.add(key)
+                stats["checks_closed"] += await close_stale_check_runs(provider, job, bot_name)
+
+            resumable = started - job.created_at <= max_age
+            ref: OpenPRRef | None = None
+            if resumable:
+                ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
+            # A retarget review is due although this head was already reviewed
+            # against the old base.
+            retarget = job.source == review_jobs.RETARGET_SOURCE
+            already = (
+                not retarget
+                and db.get_last_reviewed_sha(job.owner, job.repo, job.pr_number) == job.head_sha
+            )
+            if ref is None or ref.head_sha != job.head_sha or already:
+                code = "NOT_RESUMED_STALE" if not resumable else "NOT_RESUMED_PR_CHANGED"
+                if already:
+                    review_jobs.set_status(db, job.id, review_jobs.DONE)
+                else:
+                    review_jobs.set_status(db, job.id, review_jobs.ABANDONED, code)
+                    stats["abandoned"] += 1
+                continue
+            to_resume.append((job, ref, provider))
+        except Exception as exc:  # noqa: BLE001 - one bad job must not stop the rest
+            logger.warning(
+                "Recovery of review job %s failed: %s", job.id, review_jobs.error_code(exc)
+            )
+            with_suppress(
+                review_jobs.set_status, db, job.id, review_jobs.ABANDONED, "RECOVERY_ERROR"
+            )
+            stats["abandoned"] += 1
+
+    for job, ref, _provider_unused in to_resume:
+        try:
+            retarget = job.source == review_jobs.RETARGET_SOURCE
+            review_jobs.requeue(db, job.id, review_jobs.RETARGET_SOURCE if retarget else "resume")
+            payload = build_payload(
+                ref,
+                job.owner,
+                job.repo,
+                job.installation_id,
+                _private_flag(db, job.owner, job.repo),
+            )
+            logger.info("Resuming interrupted review %s/%s#%s", job.owner, job.repo, job.pr_number)
+            if retarget:
+                await handler(payload, app_auth, bot_name, full_diff=True)  # type: ignore[call-arg]
+            else:
+                await handler(payload, app_auth, bot_name)
+            stats["resumed"] += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Resume of review job %s failed: %s", job.id, review_jobs.error_code(exc)
+            )
+    logger.info("Review job recovery: %s", stats)
+    return stats
+
+
+def with_suppress(fn: Callable[..., Any], *args: Any) -> None:
+    try:
+        fn(*args)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("suppressed: %s", review_jobs.error_code(exc))
+
+
+# ── periodic sweep ─────────────────────────────────────────────────────
+
+
+def _skip_reason(
+    ref: OpenPRRef,
+    owner: str,
+    repo: str,
+    cfg: MiraConfig,
+    names: list[str],
+    bot_name: str,
+    db: Any,
+) -> str | None:
+    """Why the sweep must not review this PR now, or ``None`` to review."""
+    if not ref.head_sha:
+        return "no-head"
+    if ref.author == f"{bot_name}[bot]":
+        return "self-authored"
+    if PAUSE_LABEL in ref.labels:
+        return "paused"
+    if author_is_filtered(ref.author, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
+        return "author-filtered"
+    if base_branch_is_filtered_for_repo(owner, repo, ref.base_ref, cfg, platform="github"):
+        return "branch-filtered"
+    if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", ref.body or "", re.I) for n in names):
+        return "ignored"
+    last = db.get_last_reviewed_sha(owner, repo, ref.number)
+    if last == ref.head_sha or review_jobs.has_done_job(db, owner, repo, ref.number, ref.head_sha):
+        return "already-reviewed"
+    if last and not cfg.review.review_on_synchronize:
+        return "synchronize-off"
+    if review_jobs.has_active_job(db, owner, repo, ref.number, ref.head_sha):
+        return "job-active"
+    if (
+        review_jobs.failed_attempts(db, owner, repo, ref.number, ref.head_sha)
+        >= cfg.jobs.sweep_max_failures
+    ):
+        return "too-many-failures"
+    return None
+
+
+async def sweep_once(
+    app_auth: Any,
+    bot_name: str,
+    *,
+    cfg: MiraConfig | None = None,
+    db: Any = None,
+    handler: PayloadHandler | None = None,
+    pause: float = 0.2,
+) -> dict[str, int]:
+    """One pass over the installed repos; returns counters."""
+    cfg = cfg or load_config()
+    jobs_cfg = cfg.jobs
+    db = db or _db()
+    stats = {"repos": 0, "enqueued": 0, "skipped": 0, "errors": 0}
+    handler = handler or await _default_handler()
+    try:
+        names = mention_names(bot_name, await app_auth.get_bot_identity())
+        repos = [r for r in db.list_repos() if r.platform == "github" and r.installation_id]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Sweep setup failed: %s", review_jobs.error_code(exc))
+        stats["errors"] += 1
+        return stats
+
+    cutoff = time.time() - jobs_cfg.sweep_max_age_hours * 3600
+    consecutive_errors = 0
+    for rec in repos:
+        if stats["enqueued"] >= jobs_cfg.sweep_max_prs or consecutive_errors >= 3:
+            break
+        stats["repos"] += 1
+        try:
+            provider = _provider(app_auth, rec.installation_id)
+            refs = await provider.list_open_prs(
+                rec.owner, rec.repo, limit=jobs_cfg.sweep_prs_per_repo
+            )
+            consecutive_errors = 0
+        except Exception as exc:  # noqa: BLE001 - rate limit, removed repo, ...
+            stats["errors"] += 1
+            consecutive_errors += 1
+            logger.warning(
+                "Sweep could not list PRs of %s/%s: %s",
+                rec.owner,
+                rec.repo,
+                review_jobs.error_code(exc),
+            )
+            continue
+        for ref in refs:
+            if stats["enqueued"] >= jobs_cfg.sweep_max_prs:
+                break
+            if ref.updated_at and ref.updated_at < cutoff:
+                break  # sorted by update time, newest first: the rest are older
+            reason = _skip_reason(ref, rec.owner, rec.repo, cfg, names, bot_name, db)
+            if reason:
+                stats["skipped"] += 1
+                continue
+            job_id = review_jobs.record_job(
+                db,
+                owner=rec.owner,
+                repo=rec.repo,
+                pr_number=ref.number,
+                head_sha=ref.head_sha,
+                installation_id=rec.installation_id,
+                pr_title=ref.title,
+                source="sweep",
+            )
+            if job_id is None:
+                continue
+            stats["enqueued"] += 1
+            logger.info("Sweep enqueued review of %s/%s#%s", rec.owner, rec.repo, ref.number)
+            try:
+                await handler(
+                    build_payload(
+                        ref,
+                        rec.owner,
+                        rec.repo,
+                        rec.installation_id,
+                        True if rec.private is None else bool(rec.private),
+                    ),
+                    app_auth,
+                    bot_name,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Sweep review failed: %s", review_jobs.error_code(exc))
+        await asyncio.sleep(pause)
+    if stats["enqueued"] or stats["errors"]:
+        logger.info("Review sweep: %s", stats)
+    review_jobs.purge_old(db, 30 * 86400)
+    return stats
+
+
+async def run_forever(app_auth: Any, bot_name: str) -> None:
+    """Startup recovery, then the sweep loop. Never raises."""
+    cfg = load_config()
+    try:
+        await recover_interrupted_jobs(app_auth, bot_name, cfg=cfg.jobs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Review job recovery crashed: %s", review_jobs.error_code(exc))
+    while True:
+        cfg = load_config()
+        if not cfg.jobs.sweep_enabled:
+            return
+        await asyncio.sleep(cfg.jobs.sweep_interval_minutes * 60)
+        try:
+            await sweep_once(app_auth, bot_name, cfg=load_config())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Review sweep crashed: %s", review_jobs.error_code(exc))

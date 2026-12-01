@@ -520,6 +520,7 @@ class AppDatabase:
         parent = os.path.dirname(db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        self._sqlite_path = db_path
         self._sqlite_conn = sqlite3.connect(db_path, check_same_thread=False)
         self._sqlite_conn.execute("PRAGMA journal_mode=WAL")
         self._sqlite_conn.execute("PRAGMA foreign_keys=ON")
@@ -1377,6 +1378,114 @@ class AppDatabase:
             row = cur.fetchone()
             return row[0] if row else None
 
+    def get_settings_many(self, keys: list[str]) -> dict[str, str | None]:
+        """Several settings read in one statement, so they come from one moment."""
+        if not keys:
+            return {}
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            marks = ", ".join(["?"] * len(keys))
+            rows = self._sqlite_conn.execute(
+                f"SELECT key, value FROM settings WHERE key IN ({marks})",  # noqa: S608 — placeholders only
+                list(keys),
+            ).fetchall()
+        else:
+            marks = ", ".join(["%s"] * len(keys))
+            with self._pg_cursor() as cur:
+                cur.execute(
+                    f"SELECT key, value FROM settings WHERE key IN ({marks})",  # noqa: S608 — placeholders only
+                    list(keys),
+                )
+                rows = cur.fetchall()
+        found = {row[0]: row[1] for row in rows}
+        return {k: found.get(k) for k in keys}
+
+    def set_settings_if(
+        self, guard_key: str, expected: str | None, new_guard: str, items: dict[str, str]
+    ) -> bool:
+        """Write ``items`` and set ``guard_key`` to ``new_guard``, all or none,
+        only if ``guard_key`` still holds ``expected`` (absent reads as "0").
+
+        Returns False, writing nothing, when another save changed it first.
+        """
+        expected = expected or "0"
+        items = {k: v for k, v in items.items() if k != guard_key}
+        if self._backend == "sqlite":
+            pairs = [*items.items(), (guard_key, new_guard)]
+            rows = ", ".join(["(?, ?)"] * len(pairs))
+            sql = (
+                f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            )
+            params = [v for pair in pairs for v in pair]
+            read = "SELECT value FROM settings WHERE key=?"
+            if self._sqlite_path == ":memory:":
+                conn = self._sqlite_conn
+                assert conn is not None
+                conn.execute("SAVEPOINT set_settings_if")
+                try:
+                    row = conn.execute(read, (guard_key,)).fetchone()
+                    if (row[0] if row else "0") != expected:
+                        conn.execute("ROLLBACK TO SAVEPOINT set_settings_if")
+                        conn.execute("RELEASE SAVEPOINT set_settings_if")
+                        return False
+                    conn.execute(sql, params)
+                except BaseException:
+                    conn.execute("ROLLBACK TO SAVEPOINT set_settings_if")
+                    conn.execute("RELEASE SAVEPOINT set_settings_if")
+                    raise
+                conn.execute("RELEASE SAVEPOINT set_settings_if")
+                conn.commit()
+                return True
+            conn = sqlite3.connect(self._sqlite_path, timeout=30, isolation_level=None)
+            try:
+                # IMMEDIATE takes the write lock before the read, so no other
+                # save can change the guard between the check and the write.
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(read, (guard_key,)).fetchone()
+                    if (row[0] if row else "0") != expected:
+                        conn.execute("ROLLBACK")
+                        return False
+                    conn.execute(sql, params)
+                    conn.execute("COMMIT")
+                    return True
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        with self._pg_cursor() as cur:
+            cur.execute(
+                "INSERT INTO settings (key, value) VALUES (%s, '0') ON CONFLICT(key) DO NOTHING",
+                (guard_key,),
+            )
+            # One statement: the UPDATE succeeds only on the expected value
+            # (a concurrent save waits for the row lock, then sees its new
+            # value and matches nothing), and the INSERT runs only if it did.
+            if items:
+                rows = ", ".join(["(%s, %s)"] * len(items))
+                params = [new_guard, guard_key, expected] + [
+                    v for pair in items.items() for v in pair
+                ]
+                cur.execute(
+                    "WITH bump AS (UPDATE settings SET value=%s WHERE key=%s AND value=%s "
+                    "RETURNING 1), "
+                    "ins AS (INSERT INTO settings (key, value) "
+                    f"SELECT k, v FROM (VALUES {rows}) AS t(k, v) "  # noqa: S608 — placeholders only
+                    "WHERE EXISTS (SELECT 1 FROM bump) "
+                    "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value RETURNING 1) "
+                    "SELECT count(*) FROM bump",
+                    params,
+                )
+            else:
+                cur.execute(
+                    "WITH bump AS (UPDATE settings SET value=%s WHERE key=%s AND value=%s "
+                    "RETURNING 1) SELECT count(*) FROM bump",
+                    (new_guard, guard_key, expected),
+                )
+            return bool(cur.fetchone()[0])
+
     def set_setting(self, key: str, value: str) -> None:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
@@ -1390,6 +1499,57 @@ class AppDatabase:
                 cur.execute(
                     "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
                     (key, value),
+                )
+
+    def set_settings(self, items: dict[str, str]) -> None:
+        """Write several settings at once: all of them or none.
+
+        One multi-row statement on both backends: the database applies a
+        single statement whole or not at all, so two concurrent saves can
+        never mix. On SQLite it runs on its own autocommit connection, so it
+        neither shares a transaction with other handlers on the shared
+        connection nor leaves one open (holding the write lock) on failure;
+        concurrent saves wait for each other through SQLite's busy timeout.
+        """
+        if not items:
+            return
+        pairs = list(items.items())
+        params = [v for pair in pairs for v in pair]
+        if self._backend == "sqlite":
+            rows = ", ".join(["(?, ?)"] * len(pairs))
+            sql = (
+                f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            )
+            if self._sqlite_path == ":memory:":
+                # A private in-memory database exists only on the shared
+                # connection. A savepoint confines a failure to this save:
+                # it never leaves a transaction open, and never discards
+                # another handler's pending write on the same connection.
+                conn = self._sqlite_conn
+                assert conn is not None
+                conn.execute("SAVEPOINT set_settings")
+                try:
+                    conn.execute(sql, params)
+                except BaseException:
+                    conn.execute("ROLLBACK TO SAVEPOINT set_settings")
+                    conn.execute("RELEASE SAVEPOINT set_settings")
+                    raise
+                conn.execute("RELEASE SAVEPOINT set_settings")
+                conn.commit()
+                return
+            conn = sqlite3.connect(self._sqlite_path, timeout=30, isolation_level=None)
+            try:
+                conn.execute(sql, params)
+            finally:
+                conn.close()
+        else:
+            rows = ", ".join(["(%s, %s)"] * len(pairs))
+            with self._pg_cursor() as cur:
+                cur.execute(
+                    f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only
+                    "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                    params,
                 )
 
     @property

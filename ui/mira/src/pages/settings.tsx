@@ -1,6 +1,10 @@
 import { Loader2 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
+import {
+  BackupModelsEditor,
+  type BackupMode,
+} from "@/components/backup-models-editor"
 import { ModelCombobox, type ModelOption } from "@/components/model-combobox"
 import { Button } from "@/components/ui/button"
 import {
@@ -21,7 +25,13 @@ import {
 import { useParams } from "react-router"
 
 import { api } from "@/lib/api"
-import type { IndexingTemperature } from "@/lib/api/settings"
+import { type BackupRow, backupPayload, withSavedUrl } from "@/lib/backup-rows"
+import type {
+  ApprovedEndpoint,
+  FallbackModel,
+  FallbackModelView,
+  IndexingTemperature,
+} from "@/lib/api/settings"
 import { useAuth } from "@/lib/auth-context"
 import { useDocumentTitle } from "@/lib/hooks"
 
@@ -55,6 +65,31 @@ export function SettingsPage() {
   const [temperatureSource, setTemperatureSource] = useState("config")
   const [temperatureError, setTemperatureError] = useState("")
   const [modelsError, setModelsError] = useState("")
+  // Backup endpoints tried in order when the primary model fails.
+  const [fallbackMode, setFallbackMode] = useState<BackupMode>("config")
+  const [fallbacks, setFallbacks] = useState<BackupRow[]>([])
+  const [configFallbacks, setConfigFallbacks] = useState<FallbackModelView[]>(
+    []
+  )
+  const [fallbackStyleOptions, setFallbackStyleOptions] = useState<
+    { value: string; label: string }[]
+  >([])
+  const [maxFallbacks, setMaxFallbacks] = useState(3)
+  const [approvedEndpoints, setApprovedEndpoints] = useState<
+    ApprovedEndpoint[]
+  >([])
+  const [fallbacksRev, setFallbacksRev] = useState<string | undefined>()
+  const [keysUnreadable, setKeysUnreadable] = useState(false)
+  const [fallbacksError, setFallbacksError] = useState("")
+  // Bumped on every backup edit, so a refresh that returns after an edit
+  // does not overwrite it.
+  const fallbackEdits = useRef(0)
+  // True while the backup list on the page differs from the saved one.
+  const [fallbacksDirty, setFallbacksDirty] = useState(false)
+  // Names the saved list the page shows; Test connection sends it back.
+  const [probeToken, setProbeToken] = useState<string | undefined>()
+  // Counts saves: a refresh from an older save is dropped.
+  const saveGeneration = useRef(0)
 
   const [effective, setEffective] = useState<{
     filter?: Record<string, number | boolean | string | string[]>
@@ -98,6 +133,18 @@ export function SettingsPage() {
         setThinkingOptions(m.thinking_options)
         setApiStyle(m.api_style ?? "chat")
         setApiStyleOptions(m.api_style_options ?? [])
+        setFallbackMode(
+          m.fallbacks_source === "dashboard" ? "dashboard" : "config"
+        )
+        setFallbacks(withSavedUrl(m.fallbacks ?? []))
+        setConfigFallbacks(m.config_fallbacks ?? [])
+        setFallbackStyleOptions(m.fallback_api_style_options ?? [])
+        setMaxFallbacks(m.max_fallbacks ?? 3)
+        setApprovedEndpoints(m.approved_fallback_endpoints ?? [])
+        setFallbacksRev(m.fallbacks_rev)
+        setProbeToken(m.fallbacks_probe_token)
+        setFallbacksDirty(false)
+        setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
         const temperature = m.indexing_temperature
         setConfigTemperature(m.config_indexing_temperature)
         setTemperatureSource(m.indexing_temperature_source)
@@ -161,20 +208,65 @@ export function SettingsPage() {
     } else if (temperatureMode === "omit") {
       temperature = "omit"
     }
+    setFallbacksError("")
+    let fallbackPayload: FallbackModel[] | null = null
+    if (fallbackMode === "dashboard") {
+      const built = backupPayload(fallbacks)
+      if ("error" in built) {
+        setFallbacksError(built.error)
+        return
+      }
+      fallbackPayload = built.rows
+    }
     setSavingModels(true)
     setModelsSaved(false)
+    const editsAtSave = fallbackEdits.current
+    const generation = ++saveGeneration.current
     try {
-      await api.saveModels(
+      const saved = await api.saveModels(
         indexingModel,
         reviewModel,
         securityModel,
         thinkingMode,
         apiStyle,
-        httpBackend ? temperature : undefined
+        httpBackend ? temperature : undefined,
+        fallbackPayload,
+        fallbacksRev
       )
       if (httpBackend) {
         setTemperatureSource(temperature === null ? "config" : "dashboard")
       }
+      // This save's own revision: the next save from this page names it.
+      if (saved.fallbacks_rev) setFallbacksRev(saved.fallbacks_rev)
+      // The typed keys are saved: clear them from the page at once.
+      // The list changed: test again once the refresh below names it.
+      setProbeToken(undefined)
+      if (fallbackEdits.current === editsAtSave) {
+        setFallbacksDirty(false)
+        setFallbacks((rows) =>
+          rows.map((r) => ({ ...r, api_key: "", clear_key: false }))
+        )
+      }
+      // Then show what the server now holds. A response that comes back
+      // after a later edit or save is dropped.
+      api
+        .getModels()
+        .then((m) => {
+          if (saveGeneration.current !== generation) return
+          setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
+          if (fallbackEdits.current !== editsAtSave) return
+          // The revision, the mode and the rows are adopted together: taking
+          // another admin's revision without their mode or rows would let
+          // this page undo their save without a conflict.
+          setFallbacksRev(m.fallbacks_rev)
+          setProbeToken(m.fallbacks_probe_token)
+          setFallbackMode(
+            m.fallbacks_source === "dashboard" ? "dashboard" : "config"
+          )
+          setFallbacks(withSavedUrl(m.fallbacks ?? []))
+          setConfigFallbacks(m.config_fallbacks ?? [])
+        })
+        .catch(() => {})
       setModelsSaved(true)
       setTimeout(() => setModelsSaved(false), 2000)
     } catch (err) {
@@ -204,7 +296,10 @@ export function SettingsPage() {
     // a reset clicked while the PUT is in flight belongs to the next one.
     const savedResets = resetFields
     try {
-      const body: Record<string, Record<string, number | boolean | string | string[]>> = {}
+      const body: Record<
+        string,
+        Record<string, number | boolean | string | string[]>
+      > = {}
       if (Object.keys(overrides.filter).length > 0)
         body.filter = overrides.filter
       if (Object.keys(overrides.review).length > 0)
@@ -400,7 +495,9 @@ export function SettingsPage() {
     description: string
   ) => {
     const fieldKey = `${section}.${key}`
-    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[key]
+    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[
+      key
+    ]
     const override = overrides[section][key]
     const overridden = override !== undefined
     const committed = Array.isArray(override)
@@ -413,8 +510,7 @@ export function SettingsPage() {
     // Distinguishes "override deleted locally, not yet saved" from a value
     // that simply comes from config: only the former needs the pending hint,
     // because `effective` still contains the persisted override until Save.
-    const resetPending =
-      !draft && !overridden && resetFields.has(fieldKey)
+    const resetPending = !draft && !overridden && resetFields.has(fieldKey)
     const error = fieldErrors[fieldKey]
 
     const commit = () => {
@@ -686,6 +782,32 @@ export function SettingsPage() {
                 </p>
               </div>
             )}
+            <BackupModelsEditor
+              mode={fallbackMode}
+              onModeChange={(m) => {
+                fallbackEdits.current += 1
+                setFallbacksDirty(true)
+                setFallbackMode(m)
+              }}
+              rows={fallbacks}
+              onRowsChange={(rows) => {
+                fallbackEdits.current += 1
+                setFallbacksDirty(true)
+                setFallbacks(rows)
+              }}
+              configRows={configFallbacks}
+              styleOptions={fallbackStyleOptions}
+              approved={approvedEndpoints}
+              keysUnreadable={keysUnreadable}
+              max={maxFallbacks}
+              error={fallbacksError}
+              canTest={
+                !fallbacksDirty && !savingModels && probeToken !== undefined
+              }
+              testKey={probeToken ?? ""}
+              onTest={(i) => api.testFallback(i, probeToken ?? "")}
+              onListModels={(req) => api.listFallbackModels(req)}
+            />
             {!modelsLoaded && !modelsError && (
               <p role="status" className="text-sm text-muted-foreground">
                 Loading model settings…

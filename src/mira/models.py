@@ -519,6 +519,13 @@ class ReviewResult:
     # in this push" instead of a bare count that reads as the whole PR.
     incremental_since: str = ""
     pr_file_count: int = 0
+    # Set when the review was a no-op because this commit was already reviewed
+    # (round 2+ with nothing new since it); lets the check run and a manual
+    # ``review`` reply say so instead of staying silent.
+    already_reviewed_sha: str = ""
+    # Set when the PR head moved after the attempt was queued: nothing was
+    # reviewed because the newer head has its own review.
+    superseded: bool = False
 
 
 @dataclass
@@ -541,6 +548,9 @@ class PRInfo:
     # and surfaced (with avatar) in the activity dashboard.
     author: str = ""
     author_avatar_url: str = ""
+    # "open" / "closed" / "merged"; empty when the platform did not say. Used
+    # to drop a pending review retry for a PR that is no longer open.
+    pr_state: str = ""
 
 
 @dataclass
@@ -561,6 +571,9 @@ class OpenPRRef:
     base_ref: str = ""
     head_ref: str = ""
     url: str = ""
+    labels: list[str] = field(default_factory=list)
+    # Epoch seconds of the PR's last update (0 = unknown).
+    updated_at: float = 0.0
 
 
 @dataclass

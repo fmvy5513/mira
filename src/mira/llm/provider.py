@@ -18,7 +18,9 @@ from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputErro
 from mira.llm.base import (
     OpenAICompatibleProvider,
     _strip_model_prefix,
+    raise_if_http_refusal,
 )
+from mira.llm.endpoint_guard import guarded
 from mira.llm.prompt_cache import apply_cache_control, caching_enabled
 from mira.llm.utils import _ensure_json_hint
 
@@ -79,8 +81,12 @@ class LLMProvider(OpenAICompatibleProvider):
         if omit_temperature:
             body.pop("temperature", None)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
+            resp = await self._checked_post(
+                client,
                 self._chat_url(),
                 headers=self._build_headers(),
                 json=body,
@@ -97,12 +103,16 @@ class LLMProvider(OpenAICompatibleProvider):
                     body["temperature"] = (
                         temperature if temperature is not None else self.config.temperature
                     )
-                resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=body
+                )
             # Twice: the limit the error names, then the floor if that is refused too.
             for _ in range(2):
                 if resp.status_code != 400 or not self._lower_rejected_budget(body, resp.text):
                     break
-                resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=body
+                )
             self._handle_error(resp)
             data = resp.json()
             # A caller that set its own budget asked for a short answer; only
@@ -112,8 +122,8 @@ class LLMProvider(OpenAICompatibleProvider):
                 if omit_temperature:
                     retry_body.pop("temperature", None)
                 self._account_usage(data)
-                resp = await client.post(
-                    self._chat_url(), headers=self._build_headers(), json=retry_body
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=retry_body
                 )
                 self._handle_error(resp)
                 data = resp.json()
@@ -122,12 +132,11 @@ class LLMProvider(OpenAICompatibleProvider):
         choice = data["choices"][0]
         message = choice["message"]
         content = message.get("content") or ""
+        # A filtered stop is checked before the text: partial text cut off
+        # by the filter is not an answer.
+        if _chat_refused(choice):
+            raise NonRetriableLLMError("completion_blocked", protocol="chat")
         if not content.strip():
-            refusal = message.get("refusal")
-            if (isinstance(refusal, str) and refusal) or choice.get(
-                "finish_reason"
-            ) == "content_filter":
-                raise NonRetriableLLMError("completion_blocked", protocol="chat")
             finish_reason = choice.get("finish_reason")
             if finish_reason not in (
                 "stop",
@@ -179,10 +188,14 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body)
         self._apply_prompt_caching(body)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             started = time.monotonic()
             try:
-                resp = await client.post(
+                resp = await self._checked_post(
+                    client,
                     self._chat_url(),
                     headers=self._build_headers(),
                     json=body,
@@ -202,6 +215,8 @@ class LLMProvider(OpenAICompatibleProvider):
                     exc,
                 )
                 raise
+            # Outside the try: a refusal is a reply, not a transport failure.
+            raise_if_http_refusal(resp)
             if (
                 resp.status_code == 400
                 and body["tool_choice"] != "auto"
@@ -211,7 +226,9 @@ class LLMProvider(OpenAICompatibleProvider):
                 logger.info("Model %s rejected forced tool_choice; retrying with auto", api_model)
                 self._no_forced_tool_choice.add(api_model)
                 body["tool_choice"] = "auto"
-                resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=body
+                )
             if (
                 resp.status_code == 400
                 and self._has_reasoning(body)
@@ -223,19 +240,23 @@ class LLMProvider(OpenAICompatibleProvider):
                 body["temperature"] = (
                     temperature if temperature is not None else self.config.temperature
                 )
-                resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=body
+                )
             # Twice: the limit the error names, then the floor if that is refused too.
             for _ in range(2):
                 if resp.status_code != 400 or not self._lower_rejected_budget(body, resp.text):
                     break
-                resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=body
+                )
             self._handle_error(resp)
             data = resp.json()
             retry_body = self._budget_exhausted_retry(body, data)
             if retry_body is not None:
                 self._account_usage(data)
-                resp = await client.post(
-                    self._chat_url(), headers=self._build_headers(), json=retry_body
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=retry_body
                 )
                 self._handle_error(resp)
                 data = resp.json()
@@ -245,6 +266,11 @@ class LLMProvider(OpenAICompatibleProvider):
         choice = data["choices"][0]
         message = choice["message"]
         tool_calls = message.get("tool_calls") or []
+        # A refusal or a filtered stop is checked before any tool call: a
+        # partial call cut off by the filter must not pass for an answer,
+        # and a refusal must not reach a backup.
+        if _chat_refused(choice):
+            raise NonRetriableLLMError("completion_blocked", protocol="chat")
 
         if force_tool:
             matching = [
@@ -315,8 +341,12 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body)
         self._apply_prompt_caching(body, conversation=True)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
+            resp = await self._checked_post(
+                client,
                 self._chat_url(),
                 headers=self._build_headers(),
                 json=body,
@@ -330,19 +360,23 @@ class LLMProvider(OpenAICompatibleProvider):
                 body["temperature"] = (
                     temperature if temperature is not None else self.config.temperature
                 )
-                resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=body
+                )
             # Twice: the limit the error names, then the floor if that is refused too.
             for _ in range(2):
                 if resp.status_code != 400 or not self._lower_rejected_budget(body, resp.text):
                     break
-                resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=body
+                )
             self._handle_error(resp)
             data = resp.json()
             retry_body = self._budget_exhausted_retry(body, data)
             if retry_body is not None:
                 self._account_usage(data)
-                resp = await client.post(
-                    self._chat_url(), headers=self._build_headers(), json=retry_body
+                resp = await self._checked_post(
+                    client, self._chat_url(), headers=self._build_headers(), json=retry_body
                 )
                 self._handle_error(resp)
                 data = resp.json()
@@ -350,6 +384,17 @@ class LLMProvider(OpenAICompatibleProvider):
         self._account_usage(data)
         choice = data["choices"][0]
         message = dict(choice["message"])
+        if _chat_refused(choice):
+            raise NonRetriableLLMError("completion_blocked", protocol="chat")
         if choice.get("finish_reason"):
             message["finish_reason"] = choice["finish_reason"]
         return message
+
+
+def _chat_refused(choice: dict) -> bool:
+    """True when a Chat Completions choice is an explicit refusal or was
+    stopped by the content filter."""
+    refusal = (choice.get("message") or {}).get("refusal")
+    return (isinstance(refusal, str) and bool(refusal)) or choice.get(
+        "finish_reason"
+    ) == "content_filter"

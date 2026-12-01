@@ -206,6 +206,39 @@ filter:
   max_comments: 10
 ```
 
+### Durable reviews and the catch-up sweep
+
+Each accepted PR review is stored as a job in the app database (`review_jobs`:
+repo, PR, head SHA, installation, status, attempts, and an error *code* only,
+never error text). A newer head SHA supersedes older queued jobs for the same PR.
+
+* **Restart recovery.** On startup Mira closes any Mira check run a dead process
+  left `in_progress` (neutral, "comment `@<bot> review` to run it again") and
+  resumes interrupted jobs that are recent, whose PR is still open and whose head
+  SHA is unchanged.
+* **Sweep.** Every few minutes Mira lists open PRs of installed GitHub repos and
+  reviews those whose current head has no review (a missed webhook, a failed
+  review). It applies the same filters as the webhook path: author filters,
+  `filter.allowed_base_branches`, the `mira-paused` label, `@bot ignore`, and
+  `review.review_on_synchronize`.
+
+```yaml
+# mira.yaml (deployment-wide)
+jobs:
+  resume_on_startup: true
+  resume_max_age_hours: 24
+  sweep_enabled: true          # false = off switch
+  sweep_interval_minutes: 10
+  sweep_max_prs: 5             # reviews started per sweep
+  sweep_max_age_hours: 48      # only PRs updated this recently
+  sweep_prs_per_repo: 30
+  sweep_max_failures: 3        # give up on a head SHA after this many failed jobs
+```
+
+The sweep and recovery run inside the server process and assume a **single Mira
+instance**. With several instances, set `jobs.sweep_enabled: false` and
+`jobs.resume_on_startup: false` on all but one.
+
 → Full schema and every key: [Configuration docs](https://docs.miracode.ai/configuration).
 
 For code-index summaries over an OpenAI-compatible Chat or Responses endpoint,
@@ -221,6 +254,107 @@ Codex CLI manages sampling itself.
 llm:
   indexing_temperature: omit
 ```
+
+### Review results and automatic retry
+
+Every review run leaves a visible outcome: the **Mira** check run always
+finishes with a short title ("No Issues Found", "Nothing New to Review",
+"Code Review Complete", or a failure with a safe reason). A PR comment is posted
+only when someone asks: `@miracodeai review` and `@miracodeai review-rest`
+always get a reply, including "nothing new to review, commit `abc1234` was
+already reviewed".
+
+A review that fails for a temporary reason (model timeout, 5xx, rate limit, all
+backup models down) is retried automatically with backoff, and the check run
+shows "Retrying (attempt 2 of 3)". A partly failed review resumes like
+`review-rest` and only re-reviews the failed files. Retries are dropped when the
+PR is closed or merged, or when a newer push starts its own review. Auth
+errors and content-policy refusals are never retried. After the last attempt the
+check run fails and `review-rest` remains the manual fallback.
+
+```yaml
+review:
+  retry_max_attempts: 3             # total attempts incl. the first; 1 = off
+  retry_delays_seconds: [60, 300]   # wait after the 1st, 2nd failure
+```
+
+### Backup models
+
+When the primary model fails (an outage, an exhausted quota, a revoked key),
+Mira can try up to three backup endpoints in order. Each backup is a whole
+endpoint of its own: an OpenAI-compatible Chat Completions or Responses API,
+or a Claude-compatible Anthropic Messages API.
+
+```yaml
+llm:
+  fallbacks:
+    - api_style: anthropic          # chat | responses | anthropic
+      base_url: https://api.anthropic.com
+      model: claude-sonnet-5-5
+      api_key_env: MIRA_FALLBACK_1_KEY
+    - api_style: chat
+      base_url: https://openrouter.ai/api/v1
+      model: openai/gpt-5.1
+      api_key_env: MIRA_FALLBACK_2_KEY
+```
+
+- Each backup reads its key from the environment variable it names. A backup
+  whose variable is not set is skipped; Mira never sends it another key.
+- An endpoint that fails is skipped for the rest of that review or indexing
+  run. When every endpoint has failed, the next call tries them all again.
+- The dashboard's **Models → Backup models** setting overrides this list. An
+  admin enters each backup's base URL, model and API key on that page; no
+  environment variable or restart is needed. The key is stored encrypted in
+  Mira's database, is sent only to the base URL it was entered for, and is
+  never shown again (admins see its last four characters). If the base URL
+  changes, the key is dropped and must be entered again. A blank key field
+  keeps the saved key. Removing a backup removes its key. Backups that share
+  one base URL share one key.
+- The encryption key is derived from `MIRA_SECRET_KEY`, or, when it is not
+  set, from a secret the deployment already holds (the GitHub App private
+  key, a webhook secret or a forge token). Set `MIRA_SECRET_KEY` to keep the
+  saved keys readable when you rotate those. If the secret changes, the page
+  says the saved keys cannot be read. Restoring the secret brings them back;
+  a save that changes no key keeps them. To change keys before that, enter
+  (or remove) the key of every backup that uses one, or remove all backups.
+- A typed key is sent only over https, or to this machine (`localhost`,
+  `127.0.0.1`). A keyless backup may use plain http.
+- A backup set on the page may point at any host except a link-local or cloud
+  metadata address (such as `169.254.169.254` or `metadata.google.internal`).
+  The check runs again on the address each connection resolves to, so a host
+  name that resolves to such an address is refused too. A backup set on the
+  page never uses a proxy: Mira cannot check the address a proxy dials, and
+  going around the proxy would skip its egress rules. If the server sends LLM
+  traffic through `HTTPS_PROXY`, set the backup in mira.yaml instead, or
+  exempt its host with `NO_PROXY`. Private and internal
+  hosts, such as an LLM gateway on the same network, are allowed: only admins
+  can change this setting.
+- **Test connection** on each saved backup sends a one-line prompt to that
+  backup the way a review would (its saved key, one attempt, 30-second
+  timeout) and says whether it answered. A failure is named by kind (key
+  refused, unknown model, rate limit, timeout, no connection) with the HTTP
+  status; the endpoint's own error text is never shown. Save first: the test
+  uses the saved backups, not unsaved edits on the page.
+- Two admins saving at once cannot overwrite each other: a save over a newer
+  list is refused, and the page asks to reload.
+- A page backup may still name a server variable instead of a key, but only
+  for an endpoint the deployment approved with that variable: the primary
+  endpoint (unless it is Bedrock or Codex), the mira.yaml entries above, or
+  `MIRA_FALLBACK_ENDPOINTS` (for example
+  `https://api.anthropic.com=MIRA_FALLBACK_1_KEY`). This keeps a server-held
+  key from being sent to another host.
+- A backup base URL may not contain a user name, a password, a query string
+  or a fragment.
+- A repository's `.mira.yaml` cannot set `llm.fallbacks`, `llm.base_url` or
+  `llm.api_key_env` (an empty `api_key_env` counts), nor pick a provider
+  other than `openai`. When the deployment has not set `llm.base_url`, or a
+  provider that routes itself (Bedrock, Codex), a review whose config sets
+  one of these stops with an error instead of falling back to the default
+  endpoint; pass `--config <file> --trust-execution-settings` if you trust
+  that config file.
+- Anthropic-style backups in JSON mode return a strict-JSON reply unchanged,
+  and otherwise the validated JSON body with any preamble or code fence
+  removed.
 
 ## Development
 

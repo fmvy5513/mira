@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 # Import directly from the module, not the mira.llm package, to avoid a
 # circular import: mira.llm.__init__ imports mira.config which imports
 # mira.exceptions.
@@ -25,6 +28,37 @@ class DiffParseError(MiraError):
     """Error parsing a diff/patch."""
 
 
+# What the page may show of an error body. A value that could be a credential
+# a gateway echoed (mixed case, digits, dashes) never matches: a parameter
+# path is lower-case words and indexes, a code or type lower-case words.
+_PARAM_RE = re.compile(r"^[a-z_]+(?:\.(?:[a-z_]+|\d{1,4}))*$")
+_WORD_RE = re.compile(r"^[a-z]+(?:_[a-z]+)*$")
+
+
+def _api_detail(body: object) -> str | None:
+    """``param: temperature`` or ``code: unsupported_value`` from an API error body."""
+    if not isinstance(body, str) or not body.lstrip().startswith("{"):
+        return None
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return None
+    for key, pattern in (("param", _PARAM_RE), ("code", _WORD_RE), ("type", _WORD_RE)):
+        value = error.get(key)
+        if isinstance(value, str) and len(value) <= 60 and pattern.match(value):
+            return f"{key}: {value}"
+    return None
+
+
+def refused_param(body: object) -> str | None:
+    """The request field an API error body says was refused, if it says so."""
+    detail = _api_detail(body)
+    return detail[len("param: ") :] if detail and detail.startswith("param: ") else None
+
+
 class LLMError(MiraError):
     """Error communicating with an LLM provider.
 
@@ -41,6 +75,14 @@ class LLMError(MiraError):
 
     def __init__(self, code: str, **kwargs: object) -> None:
         self._code = code
+        # The HTTP status of an API error, for callers that sort failures
+        # without reading the message (which can carry a response body).
+        status = kwargs.get("status")
+        self.status = status if isinstance(status, int) else None
+        # The field an API error names (its ``param``, ``code`` or ``type``),
+        # read from the error JSON and kept only when it is a bare
+        # identifier: never the error text, which can echo a key or a prompt.
+        self.api_detail = _api_detail(kwargs.get("body"))
         self._full, self._safe = get_error_message(code, **kwargs)
         super().__init__(self._full)
 

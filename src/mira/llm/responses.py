@@ -17,6 +17,7 @@ import httpx
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm.base import OpenAICompatibleProvider, _strip_model_prefix
+from mira.llm.endpoint_guard import guarded
 from mira.llm.utils import _ensure_json_hint
 
 logger = logging.getLogger(__name__)
@@ -231,8 +232,12 @@ class ResponsesProvider(OpenAICompatibleProvider):
         if omit_temperature:
             body.pop("temperature", None)
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
+            resp = await self._checked_post(
+                client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -242,23 +247,11 @@ class ResponsesProvider(OpenAICompatibleProvider):
 
         self._account_usage(data)
         text = _output_text(data) or ""
+        # A filtered stop is checked before the text: partial text cut off
+        # by the filter is not an answer.
+        if _responses_refused(data):
+            raise NonRetriableLLMError("completion_blocked", protocol="responses")
         if not text.strip():
-            refused = any(
-                item.get("type") == "message"
-                and item.get("role") == "assistant"
-                and isinstance(item.get("content"), list)
-                and any(
-                    isinstance(part, dict) and part.get("type") == "refusal"
-                    for part in item["content"]
-                )
-                for item in data.get("output") or []
-            )
-            filtered = (
-                data.get("status") == "incomplete"
-                and (data.get("incomplete_details") or {}).get("reason") == "content_filter"
-            )
-            if refused or filtered:
-                raise NonRetriableLLMError("completion_blocked", protocol="responses")
             response_status = data.get("status")
             if response_status not in (
                 "completed",
@@ -307,8 +300,12 @@ class ResponsesProvider(OpenAICompatibleProvider):
         }
         self._apply_reasoning(body, protocol="responses")
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
+            resp = await self._checked_post(
+                client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -321,7 +318,9 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 logger.info("Model %s rejected forced tool_choice; retrying with auto", api_model)
                 self._no_forced_tool_choice.add(api_model)
                 body["tool_choice"] = "auto"
-                resp = await client.post(self._url, headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._url, headers=self._build_headers(), json=body
+                )
             if (
                 resp.status_code == 400
                 and self._has_reasoning(body)
@@ -331,7 +330,9 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 body["temperature"] = (
                     temperature if temperature is not None else self.config.temperature
                 )
-                resp = await client.post(self._url, headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._url, headers=self._build_headers(), json=body
+                )
             self._handle_error(resp)
             data = resp.json()
 
@@ -339,6 +340,11 @@ class ResponsesProvider(OpenAICompatibleProvider):
 
         # Check for tool calls in the response
         output = data.get("output", [])
+        # A refusal or a filtered stop is checked before any tool call: a
+        # partial call cut off by the filter must not pass for an answer,
+        # and a refusal must not reach a backup.
+        if _responses_refused(data):
+            raise NonRetriableLLMError("completion_blocked", protocol="responses")
         if force_tool:
             for item in output:
                 if item.get("type") == "function_call" and item.get("name") == force_tool:
@@ -401,8 +407,12 @@ class ResponsesProvider(OpenAICompatibleProvider):
         }
         self._apply_reasoning(body, protocol="responses")
 
-        async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
+            resp = await self._checked_post(
+                client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -417,9 +427,32 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 body["temperature"] = (
                     temperature if temperature is not None else self.config.temperature
                 )
-                resp = await client.post(self._url, headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._url, headers=self._build_headers(), json=body
+                )
             self._handle_error(resp)
             data = resp.json()
 
         self._account_usage(data)
+        if _responses_refused(data):
+            raise NonRetriableLLMError("completion_blocked", protocol="responses")
         return _response_message(data)
+
+
+def _responses_refused(data: dict) -> bool:
+    """True when a Responses reply is an explicit refusal or was stopped by
+    the content filter."""
+    refused = any(
+        item.get("type") == "message"
+        and item.get("role") == "assistant"
+        and isinstance(item.get("content"), list)
+        and any(
+            isinstance(part, dict) and part.get("type") == "refusal" for part in item["content"]
+        )
+        for item in data.get("output") or []
+    )
+    filtered = (
+        data.get("status") == "incomplete"
+        and (data.get("incomplete_details") or {}).get("reason") == "content_filter"
+    )
+    return refused or filtered
