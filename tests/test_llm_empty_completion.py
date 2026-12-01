@@ -369,3 +369,29 @@ async def test_tool_path_refusal_is_terminal_and_reaches_no_backup(
             await chain.complete_agentic(messages, [tool])
     assert error.value.code == "completion_blocked"
     assert Backup.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["complete", "review", "agentic"])
+async def test_truncated_refusal_is_not_overwritten_by_the_budget_retry(completion, path):
+    payload = _reply("chat", "")
+    choice = payload["choices"][0]
+    choice["finish_reason"] = "length"
+    choice["message"]["refusal"] = "SYNTHETIC_REFUS"
+    payload["usage"] = {"prompt_tokens": 2, "completion_tokens": 3}
+
+    def reply(body, number):
+        return payload if number == 1 else _reply("chat", _GOOD)
+
+    provider, requests = completion("chat", reply)
+    messages = [{"role": "user", "content": "Synthetic task"}]
+    with pytest.raises(NonRetriableLLMError) as error:
+        if path == "complete":
+            await provider.complete(messages)
+        elif path == "review":
+            await provider.review(messages)
+        else:
+            tool = {"type": "function", "function": {"name": "t", "parameters": {}}}
+            await provider.complete_agentic(messages, [tool])
+    assert error.value.code == "completion_blocked"
+    assert len(requests) == 1

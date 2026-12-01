@@ -246,6 +246,11 @@ class OpenAICompatibleProvider:
         choice = (data.get("choices") or [{}])[0]
         if choice.get("finish_reason") != "length":
             return None
+        refusal = (choice.get("message") or {}).get("refusal")
+        if isinstance(refusal, str) and refusal:
+            # A refusal cut off at the budget is still a refusal: a retry
+            # must not overwrite it with an answer.
+            return None
         model = str(body.get("model"))
         field = self._max_tokens_field()
         current = int(body.get(field) or self.config.max_tokens)
