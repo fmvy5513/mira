@@ -31,6 +31,13 @@ from mira.core.passes import (
     self_critique,
 )
 from mira.core.priority import rank_files
+from mira.core.review_retry import (
+    RetryAttempt,
+    format_delay,
+    is_transient_error,
+    result_needs_retry,
+    safe_failure_reason,
+)
 from mira.core.threads import (
     resolve_verified_threads,
     short_thread_description,
@@ -614,6 +621,9 @@ class ReviewEngine:
         self._index_was_empty = False
         self._agentic_source_fetcher: SourceFetcher | None = None
         self._agentic_repo_tree: list[str] = []
+        # Set by the retry loop (``run_with_retry``) so the check run can say
+        # "retrying (attempt 2 of 3)"; ``None`` for a one-shot review.
+        self.retry_info: RetryAttempt | None = None
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
@@ -654,7 +664,8 @@ class ReviewEngine:
         "failure": (
             "failure",
             "Code Review Failed",
-            "The review stopped due to an unexpected error and did not produce findings.",
+            "The review stopped due to an unexpected error and did not produce findings. "
+            "Comment `{mention} review-rest` to retry.",
         ),
         "neutral": (
             "neutral",
@@ -688,10 +699,14 @@ class ReviewEngine:
         which is what a reader takes "Code Review Complete" to mean.
         """
         failed = len(result.failed_chunks)
+        if self._retry_pending() and result_needs_retry(result):
+            return "retrying"
         if failed and result.total_chunks and failed >= result.total_chunks:
             return "review_failed"
         if failed or result.security_failures:
             return "incomplete"
+        if result.already_reviewed_sha:
+            return "already_reviewed"
         # Neutral only when a walkthrough was enabled AND generation was
         # genuinely attempted but produced nothing (e.g. the LLM call failed).
         # A disabled walkthrough, or a review skipped before any generation
@@ -702,7 +717,21 @@ class ReviewEngine:
             and result.skipped_reason is None
             and result.walkthrough is None
         )
-        return "neutral" if walkthrough_missing else "success"
+        if walkthrough_missing:
+            return "neutral"
+        if result.skipped_reason:
+            return "skipped"
+        return "success" if result.comments else "no_findings"
+
+    def _retry_pending(self) -> bool:
+        info = self.retry_info
+        return info is not None and info.will_retry
+
+    def _attempt_suffix(self) -> str:
+        info = self.retry_info
+        if info is None or info.max_attempts <= 1:
+            return ""
+        return f" (attempt {info.number} of {info.max_attempts})"
 
     async def _start_check(self, pr_info: PRInfo) -> int | None:
         """Best-effort: start a check run for the head commit; never fails a review."""
@@ -711,7 +740,7 @@ class ReviewEngine:
         try:
             return await self.provider.start_check_run(
                 pr_info,
-                title="Code Review In Progress",
+                title=f"Code Review In Progress{self._attempt_suffix()}",
                 summary="Mira is analyzing your code changes…",
                 details_url=pr_info.url,
             )
@@ -751,21 +780,84 @@ class ReviewEngine:
             parts.append("security pass failed")
         return " · ".join(parts)
 
+    def _check_text(
+        self,
+        status_key: str,
+        result: ReviewResult | None,
+        error: BaseException | None,
+    ) -> tuple[CheckConclusion, str, str]:
+        """Conclusion, title and summary for the finished check run.
+
+        Every text here is fixed wording or numbers; an error is shown only
+        through ``safe_failure_reason`` (never the exception text).
+        """
+        mention = self._mention()
+        info = self.retry_info
+        if status_key == "retrying" and info is not None and info.next_delay is not None:
+            nxt = info.number + 1
+            reason = ""
+            if error is not None:
+                reason = f" ({safe_failure_reason(error).rstrip('.')})"
+            return (
+                "neutral",
+                f"Code Review Retrying (attempt {nxt} of {info.max_attempts})",
+                f"Attempt {info.number} of {info.max_attempts} hit a temporary "
+                f"problem{reason}. Mira will retry automatically in about "
+                f"{format_delay(info.next_delay)} (attempt {nxt} of {info.max_attempts}). "
+                f"You can also comment `{mention} review-rest`.",
+            )
+        if status_key == "no_findings":
+            files = result.reviewed_files if result else 0
+            scope = " in this push" if result and result.incremental_since else ""
+            what = f"{files} file{'s' if files != 1 else ''}" if files else "the diff"
+            return (
+                "success",
+                "No Issues Found",
+                f"Mira reviewed {what}{scope} and found no issues.",
+            )
+        if status_key == "already_reviewed" and result is not None:
+            return (
+                "success",
+                "Nothing New to Review",
+                f"Commit `{result.already_reviewed_sha[:7]}` was already reviewed and "
+                "nothing has changed since. Push a new commit to get a new review.",
+            )
+        if status_key == "skipped" and result is not None:
+            reason = (result.skipped_reason or "Nothing to review").rstrip(".")
+            return ("success", "Code Review Skipped", f"{reason}. No review was needed.")
+        conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
+        summary = summary.format(mention=mention)
+        if status_key in {"failure", "review_failed"} and error is not None:
+            summary += f" Reason: {safe_failure_reason(error)}"
+        if status_key in {"failure", "review_failed"} and info is not None and info.number > 1:
+            summary += f" (gave up after {info.number} attempts)"
+        return conclusion, title, summary
+
     async def _finish_check(
-        self, pr_info: PRInfo, run_id: int | None, status_key: str, result: ReviewResult | None
+        self,
+        pr_info: PRInfo,
+        run_id: int | None,
+        status_key: str,
+        result: ReviewResult | None,
+        error: BaseException | None = None,
     ) -> None:
         """Best-effort: complete the check run (success/failure/neutral)."""
         if run_id is None:
             return
-        conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
+        conclusion, title, summary = self._check_text(status_key, result, error)
+        details = self._check_details(result)
+        info = self.retry_info
+        if info is not None and info.number > 1 and status_key != "retrying":
+            note = f"completed on attempt {info.number} of {info.max_attempts}"
+            details = f"{details} · {note}" if details else note
         try:
             await self.provider.finish_check_run(  # type: ignore[union-attr]
                 pr_info,
                 run_id,
                 conclusion,
                 title=title,
-                summary=summary.format(mention=self._mention()),
-                details=self._check_details(result),
+                summary=summary,
+                details=details,
             )
         except Exception as exc:
             logger.warning("Failed to finish check run for %s: %s", pr_info.url, exc)
@@ -904,9 +996,10 @@ class ReviewEngine:
         run_id = await self._start_check(pr_info)
         try:
             result = await self._review_pr(pr_info)
-        except BaseException:
+        except BaseException as exc:
             await finish_delivery(None)
-            await self._finish_check(pr_info, run_id, "failure", None)
+            key = "retrying" if self._retry_pending() and is_transient_error(exc) else "failure"
+            await self._finish_check(pr_info, run_id, key, None, error=exc)
             raise
         await finish_delivery(result)
         await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
@@ -963,6 +1056,7 @@ class ReviewEngine:
         # Set below when round 2+ reviews an incremental diff; read by the
         # streaming callback and the final walkthrough so both say so.
         incremental_since = ""
+        already_reviewed_sha = ""
         pr_file_count = 0
 
         async def _on_walkthrough_ready(wt: WalkthroughResult | None) -> None:
@@ -1079,6 +1173,7 @@ class ReviewEngine:
                             pr_info.url,
                         )
                         diff_text = ""
+                        already_reviewed_sha = last_sha
             except Exception as exc:
                 logger.warning(
                     "Incremental diff fetch failed, falling back to full diff: %s",
@@ -1140,6 +1235,7 @@ class ReviewEngine:
                     )
             result.incremental_since = incremental_since
             result.pr_file_count = pr_file_count
+            result.already_reviewed_sha = already_reviewed_sha
         except BaseException as exc:
             if overlap_task is not None:
                 overlap_task.cancel()

@@ -15,6 +15,7 @@ from functools import partial
 from typing import Any, Protocol
 
 from mira.config import load_config
+from mira.core.review_retry import RetryAttempt, RetryPolicy, run_with_retry
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
 from mira.models import PRInfo
@@ -634,15 +635,38 @@ async def handle_pull_request(
         # the review itself fails. Idempotent on every synchronize re-fire.
         _record_pr_contribution(payload, "pr_opened")
 
-        await run_pr_review(
-            provider,
-            owner,
-            repo,
-            number,
-            pr_url,
-            is_private,
-            bot_name,
-            pr_title=pr.get("title", ""),
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
+
+        async def _attempt(retry: RetryAttempt) -> Any:
+            return await run_pr_review(
+                provider,
+                owner,
+                repo,
+                number,
+                pr_url,
+                is_private,
+                bot_name,
+                pr_title=pr.get("title", ""),
+                retry=retry,
+            )
+
+        async def _still_current() -> bool:
+            # A closed/merged PR needs no review, and a newer push triggers
+            # its own review, so a pending retry of the old head is dropped.
+            try:
+                info = await provider.get_pr_info(pr_url)
+            except Exception as exc:
+                logger.warning("Could not re-check %s before retry: %s", pr_url, type(exc).__name__)
+                return True
+            if info.pr_state in {"closed", "merged"}:
+                return False
+            return not (head_sha and info.head_sha and info.head_sha != head_sha)
+
+        await run_with_retry(
+            _attempt,
+            policy=RetryPolicy.from_config(load_config().review),
+            still_current=_still_current,
+            label=pr_url,
         )
     except Exception as exc:
         logger.exception("Error handling pull_request event")

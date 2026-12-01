@@ -222,6 +222,29 @@ llm:
   indexing_temperature: omit
 ```
 
+### Review results and automatic retry
+
+Every review run leaves a visible outcome: the **Mira** check run always
+finishes with a short title ("No Issues Found", "Nothing New to Review",
+"Code Review Complete", or a failure with a safe reason). A PR comment is posted
+only when someone asks: `@miracodeai review` and `@miracodeai review-rest`
+always get a reply, including "nothing new to review, commit `abc1234` was
+already reviewed".
+
+A review that fails for a temporary reason (model timeout, 5xx, rate limit, all
+backup models down) is retried automatically with backoff, and the check run
+shows "Retrying (attempt 2 of 3)". A partly failed review resumes like
+`review-rest` and only re-reviews the failed files. Retries are dropped when the
+PR is closed or merged, or when a newer push starts its own review. Auth
+errors and content-policy refusals are never retried. After the last attempt the
+check run fails and `review-rest` remains the manual fallback.
+
+```yaml
+review:
+  retry_max_attempts: 3             # total attempts incl. the first; 1 = off
+  retry_delays_seconds: [60, 300]   # wait after the 1st, 2nd failure
+```
+
 ### Backup models
 
 When the primary model fails (an outage, an exhausted quota, a revoked key),

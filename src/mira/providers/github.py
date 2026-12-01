@@ -245,6 +245,7 @@ class GitHubProvider(BaseProvider):
                 head_sha=pr.head.sha or "",
                 author=(user.login or "") if user else "",
                 author_avatar_url=(user.avatar_url or "") if user else "",
+                pr_state="merged" if getattr(pr, "merged", False) is True else (pr.state or ""),
             )
 
         try:
