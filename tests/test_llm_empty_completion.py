@@ -509,10 +509,20 @@ async def test_refusal_that_looks_like_a_retry_case_is_not_retried(monkeypatch, 
         retry_max_wait=0,
     )
     provider = (LLMProvider if api_style == "chat" else ResponsesProvider)(config)
+    messages = [{"role": "user", "content": "Synthetic task"}]
     with pytest.raises(NonRetriableLLMError) as raised:
-        await provider.complete([{"role": "user", "content": "Synthetic task"}])
+        await provider.complete(messages)
     assert raised.value.code == "completion_blocked"
     assert len(requests) == 1
+    # The tool path retries a 400 that mentions tool_choice; a refusal must not.
+    tool = {
+        "type": "function",
+        "function": {"name": "submit", "parameters": {"type": "object", "properties": {}}},
+    }
+    with pytest.raises(NonRetriableLLMError) as raised:
+        await provider.complete_with_tools(messages, [tool], force_tool="submit")
+    assert raised.value.code == "completion_blocked"
+    assert len(requests) == 2
 
 
 def test_deeply_nested_400_is_an_ordinary_api_error():
