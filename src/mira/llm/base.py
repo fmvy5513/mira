@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
@@ -428,6 +428,14 @@ class OpenAICompatibleProvider:
                 )
 
     @staticmethod
+    async def _checked_post(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+        """POST, then raise at once on a content-policy refusal, before any
+        compatibility retry can read the 400 and send the prompt again."""
+        resp = await client.post(url, **kwargs)
+        raise_if_http_refusal(resp)
+        return resp
+
+    @staticmethod
     def _handle_error(resp: httpx.Response) -> None:
         """Raise LLMError or NonRetriableLLMError on non-200 responses."""
         if resp.status_code != 200:
@@ -668,7 +676,7 @@ def is_http_refusal(resp: httpx.Response) -> bool:
         return False
     try:
         data = resp.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     error = data.get("error") if isinstance(data, dict) else None
     if not isinstance(error, dict):

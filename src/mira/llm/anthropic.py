@@ -440,7 +440,8 @@ def _usable_json(body: str) -> bool | str | None:
     for candidate in (body, _escape_lone_backslashes(body)):
         try:
             parsed = strict_loads(candidate, strict=False)
+            # 1e400 decodes to inf; allow_nan=False refuses to write it back.
+            return json.dumps(parsed, ensure_ascii=False, allow_nan=False)
         except (ValueError, RecursionError):
             continue
-        return json.dumps(parsed, ensure_ascii=False)
     return None

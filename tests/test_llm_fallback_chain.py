@@ -925,3 +925,12 @@ class TestEndpointUrl:
         with pytest.raises(ValidationError) as err:
             FallbackModelConfig(model="m", base_url="https://u:topsecret@x.example.com")
         assert "topsecret" not in str(err.value)
+
+
+def test_json_repair_never_writes_infinity():
+    from mira.llm.anthropic import _usable_json
+
+    nl = chr(10)
+    body = '{"score": 1e400, "summary": "line one' + nl + 'line two"}'
+    result = _usable_json(body)
+    assert result is None or "Infinity" not in result

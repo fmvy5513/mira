@@ -475,3 +475,50 @@ def test_other_http_400_is_still_an_api_error():
     assert not is_http_refusal(
         httpx.Response(500, json={"error": {"code": "content_filter"}}, request=request)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_style", ["chat", "responses"])
+async def test_refusal_that_looks_like_a_retry_case_is_not_retried(monkeypatch, api_style):
+    requests = []
+    body = {
+        "error": {
+            "code": "content_filter",
+            "param": "max_tokens",
+            "message": "max_tokens reasoning tool_choice rejected",
+        }
+    }
+
+    def serve(request):
+        requests.append(request)
+        return httpx.Response(400, json=body)
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs),
+    )
+    config = LLMConfig(
+        model="primary",
+        base_url="https://llm.example.invalid/v1",
+        api_key_env="",
+        max_tokens=64000,
+        max_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    provider = (LLMProvider if api_style == "chat" else ResponsesProvider)(config)
+    with pytest.raises(NonRetriableLLMError) as raised:
+        await provider.complete([{"role": "user", "content": "Synthetic task"}])
+    assert raised.value.code == "completion_blocked"
+    assert len(requests) == 1
+
+
+def test_deeply_nested_400_is_an_ordinary_api_error():
+    from mira.llm.base import is_http_refusal
+
+    request = httpx.Request("POST", "https://llm.example.invalid")
+    nested = "[" * 100000 + "]" * 100000
+    resp = httpx.Response(400, text=nested, request=request)
+    assert not is_http_refusal(resp)
