@@ -1,3 +1,5 @@
+import { useState } from "react"
+
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -13,7 +15,12 @@ import {
   hasSavedKey,
   usesServerVariable,
 } from "@/lib/backup-rows"
-import type { ApprovedEndpoint, FallbackModelView } from "@/lib/api/settings"
+import { describeApiError } from "@/lib/api/http"
+import type {
+  ApprovedEndpoint,
+  BackupTestResult,
+  FallbackModelView,
+} from "@/lib/api/settings"
 
 export type BackupMode = "config" | "dashboard"
 
@@ -71,6 +78,19 @@ type Props = {
   keysUnreadable: boolean
   max: number
   error: string
+  // True when the page shows what is saved (no unsaved backup edits).
+  canTest: boolean
+  // The saved list revision the tests run against.
+  testKey: string
+  onTest: (index: number) => Promise<BackupTestResult>
+}
+
+type TestState = { busy: true } | { busy: false; ok: boolean; text: string }
+
+function describeTest(r: BackupTestResult): string {
+  const status = r.http_status ? ` (HTTP ${r.http_status})` : ""
+  const time = r.ok ? ` ${(r.latency_ms / 1000).toFixed(1)} s.` : ""
+  return `${r.message}${status}${time}`
 }
 
 /** Settings → Models → Backup models: up to `max` backup endpoints. */
@@ -85,7 +105,28 @@ export function BackupModelsEditor({
   keysUnreadable,
   max,
   error,
+  canTest,
+  testKey,
+  onTest,
 }: Props) {
+  // Results are kept per saved list revision: an old result is not shown
+  // for a list saved since.
+  const [results, setResults] = useState<Record<string, TestState>>({})
+  const testState = (i: number): TestState | undefined =>
+    canTest ? results[`${testKey}:${i}`] : undefined
+  const runTest = async (i: number) => {
+    const id = `${testKey}:${i}`
+    setResults((t) => ({ ...t, [id]: { busy: true } }))
+    let next: TestState
+    try {
+      const r = await onTest(i)
+      next = { busy: false, ok: r.ok, text: describeTest(r) }
+    } catch (err) {
+      next = { busy: false, ok: false, text: describeApiError(err) }
+    }
+    setResults((t) => ({ ...t, [id]: next }))
+  }
+
   const editable = mode === "dashboard"
   const shown: BackupRow[] = editable ? rows : configRows
   const update = (i: number, patch: Partial<BackupRow>) =>
@@ -162,6 +203,7 @@ export function BackupModelsEditor({
       {shown.map((f, i) => {
         const envMode = usesServerVariable(f)
         const recovery = editable ? recoveryOf(f) : null
+        const test = testState(i)
         return (
           <div key={i} className="space-y-2 rounded-md border p-3 text-sm">
             <div className="flex items-center justify-between">
@@ -308,6 +350,30 @@ export function BackupModelsEditor({
                   </Button>
                 </div>
               )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!canTest || test?.busy === true}
+                onClick={() => runTest(i)}
+              >
+                {test?.busy ? "Testing…" : "Test connection"}
+              </Button>
+              <p
+                role="status"
+                className={
+                  test && !test.busy && !test.ok
+                    ? "text-xs text-destructive"
+                    : "text-xs text-muted-foreground"
+                }
+              >
+                {!canTest
+                  ? "Save first, then test."
+                  : test && !test.busy
+                    ? test.text
+                    : ""}
+              </p>
             </div>
             {editable && envMode && approved.length > 0 && (
               <p className="text-xs text-muted-foreground">

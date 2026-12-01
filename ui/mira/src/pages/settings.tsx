@@ -88,6 +88,8 @@ export function SettingsPage() {
   // Bumped on every backup edit, so a refresh that returns after an edit
   // does not overwrite it.
   const fallbackEdits = useRef(0)
+  // True while the backup list on the page differs from the saved one.
+  const [fallbacksDirty, setFallbacksDirty] = useState(false)
   // Counts saves: a refresh from an older save is dropped.
   const saveGeneration = useRef(0)
 
@@ -142,6 +144,7 @@ export function SettingsPage() {
         setMaxFallbacks(m.max_fallbacks ?? 3)
         setApprovedEndpoints(m.approved_fallback_endpoints ?? [])
         setFallbacksRev(m.fallbacks_rev)
+        setFallbacksDirty(false)
         setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
         const temperature = m.indexing_temperature
         setConfigTemperature(m.config_indexing_temperature)
@@ -270,6 +273,7 @@ export function SettingsPage() {
       if (saved.fallbacks_rev) setFallbacksRev(saved.fallbacks_rev)
       // The typed keys are saved: clear them from the page at once.
       if (fallbackEdits.current === editsAtSave) {
+        setFallbacksDirty(false)
         setFallbacks((rows) =>
           rows.map((r) => ({ ...r, api_key: "", clear_key: false }))
         )
@@ -812,11 +816,13 @@ export function SettingsPage() {
               mode={fallbackMode}
               onModeChange={(m) => {
                 fallbackEdits.current += 1
+                setFallbacksDirty(true)
                 setFallbackMode(m)
               }}
               rows={fallbacks}
               onRowsChange={(rows) => {
                 fallbackEdits.current += 1
+                setFallbacksDirty(true)
                 setFallbacks(rows)
               }}
               configRows={configFallbacks}
@@ -825,6 +831,11 @@ export function SettingsPage() {
               keysUnreadable={keysUnreadable}
               max={maxFallbacks}
               error={fallbacksError}
+              canTest={
+                !fallbacksDirty && !savingModels && fallbacksRev !== undefined
+              }
+              testKey={fallbacksRev ?? ""}
+              onTest={(i) => api.testFallback(i, fallbacksRev ?? "0")}
             />
             {!modelsLoaded && !modelsError && (
               <p role="status" className="text-sm text-muted-foreground">

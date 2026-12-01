@@ -41,6 +41,10 @@ class LLMError(MiraError):
 
     def __init__(self, code: str, **kwargs: object) -> None:
         self._code = code
+        # The HTTP status of an API error, for callers that sort failures
+        # without reading the message (which can carry a response body).
+        status = kwargs.get("status")
+        self.status = status if isinstance(status, int) else None
         self._full, self._safe = get_error_message(code, **kwargs)
         super().__init__(self._full)
 

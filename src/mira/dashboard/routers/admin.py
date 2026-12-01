@@ -590,6 +590,55 @@ async def put_models(request: Request) -> dict:
     return await run_in_threadpool(set_models, body, request)
 
 
+class BackupTestRequest(BaseModel):
+    index: int
+    # The list revision the page loaded: a test of "backup 2" must not reach
+    # a different backup saved since.
+    rev: str
+
+
+@router.post("/api/settings/models/test-fallback")
+async def test_fallback(body: BackupTestRequest, request: Request) -> dict:
+    """Send a tiny prompt to one saved backup model, the way a review would.
+
+    Tests the SAVED backup (list and keys as stored), never values typed on
+    the page, so a key is only ever sent to the address it was saved for.
+    The answer is a result code and a sentence, never the provider's text.
+    """
+    from mira.config import load_config
+    from mira.dashboard.backup_probe import probe_backup
+    from mira.dashboard.models_config import (
+        FALLBACK_KEYS_SETTING,
+        FALLBACK_REV_SETTING,
+        resolve_fallbacks,
+    )
+
+    _require_admin(request)
+    config = load_config()
+    snap = _api._app_db.get_settings_many(
+        ["fallback_models", FALLBACK_KEYS_SETTING, FALLBACK_REV_SETTING]
+    )
+    if (snap[FALLBACK_REV_SETTING] or "0") != body.rev:
+        raise HTTPException(
+            status_code=409,
+            detail="The backup list changed since this page loaded. Reload the page.",
+        )
+    fallbacks, _source = resolve_fallbacks(
+        config.llm, snap["fallback_models"], snap[FALLBACK_KEYS_SETTING]
+    )
+    if not 0 <= body.index < len(fallbacks):
+        raise HTTPException(status_code=404, detail="No saved backup with that number.")
+    result = await probe_backup(config.llm, fallbacks[body.index])
+    logger.info("Backup %d test: %s (%d ms)", body.index + 1, result.result, result.latency_ms)
+    return {
+        "ok": result.ok,
+        "result": result.result,
+        "message": result.message,
+        "latency_ms": result.latency_ms,
+        "http_status": result.http_status,
+    }
+
+
 def set_models(body: ModelsUpdate, request: Request) -> dict:
     _require_admin(request)
     from mira.dashboard.models_config import API_STYLE_VALUES, THINKING_MODE_VALUES
