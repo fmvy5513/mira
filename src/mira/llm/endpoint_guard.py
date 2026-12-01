@@ -5,7 +5,8 @@ internal gateways included, but never at a cloud metadata service: that
 service hands out the server's own cloud credentials. Checking the URL text is
 not enough, because a host name can resolve (or later re-resolve) to such an
 address. So the check runs inside the HTTP client, on the address the socket
-actually connects to. A request sent through a proxy is checked on the
+actually connects to. A dashboard-set backup never goes through a proxy;
+for deployment-configured endpoints a proxied request is checked on the
 destination host before it reaches the proxy.
 """
 
@@ -178,16 +179,22 @@ def guard_transport(transport: object) -> None:
         pool._network_backend = GuardedNetworkBackend(pool._network_backend)
 
 
-def guarded(client: httpx.AsyncClient) -> httpx.AsyncClient:
+def guarded(client: httpx.AsyncClient, *, direct: bool = False) -> httpx.AsyncClient:
     """Return ``client`` with every route passing the guard.
 
-    Every LLM call wraps its client in this: direct connections are checked
-    on the address they connect to, proxied requests (``HTTPS_PROXY``) on
-    the destination host before the proxy is contacted.
+    Every LLM call wraps its client in this. Direct connections are checked
+    on the address they connect to. With ``direct`` (a backup an admin set on
+    the dashboard) environment proxies are dropped, so every request is a
+    direct, checked connection: a proxy resolves the host itself, and Mira
+    cannot check the address the proxy dials. Otherwise (endpoints the
+    deployment configured) proxied requests are checked on the destination
+    host before the proxy is contacted.
     """
     guard_transport(getattr(client, "_transport", None))
     mounts = getattr(client, "_mounts", None)
-    if isinstance(mounts, dict):
+    if direct and isinstance(mounts, dict):
+        mounts.clear()
+    elif isinstance(mounts, dict):
         for pattern, transport in list(mounts.items()):
             if transport is not None and not isinstance(transport, GuardedProxyTransport):
                 mounts[pattern] = GuardedProxyTransport(transport)

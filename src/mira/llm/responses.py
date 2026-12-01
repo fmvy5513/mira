@@ -232,7 +232,10 @@ class ResponsesProvider(OpenAICompatibleProvider):
         if omit_temperature:
             body.pop("temperature", None)
 
-        async with guarded(httpx.AsyncClient(timeout=self.config.request_timeout)) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._url,
@@ -297,7 +300,10 @@ class ResponsesProvider(OpenAICompatibleProvider):
         }
         self._apply_reasoning(body, protocol="responses")
 
-        async with guarded(httpx.AsyncClient(timeout=self.config.request_timeout)) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._url,
@@ -401,7 +407,10 @@ class ResponsesProvider(OpenAICompatibleProvider):
         }
         self._apply_reasoning(body, protocol="responses")
 
-        async with guarded(httpx.AsyncClient(timeout=self.config.request_timeout)) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._url,

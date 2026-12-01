@@ -51,6 +51,7 @@ def backup_llm_config(base: LLMConfig, backup: FallbackModelConfig) -> LLMConfig
             "api_key_env": backup.api_key_env,
             # Only the backup's own stored key, never the primary's.
             "api_key": backup.api_key,
+            "direct_connect": backup.direct_connect,
         }
     )
 

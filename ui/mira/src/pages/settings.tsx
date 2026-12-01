@@ -88,6 +88,8 @@ export function SettingsPage() {
   // Bumped on every backup edit, so a refresh that returns after an edit
   // does not overwrite it.
   const fallbackEdits = useRef(0)
+  // Counts saves: a refresh from an older save is dropped.
+  const saveGeneration = useRef(0)
 
   const [effective, setEffective] = useState<{
     filter?: Record<string, number | boolean | string | string[]>
@@ -249,6 +251,7 @@ export function SettingsPage() {
     setSavingModels(true)
     setModelsSaved(false)
     const editsAtSave = fallbackEdits.current
+    const generation = ++saveGeneration.current
     try {
       const saved = await api.saveModels(
         indexingModel,
@@ -276,12 +279,16 @@ export function SettingsPage() {
       api
         .getModels()
         .then((m) => {
+          if (saveGeneration.current !== generation) return
           setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
           if (fallbackEdits.current !== editsAtSave) return
-          // A revision is adopted only with the rows it describes: taking
-          // another admin's revision without their rows would let this
-          // page overwrite their save.
+          // The revision, the mode and the rows are adopted together: taking
+          // another admin's revision without their mode or rows would let
+          // this page undo their save without a conflict.
           setFallbacksRev(m.fallbacks_rev)
+          setFallbackMode(
+            m.fallbacks_source === "dashboard" ? "dashboard" : "config"
+          )
           setFallbacks(withSavedUrl(m.fallbacks ?? []))
           setConfigFallbacks(m.config_fallbacks ?? [])
         })

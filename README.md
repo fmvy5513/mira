@@ -258,13 +258,17 @@ llm:
   set, from a secret the deployment already holds (the GitHub App private
   key, a webhook secret or a forge token). Set `MIRA_SECRET_KEY` to keep the
   saved keys readable when you rotate those. If the secret changes, the page
-  says the saved keys cannot be read and asks for them again.
+  says the saved keys cannot be read. Restoring the secret brings them back;
+  a save that changes no key keeps them. To change keys before that, enter
+  (or remove) the key of every backup that uses one, or remove all backups.
 - A typed key is sent only over https, or to this machine (`localhost`,
   `127.0.0.1`). A keyless backup may use plain http.
 - A backup set on the page may point at any host except a link-local or cloud
   metadata address (such as `169.254.169.254` or `metadata.google.internal`).
   The check runs again on the address each connection resolves to, so a host
-  name that resolves to such an address is refused too. Private and internal
+  name that resolves to such an address is refused too. A backup set on the
+  page always connects directly, never through `HTTPS_PROXY`, because Mira
+  cannot check the address a proxy dials. Private and internal
   hosts, such as an LLM gateway on the same network, are allowed: only admins
   can change this setting.
 - Two admins saving at once cannot overwrite each other: a save over a newer

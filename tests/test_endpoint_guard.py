@@ -170,3 +170,12 @@ async def test_one_deadline_covers_lookup_and_dialing(monkeypatch):
         await GuardedNetworkBackend(_Slow()).connect_tcp("multi.example.com", 443, timeout=0.2)
     assert timeouts[0] <= 0.2
     assert len(timeouts) <= 2
+
+
+@pytest.mark.asyncio
+async def test_direct_clients_drop_environment_proxies(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    client = guarded(httpx.AsyncClient(), direct=True)
+    assert not client._mounts
+    assert isinstance(client._transport._pool._network_backend, GuardedNetworkBackend)
+    await client.aclose()

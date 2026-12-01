@@ -252,7 +252,10 @@ class AnthropicProvider:
         return body
 
     async def _post(self, body: dict) -> dict:
-        async with guarded(httpx.AsyncClient(timeout=self.config.request_timeout)) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await client.post(
                 messages_url(self.config.base_url), headers=self._headers(), json=body
             )

@@ -318,7 +318,31 @@ def _fallback_view(backup: FallbackModelConfig, *, show_hint: bool = False) -> F
     )
 
 
-def _checked_fallbacks(raw: object, saved_keys_value: str | None) -> tuple[str, str]:
+def _saved_key_urls(saved_list_value: str | None) -> set[str] | None:
+    """Base URLs of the saved dashboard backups that carry a typed key.
+
+    None when the saved list cannot be read.
+    """
+    from mira.dashboard.models_config import normalize_endpoint
+
+    if not saved_list_value:
+        return set()
+    try:
+        rows = json.loads(saved_list_value)
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    return {
+        normalize_endpoint(str(r.get("base_url", ""))) or ""
+        for r in rows
+        if isinstance(r, dict) and not r.get("api_key_env")
+    }
+
+
+def _checked_fallbacks(
+    raw: object, saved_keys_value: str | None, saved_list_value: str | None = None
+) -> tuple[str, str]:
     """Check a submitted backup list; return (fallback_models, fallback_keys) to store.
 
     Raises HTTPException(400) naming the backup at fault. Nothing a user
@@ -341,9 +365,7 @@ def _checked_fallbacks(raw: object, saved_keys_value: str | None) -> tuple[str, 
 
     read = read_fallback_keys(saved_keys_value)
     if raw is None:
-        # Keys this server cannot read are kept: restoring the secret
-        # brings them back.
-        return "", (saved_keys_value or "") if read.unreadable else ""
+        return "", ""
     if not isinstance(raw, list) or not all(isinstance(r, dict) for r in raw):
         raise HTTPException(status_code=400, detail="Backup models must be a list of backups.")
     if len(raw) > MAX_LLM_FALLBACKS:
@@ -423,12 +445,26 @@ def _checked_fallbacks(raw: object, saved_keys_value: str | None) -> tuple[str, 
                 )
         backups.append(backup)
 
-    if read.unreadable and not any(actions.values()):
-        # The saved keys cannot be read with this server's secret, and no
-        # backup asks for a new key or a removal: keep them as they are, so
-        # restoring the old secret brings them back. Typing a key or
-        # removing one replaces them.
-        return dump_fallbacks(backups), saved_keys_value or ""
+    if read.unreadable and actions:
+        # The saved keys cannot be read with this server's secret, so they
+        # cannot be pruned or merged one by one. Keep them only when the
+        # key-bearing base URLs are unchanged and no key is changed, so that
+        # restoring the secret brings them back. Replacing every key is a
+        # fresh start. Anything in between is refused: it would either keep
+        # a removed backup's key or lose another backup's key.
+        unchanged = not any(actions.values()) and set(actions) == _saved_key_urls(saved_list_value)
+        if unchanged:
+            return dump_fallbacks(backups), saved_keys_value or ""
+        if not all(actions.values()):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "The saved API keys cannot be read with this server's secret. "
+                    "Restore the secret, or enter or remove the key of every backup "
+                    "that uses one, then save."
+                ),
+            )
+    # With no key-bearing backup left, unreadable keys are dropped with the rest.
     new_keys: dict[str, str] = {}
     for url, wanted in actions.items():
         if wanted:
@@ -525,6 +561,32 @@ def set_global_settings(body: GlobalSettingsUpdate, request: Request) -> dict:
 
 
 @router.put("/api/settings/models")
+async def put_models(request: Request) -> dict:
+    """Save the Models settings.
+
+    The body is parsed here, not by FastAPI: its validation errors repeat the
+    rejected input, and this body can carry API keys an admin typed. A
+    rejected body is answered with field names and messages only.
+    """
+    from fastapi.concurrency import run_in_threadpool
+    from pydantic import ValidationError
+
+    _require_admin(request)
+    try:
+        payload = json.loads(await request.body())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Send the settings as JSON.") from None
+    try:
+        body = ModelsUpdate.model_validate(payload)
+    except ValidationError as exc:
+        detail = [
+            {"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]}
+            for e in exc.errors(include_input=False, include_url=False, include_context=False)
+        ]
+        raise HTTPException(status_code=422, detail=detail) from None
+    return await run_in_threadpool(set_models, body, request)
+
+
 def set_models(body: ModelsUpdate, request: Request) -> dict:
     _require_admin(request)
     from mira.dashboard.models_config import API_STYLE_VALUES, THINKING_MODE_VALUES
@@ -550,10 +612,12 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
     if "fallbacks" in body.model_fields_set:
         from mira.dashboard.models_config import FALLBACK_KEYS_SETTING, FALLBACK_REV_SETTING
 
-        snap = _api._app_db.get_settings_many([FALLBACK_KEYS_SETTING, FALLBACK_REV_SETTING])
+        snap = _api._app_db.get_settings_many(
+            ["fallback_models", FALLBACK_KEYS_SETTING, FALLBACK_REV_SETTING]
+        )
         fallbacks_rev = body.fallbacks_rev or snap[FALLBACK_REV_SETTING] or "0"
         fallbacks_value, fallback_keys_value = _checked_fallbacks(
-            body.fallbacks, snap[FALLBACK_KEYS_SETTING]
+            body.fallbacks, snap[FALLBACK_KEYS_SETTING], snap["fallback_models"]
         )
     # "" clears the override so mira.yaml is authoritative again. Any other id
     # is stored as-is — the dashboard accepts the same free-form model ids as

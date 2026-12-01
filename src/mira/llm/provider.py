@@ -81,7 +81,10 @@ class LLMProvider(OpenAICompatibleProvider):
         if omit_temperature:
             body.pop("temperature", None)
 
-        async with guarded(httpx.AsyncClient(timeout=self.config.request_timeout)) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._chat_url(),
@@ -185,7 +188,10 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body)
         self._apply_prompt_caching(body)
 
-        async with guarded(httpx.AsyncClient(timeout=self.config.request_timeout)) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             started = time.monotonic()
             try:
                 resp = await client.post(
@@ -334,7 +340,10 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body)
         self._apply_prompt_caching(body, conversation=True)
 
-        async with guarded(httpx.AsyncClient(timeout=self.config.request_timeout)) as client:
+        async with guarded(
+            httpx.AsyncClient(timeout=self.config.request_timeout),
+            direct=self.config.direct_connect is True,
+        ) as client:
             resp = await self._checked_post(
                 client,
                 self._chat_url(),

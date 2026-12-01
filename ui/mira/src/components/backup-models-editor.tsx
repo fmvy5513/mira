@@ -82,7 +82,8 @@ export function BackupModelsEditor({
       {keysUnreadable && (
         <p role="alert" className="text-sm text-destructive">
           The saved API keys cannot be read with this server&apos;s secret. Mira
-          sends these backups no key. Enter the keys again and save.
+          sends these backups no key. Restore the secret, or enter (or remove)
+          the key of every backup that uses one and save.
         </p>
       )}
       <Select value={mode} onValueChange={(v) => onModeChange(v as BackupMode)}>

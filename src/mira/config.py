@@ -106,6 +106,10 @@ class FallbackModelConfig(BaseModel):
     # Set at run time from the dashboard's stored keys, never from a config
     # file; excluded from every dump so it is not echoed or re-saved.
     api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    # Set at run time for a backup an admin set on the dashboard: it connects
+    # directly, never through an environment proxy, so the destination check
+    # runs on the address actually dialed. Never read from a config file.
+    direct_connect: bool = Field(default=False, exclude=True, repr=False)
 
     @field_validator("model")
     @classmethod
@@ -140,6 +144,8 @@ class LLMConfig(BaseModel):
     # A key handed over at run time (a backup's dashboard-stored key). When
     # set it is the only key sent; no environment variable is read.
     api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    # Connect without environment proxies (a dashboard-set backup). Run time only.
+    direct_connect: bool = Field(default=False, exclude=True, repr=False)
     # Optional per-purpose overrides. Fall back to `model` if not set.
     indexing_model: str | None = None
     review_model: str | None = None

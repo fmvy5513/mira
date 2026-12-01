@@ -266,7 +266,7 @@ def _secret_material(name: str) -> str:
         try:
             with open(value[1:], encoding="utf-8") as fh:
                 value = fh.read().strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return ""
     return value
 
@@ -387,7 +387,10 @@ def resolve_fallbacks(
                     key = stored_key_for(b, keys)
                     if key and not key_transport_ok(b.base_url):
                         key = None
-                    attached.append(b.model_copy(update={"api_key": SecretStr(key)}) if key else b)
+                    update: dict = {"direct_connect": True}
+                    if key:
+                        update["api_key"] = SecretStr(key)
+                    attached.append(b.model_copy(update=update))
                 return attached, "dashboard"
             logger.warning(
                 "Saved backup models name an endpoint the deployment has not approved. "

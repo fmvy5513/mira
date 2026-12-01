@@ -736,6 +736,108 @@ class TestFallbackSettings:
         monkeypatch.setenv("MIRA_GITHUB_PRIVATE_KEY", f"@{tmp_path / 'missing.pem'}")
         assert models_config._key_cipher() is None
 
+    _TYPED2 = {**_TYPED, "model": "gpt-y", "base_url": "https://llm2.example.com/v1"}
+
+    async def _two_keys_then_other_secret(self, app, monkeypatch):
+        monkeypatch.setenv("MIRA_SECRET_KEY", "test-deployment-secret")
+        await self._put(
+            app,
+            {
+                "fallbacks": [
+                    {**self._TYPED, "api_key": self._KEY},
+                    {**self._TYPED2, "api_key": self._KEY + "2"},
+                ]
+            },
+        )
+        monkeypatch.setenv("MIRA_SECRET_KEY", "a-different-secret")
+        rows = (await self._client_call(app, "get")).json()["fallbacks"]
+        return [{k: r[k] for k in ("model", "api_style", "base_url", "api_key_env")} for r in rows]
+
+    @pytest.mark.asyncio
+    async def test_unreadable_keys_refuse_a_partial_change(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch
+    ):
+        rows = await self._two_keys_then_other_secret(models_http_app, monkeypatch)
+        before = in_memory_db.get_setting("fallback_keys")
+        # Removing one backup, or replacing one of two keys, is refused.
+        for change in ([rows[0]], [{**rows[0], "api_key": "sk-new-0123456789"}, rows[1]]):
+            response = await self._put_raw(models_http_app, {"fallbacks": change})
+            assert response.status_code == 400
+            assert "cannot be read" in response.text
+            assert in_memory_db.get_setting("fallback_keys") == before
+
+    @pytest.mark.asyncio
+    async def test_unreadable_keys_replace_all(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch
+    ):
+        rows = await self._two_keys_then_other_secret(models_http_app, monkeypatch)
+        replaced = [{**rows[0], "api_key": "sk-new-0123456789"}, {**rows[1], "clear_key": True}]
+        assert (await self._put_raw(models_http_app, {"fallbacks": replaced})).status_code == 200
+        fbs = llm_config_for("review", LLMConfig()).fallbacks
+        assert fbs[0].api_key.get_secret_value() == "sk-new-0123456789"
+        assert fbs[1].api_key is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [{"fallbacks": []}, {"fallbacks": None}])
+    async def test_unreadable_keys_dropped_with_all_backups(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch, payload
+    ):
+        await self._two_keys_then_other_secret(models_http_app, monkeypatch)
+        assert (await self._put_raw(models_http_app, payload)).status_code == 200
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    @pytest.mark.asyncio
+    async def test_non_json_or_invalid_body_is_refused_without_echo(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        import httpx
+
+        body = json.dumps({"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=models_http_app, raise_app_exceptions=False),
+            base_url="http://test.invalid",
+        ) as client:
+            plain = await client.put(
+                "/api/settings/models", content=body, headers={"content-type": "text/plain"}
+            )
+            broken = await client.put("/api/settings/models", content=body[:-3])
+            wrong = await client.put(
+                "/api/settings/models",
+                json={
+                    "indexing_model": 5,
+                    "review_model": "",
+                    "fallbacks": [{**self._TYPED, "api_key": self._KEY}],
+                },
+            )
+        for response in (plain, broken, wrong):
+            assert response.status_code in (400, 422)
+            assert self._KEY not in response.text
+        assert wrong.status_code == 422
+        assert wrong.json()["detail"][0]["loc"] == ["indexing_model"]
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    def test_dashboard_backups_connect_directly(self, in_memory_db):
+        from mira.dashboard.models_config import resolve_fallbacks
+        from mira.llm.fallback_chain import backup_llm_config
+
+        fbs, source = resolve_fallbacks(LLMConfig(), json.dumps([self._TYPED]), None)
+        assert source == "dashboard" and fbs[0].direct_connect is True
+        assert backup_llm_config(LLMConfig(), fbs[0]).direct_connect is True
+        assert "direct_connect" not in json.dumps(fbs[0].model_dump())
+        from_config, _ = resolve_fallbacks(LLMConfig(fallbacks=[self._TYPED]), "", None)
+        assert from_config[0].direct_connect is False
+
+    def test_undecodable_key_file_falls_to_the_next_secret(self, tmp_path, monkeypatch):
+        from mira.dashboard import models_config
+
+        monkeypatch.delenv("MIRA_SECRET_KEY")
+        pem = tmp_path / "bad.pem"
+        pem.write_bytes(bytes([0xFF, 0xFE, 0x00, 0x62]))
+        monkeypatch.setenv("MIRA_GITHUB_PRIVATE_KEY", f"@{pem}")
+        assert models_config._key_cipher() is None
+        monkeypatch.setenv("MIRA_WEBHOOK_SECRET", "hook-secret")
+        assert models_config._key_cipher() is not None
+
     def test_conditional_write_on_a_file_database(self, tmp_path, monkeypatch):
         monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
         db = AppDatabase(url="", admin_password="admin")
