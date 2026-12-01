@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     started_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     finished_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
+    updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    check_open INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_review_jobs_pr ON review_jobs (platform, owner, repo, pr_number);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
@@ -52,6 +53,9 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
 
 _PG_DDL = _SQLITE_DDL.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
 _ADD_SENDER = "ALTER TABLE review_jobs ADD COLUMN sender TEXT NOT NULL DEFAULT ''"
+# 1 = the job was closed while its Mira check could not be cancelled; startup
+# recovery tries again (see list_open_checks).
+_ADD_CHECK_OPEN = "ALTER TABLE review_jobs ADD COLUMN check_open INTEGER NOT NULL DEFAULT 0"
 
 
 class JobPersistError(Exception):
@@ -60,7 +64,8 @@ class JobPersistError(Exception):
 
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, "
-    "source, status, attempts, error_code, created_at, started_at, finished_at, sender"
+    "source, status, attempts, error_code, created_at, started_at, finished_at, sender, "
+    "updated_at"
 )
 
 
@@ -91,6 +96,7 @@ class ReviewJob:
         "started_at",
         "finished_at",
         "sender",
+        "updated_at",
     )
 
     def __init__(self, row: Any) -> None:
@@ -117,6 +123,8 @@ def _ensure(db: Any) -> None:
         if "sender" not in cols:
             # Tables created before the column existed.
             db._sqlite_conn.execute(_ADD_SENDER)
+        if "check_open" not in cols:
+            db._sqlite_conn.execute(_ADD_CHECK_OPEN)
         db._sqlite_conn.commit()
     else:
         with db._pg_cursor() as cur:
@@ -124,6 +132,7 @@ def _ensure(db: Any) -> None:
                 if stmt.strip():
                     cur.execute(stmt)
             cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
+            cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
         db._pg_commit()
     db._review_jobs_ready = True
 
@@ -158,23 +167,42 @@ def _run(db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False
     return rows
 
 
-def _insert(db: Any, params: tuple[Any, ...]) -> int:
+_SUPERSEDE_SQL = (
+    "UPDATE review_jobs SET status=?, finished_at=?, updated_at=? "
+    "WHERE id=? AND status IN ('queued','running')"
+)
+
+
+def _insert(db: Any, params: tuple[Any, ...], supersede: list[int] | None = None) -> int:
+    """Insert a job and mark ``supersede`` rows superseded, in one commit."""
     _ensure(db)
     cols = (
         "platform, owner, repo, pr_number, head_sha, installation_id, pr_title, source, "
         "status, attempts, created_at, updated_at, sender"
     )
+    now = params[9]
     if _is_sqlite(db):
-        cur = db._sqlite_conn.execute(
-            f"INSERT INTO review_jobs ({cols}) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)", params
-        )
-        db._sqlite_conn.commit()
+        conn = db._sqlite_conn
+        try:
+            cur = conn.execute(
+                f"INSERT INTO review_jobs ({cols}) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)", params
+            )
+            for old in supersede or ():
+                conn.execute(_SUPERSEDE_SQL, (SUPERSEDED, now, now, old))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         return int(cur.lastrowid or 0)
+    # The connections are autocommit: one statement keeps the insert and the
+    # supersession atomic.
     with db._pg_cursor() as cur:
         cur.execute(
-            f"INSERT INTO review_jobs ({cols}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s) "
-            "RETURNING id",
-            params,
+            "WITH sup AS (UPDATE review_jobs SET status=%s, finished_at=%s, updated_at=%s "
+            "WHERE id = ANY(%s) AND status IN ('queued','running')) "
+            f"INSERT INTO review_jobs ({cols}) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s) RETURNING id",
+            (SUPERSEDED, now, now, list(supersede or [])) + params,
         )
         row = cur.fetchone()
     db._pg_commit()
@@ -236,15 +264,19 @@ def record_job(
             if retarget and job.source != RETARGET_SOURCE:
                 replaced.append(job.id)
                 continue
+            # Touch updated_at: startup recovery leaves a row a live event
+            # reused since startup to that event's handler.
             if job.source == SWEEP_SOURCE and source != SWEEP_SOURCE:
                 _run(
                     db,
                     "UPDATE review_jobs SET source=?, sender=?, updated_at=? WHERE id=?",
                     (source, sender, now, job.id),
                 )
+            else:
+                _run(db, "UPDATE review_jobs SET updated_at=? WHERE id=?", (now, job.id))
             return job.id
-        # Insert first: if the write fails, nothing has been superseded.
-        job_id = _insert(
+        # One transaction: the new row and the rows it replaces commit together.
+        return _insert(
             db,
             (
                 platform,
@@ -260,15 +292,8 @@ def record_job(
                 now,
                 sender,
             ),
+            supersede=replaced,
         )
-        for old in replaced:
-            _run(
-                db,
-                "UPDATE review_jobs SET status=?, finished_at=?, updated_at=? "
-                "WHERE id=? AND status IN ('queued','running')",
-                (SUPERSEDED, now, now, old),
-            )
-        return job_id
     except Exception as exc:  # noqa: BLE001 - bookkeeping must never break a review
         logger.warning("review job record failed: %s", error_code(exc))
         if strict:
@@ -317,41 +342,89 @@ def set_status(db: Any, job_id: int, status: str, code: str = "") -> None:
     )
 
 
-def requeue(db: Any, job_id: int, source: str, started_before: float | None = None) -> bool:
-    """Put a still-active job back in the queue. False when another event
-    closed or superseded it in the meantime (the caller must not run it).
+# A row the dead process left: active, and not touched (reused, claimed,
+# re-sourced) by a live event since startup. Recovery only acts on these.
+_LEFT_BEFORE = "status IN ('queued','running') AND updated_at<=?"
 
-    ``started_before``: a ``running`` row is reset only when it was claimed
-    before that time (by the process that died). A row a live handler
-    claimed since is left to that handler.
+
+def requeue(db: Any, job_id: int, source: str, left_before: float | None = None) -> bool:
+    """Put a still-active job back in the queue. False when another event
+    closed, superseded or took it in the meantime (the caller must not run it).
+
+    ``left_before`` (startup time): only a row nothing touched since then is
+    requeued; a live event's handler owns any other. A retarget or sweep
+    source is kept as it is now in the row, not as the caller last read it.
     """
     now = time.time()
-    if started_before is None:
-        count = _update(
-            db,
-            "UPDATE review_jobs SET status=?, source=?, updated_at=? "
-            "WHERE id=? AND status IN ('queued','running')",
-            (QUEUED, source, now, job_id),
-        )
-    else:
-        count = _update(
-            db,
-            "UPDATE review_jobs SET status=?, source=?, updated_at=? "
-            "WHERE id=? AND (status='queued' OR (status='running' AND started_at<=?))",
-            (QUEUED, source, now, job_id, started_before),
-        )
+    where = f"id=? AND {_LEFT_BEFORE}" if left_before is not None else (
+        "id=? AND status IN ('queued','running')"
+    )
+    params: tuple[Any, ...] = (QUEUED, source, now, job_id)
+    if left_before is not None:
+        params += (left_before,)
+    count = _update(
+        db,
+        "UPDATE review_jobs SET status=?, "
+        "source=CASE WHEN source IN ('retarget','sweep') THEN source ELSE ? END, "
+        f"updated_at=? WHERE {where}",
+        params,
+    )
     return bool(count)
 
 
-def abandon_if_active(db: Any, job_id: int, code: str) -> None:
-    """Mark a job abandoned unless a handler already closed it."""
+def close_if_left(
+    db: Any,
+    job_id: int,
+    status: str,
+    code: str,
+    left_before: float,
+    *,
+    check_open: bool = False,
+) -> bool:
+    """Close a row the dead process left (see :func:`requeue`). True if it did.
+
+    ``check_open``: its Mira check could not be cancelled; startup recovery
+    retries that (:func:`list_open_checks`) without the row blocking the sweep.
+    """
     now = time.time()
-    _run(
-        db,
-        "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? "
-        "WHERE id=? AND status IN ('queued','running')",
-        (ABANDONED, code[:64], now, now, job_id),
+    return bool(
+        _update(
+            db,
+            "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=?, "
+            f"check_open=? WHERE id=? AND {_LEFT_BEFORE}",
+            (status, code[:64], now, now, 1 if check_open else 0, job_id, left_before),
+        )
     )
+
+
+def mark_check_open(db: Any, job_id: int, value: bool) -> None:
+    _run(db, "UPDATE review_jobs SET check_open=? WHERE id=?", (1 if value else 0, job_id))
+
+
+def list_open_checks(db: Any, platform: str = "github") -> list[ReviewJob]:
+    """Closed jobs whose Mira check may still be in progress."""
+    rows = _run(
+        db,
+        f"SELECT {_COLS} FROM review_jobs WHERE platform=? AND check_open=1 "
+        "AND status NOT IN ('queued','running') ORDER BY id",
+        (platform,),
+        fetch=True,
+    )
+    return [ReviewJob(r) for r in rows]
+
+
+def job_source(job_id: int | None) -> str:
+    """The stored source of a job, or ``""`` when unknown."""
+    if job_id is None:
+        return ""
+    try:
+        from mira.platforms.index_handlers import _get_app_db
+
+        job = get_job(_get_app_db(), job_id)
+        return job.source if job is not None else ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("review job read failed: %s", error_code(exc))
+        return ""
 
 
 def list_active(db: Any, platform: str = "github") -> list[ReviewJob]:
@@ -434,7 +507,8 @@ def purge_old(db: Any, max_age_seconds: float) -> None:
     try:
         _run(
             db,
-            "DELETE FROM review_jobs WHERE status NOT IN ('queued','running') AND updated_at < ?",
+            "DELETE FROM review_jobs WHERE status NOT IN ('queued','running') "
+            "AND check_open=0 AND updated_at < ?",
             (time.time() - max_age_seconds,),
         )
     except Exception as exc:  # noqa: BLE001

@@ -172,112 +172,114 @@ async def recover_interrupted_jobs(
     db: Any = None,
     handler: PayloadHandler | None = None,
 ) -> dict[str, int]:
-    """Resume or close the jobs a previous process left unfinished."""
+    """Resume or close the jobs a previous process left unfinished.
+
+    Recovery only acts on rows nothing touched since startup: a live webhook
+    that reused, claimed or took over a row owns it (``review_jobs.requeue``,
+    ``review_jobs.close_if_left``). A row whose check could not be cancelled
+    is closed with ``check_open`` set, so a later startup retries the check
+    while the sweep is free to retry the head.
+    """
     cfg = cfg or load_config().jobs
     db = db or _db()
     stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0}
     started = time.time()
-    if not cfg.resume_on_startup:
-        # Not resumed, but not left "active" either: that would block the
-        # sweep from ever retrying these heads. Their checks are closed
-        # first, since nothing will look at these rows again. A row whose
-        # check could not be closed stays active, so the next startup tries
-        # again rather than leaving the check in progress for ever.
-        try:
-            done_keys: dict[tuple[str, str, str], bool] = {}
-            for job in review_jobs.list_active(db):
-                if job.created_at > started:
-                    continue
-                key = (job.owner, job.repo, job.head_sha)
-                if key not in done_keys:
-                    try:
-                        provider = _provider(app_auth, job.installation_id)
-                        closed, complete = await _close_checks(provider, job, bot_name)
-                        stats["checks_closed"] += closed
-                    except Exception as exc:  # noqa: BLE001
-                        complete = False
-                        logger.warning(
-                            "Could not close checks of job %s: %s",
-                            job.id,
-                            review_jobs.error_code(exc),
-                        )
-                    done_keys[key] = complete
-                if done_keys[key]:
-                    review_jobs.abandon_if_active(db, job.id, "RESUME_OFF")
-                    stats["abandoned"] += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not close interrupted jobs: %s", review_jobs.error_code(exc))
-        return stats
+    await _retry_open_checks(app_auth, bot_name, db, stats)
     try:
         jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
         return stats
+
+    # Close every interrupted job's lingering checks first.
+    providers: dict[int, Any] = {}
+    check_done: dict[tuple[str, str, str], bool] = {}
+    for job in jobs:
+        key = (job.owner, job.repo, job.head_sha)
+        if key in check_done:
+            continue
+        try:
+            providers[job.id] = _provider(app_auth, job.installation_id)
+            closed, complete = await _close_checks(providers[job.id], job, bot_name)
+            stats["checks_closed"] += closed
+        except Exception as exc:  # noqa: BLE001
+            complete = False
+            logger.warning(
+                "Could not close checks of job %s: %s", job.id, review_jobs.error_code(exc)
+            )
+        check_done[key] = complete
+
+    def close(job: review_jobs.ReviewJob, status: str, code: str = "") -> None:
+        open_check = not check_done.get((job.owner, job.repo, job.head_sha), False)
+        with_suppress(
+            partial(review_jobs.close_if_left, check_open=open_check),
+            db,
+            job.id,
+            status,
+            code,
+            started,
+        )
+        if status == review_jobs.ABANDONED:
+            stats["abandoned"] += 1
+
+    if not cfg.resume_on_startup:
+        # Not resumed, but not left "active" either: that would block the
+        # sweep from ever retrying these heads.
+        for job in jobs:
+            close(job, review_jobs.ABANDONED, "RESUME_OFF")
+        return stats
+
     handler = handler or await _default_handler()
     try:
         names = mention_names(bot_name, await app_auth.get_bot_identity())
     except Exception:  # noqa: BLE001
         names = [bot_name]
     max_age = cfg.resume_max_age_hours * 3600
-    closed_shas: set[tuple[str, str, str]] = set()
-    to_resume: list[tuple[review_jobs.ReviewJob, Any]] = []
-
+    to_resume: list[review_jobs.ReviewJob] = []
     for job in jobs:
         try:
-            provider = _provider(app_auth, job.installation_id)
-            key = (job.owner, job.repo, job.head_sha)
-            if key not in closed_shas:
-                closed_shas.add(key)
-                stats["checks_closed"] += await close_stale_check_runs(provider, job, bot_name)
             if _already_reviewed(job, db):
-                review_jobs.set_status(db, job.id, review_jobs.DONE)
+                close(job, review_jobs.DONE)
             elif started - job.created_at > max_age:
-                review_jobs.set_status(db, job.id, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
-                stats["abandoned"] += 1
+                close(job, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
             else:
-                to_resume.append((job, provider))
+                to_resume.append(job)
         except Exception as exc:  # noqa: BLE001 - one bad job must not stop the rest
             logger.warning(
                 "Recovery of review job %s failed: %s", job.id, review_jobs.error_code(exc)
             )
-            with_suppress(
-                review_jobs.set_status, db, job.id, review_jobs.ABANDONED, "RECOVERY_ERROR"
-            )
-            stats["abandoned"] += 1
+            close(job, review_jobs.ABANDONED, "RECOVERY_ERROR")
 
-    for job, provider in to_resume:
+    for job in to_resume:
         handed_over = False
         try:
+            provider = providers.get(job.id) or _provider(app_auth, job.installation_id)
             # Read the PR and the policy now, not before the earlier resumed
             # reviews ran: a pause label, an ignore marker or a push may have
             # arrived while they did.
             ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
-            outcome = _resume_outcome(job, ref, db, load_config(), names, bot_name)
+            # The row as it is now: a webhook may have taken it over meanwhile.
+            current = review_jobs.get_job(db, job.id)
+            if current is None or current.updated_at > started:
+                continue  # a live event's handler owns it
+            outcome = _resume_outcome(current, ref, db, load_config(), names, bot_name)
             if outcome == review_jobs.DONE:
-                review_jobs.set_status(db, job.id, review_jobs.DONE)
+                close(current, review_jobs.DONE)
                 continue
             if outcome or ref is None:
-                review_jobs.set_status(
-                    db, job.id, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED"
-                )
-                stats["abandoned"] += 1
+                close(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
                 continue
-            retarget = job.source == review_jobs.RETARGET_SOURCE
-            # A sweep row stays a sweep row: it is not evidence that an event
-            # accepted this head (has_accepted_job_for_head).
-            keep = retarget or job.source == review_jobs.SWEEP_SOURCE
-            source = job.source if keep else "resume"
-            # Only a row the dead process left: a live webhook may have
-            # claimed it since startup, and then that handler owns it.
-            if not review_jobs.requeue(db, job.id, source, started_before=started):
+            if not review_jobs.requeue(db, job.id, "resume", left_before=started):
                 continue
+            requeued = review_jobs.get_job(db, job.id) or current
+            retarget = requeued.source == review_jobs.RETARGET_SOURCE
             payload = build_payload(
                 ref,
                 job.owner,
                 job.repo,
                 job.installation_id,
                 _visibility(ref, db, job.owner, job.repo),
-                sender=job.sender,
+                sender=requeued.sender,
             )
             logger.info("Resuming interrupted review %s/%s#%s", job.owner, job.repo, job.pr_number)
             handed_over = True
@@ -292,10 +294,32 @@ async def recover_interrupted_jobs(
             )
             if not handed_over:
                 # Left active, the row would block the sweep for this head.
-                with_suppress(review_jobs.abandon_if_active, db, job.id, "RECOVERY_ERROR")
-                stats["abandoned"] += 1
+                close(job, review_jobs.ABANDONED, "RECOVERY_ERROR")
     logger.info("Review job recovery: %s", stats)
     return stats
+
+
+async def _retry_open_checks(
+    app_auth: Any, bot_name: str, db: Any, stats: dict[str, int]
+) -> None:
+    """Retry cancelling the checks of jobs closed while GitHub was unreachable."""
+    try:
+        jobs = review_jobs.list_open_checks(db)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not list open checks: %s", review_jobs.error_code(exc))
+        return
+    for job in jobs:
+        try:
+            closed, complete = await _close_checks(
+                _provider(app_auth, job.installation_id), job, bot_name
+            )
+            stats["checks_closed"] += closed
+            if complete:
+                review_jobs.mark_check_open(db, job.id, False)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not close checks of job %s: %s", job.id, review_jobs.error_code(exc)
+            )
 
 
 def _already_reviewed(job: review_jobs.ReviewJob, db: Any) -> bool:

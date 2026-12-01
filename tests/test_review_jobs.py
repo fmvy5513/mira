@@ -359,9 +359,9 @@ class TestRecovery:
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
         real_requeue = review_jobs.requeue
 
-        def closing_requeue(d, job_id, source, started_before=None):
+        def closing_requeue(d, job_id, source, left_before=None):
             review_jobs.set_status(d, job_id, review_jobs.SUPERSEDED)
-            return real_requeue(d, job_id, source, started_before)
+            return real_requeue(d, job_id, source, left_before)
 
         monkeypatch.setattr(review_jobs, "requeue", closing_requeue)
         handler = AsyncMock()
@@ -776,9 +776,9 @@ class TestReviewRound3:
         jid = _job(db)
         startup = time.time() - 60
         review_jobs.mark_running(db, jid)  # a live handler claimed it now
-        assert not review_jobs.requeue(db, jid, "resume", started_before=startup)
+        assert not review_jobs.requeue(db, jid, "resume", left_before=startup)
         assert _status(db, jid) == "running"
-        assert review_jobs.requeue(db, jid, "resume", started_before=time.time() + 1)
+        assert review_jobs.requeue(db, jid, "resume", left_before=time.time() + 1)
 
     async def test_resumed_sweep_row_stays_a_sweep_row(self, db, app_auth, monkeypatch):
         jid = _job(db, source=review_jobs.SWEEP_SOURCE)
@@ -810,7 +810,7 @@ class TestReviewRound3:
         job = review_jobs.get_job(db, jid)
         assert (job.status, job.error_code) == ("abandoned", "RECOVERY_ERROR")
 
-    async def test_resume_off_keeps_a_row_whose_check_stayed_open(
+    async def test_a_check_that_stayed_open_is_retried_without_blocking_the_sweep(
         self, db, app_auth, monkeypatch
     ):
         jid = _job(db)
@@ -823,9 +823,80 @@ class TestReviewRound3:
         await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
         )
-        # Still active: the next startup tries to close the check again.
-        assert _status(db, jid) == "queued"
+        # Closed, so the sweep may retry the head; the check is remembered.
+        assert _status(db, jid) == "abandoned"
+        assert not review_jobs.has_active_job(db, "o", "r", 1, "a" * 40)
+        assert [j.id for j in review_jobs.list_open_checks(db)] == [jid]
+        # The next startup cancels it and forgets it.
+        provider = FakeProvider()
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        assert stats["checks_closed"] == 1
+        assert review_jobs.list_open_checks(db) == []
 
     def test_unknown_sender_stays_unknown_in_the_payload(self):
         payload = runner.build_payload(_ref(author="dev"), "o", "r", 7, False)
         assert payload["sender"]["login"] == ""
+
+
+class TestReviewRound4:
+    async def test_webhook_takeover_during_lookup_is_not_undone(self, db, app_auth, monkeypatch):
+        jid = _job(db, source=review_jobs.SWEEP_SOURCE)
+
+        class Lookup(FakeProvider):
+            async def get_open_pr(self, owner, repo, number):
+                # A webhook reuses the row while recovery waits for GitHub.
+                time.sleep(0.01)
+                _job(db, source="webhook", sender="boss")
+                return _ref()
+
+        monkeypatch.setattr(runner, "_provider", lambda *_: Lookup())
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()  # the webhook's handler owns it
+        job = review_jobs.get_job(db, jid)
+        assert (job.source, job.sender, job.status) == ("webhook", "boss", "queued")
+        assert review_jobs.has_accepted_job_for_head(db, "o", "r", 1, "a" * 40)
+
+    async def test_failed_lookup_does_not_retire_a_live_claim(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+
+        class Lookup(FakeProvider):
+            async def get_open_pr(self, owner, repo, number):
+                time.sleep(0.01)
+                review_jobs.claim_job(db, jid)  # a redelivery's handler claims it
+                raise RuntimeError("github down")
+
+        monkeypatch.setattr(runner, "_provider", lambda *_: Lookup())
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        assert _status(db, jid) == "running"
+
+    def test_insert_and_supersede_commit_together(self, db, monkeypatch):
+        old = _job(db)
+        real = db._sqlite_conn
+
+        class FailOnSupersede:
+            def __init__(self):
+                self.n = 0
+
+            def execute(self, sql, *a):
+                if sql.startswith("UPDATE review_jobs SET status=?, finished_at"):
+                    raise RuntimeError("connection dropped")
+                return real.execute(sql, *a)
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+        monkeypatch.setattr(db, "_sqlite_conn", FailOnSupersede())
+        with pytest.raises(review_jobs.JobPersistError):
+            _job(db, source=review_jobs.RETARGET_SOURCE, strict=True)
+        monkeypatch.setattr(db, "_sqlite_conn", real)
+        assert _status(db, old) == "queued"
+        rows = real.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0]
+        assert rows == 1

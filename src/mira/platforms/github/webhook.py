@@ -3,6 +3,7 @@ handlers (PRs, comments, installations, push indexing)."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -17,6 +18,7 @@ from typing import Any, Protocol
 from mira import review_jobs
 from mira.config import load_config
 from mira.core.review_retry import RetryAttempt, RetryPolicy, RetryState, run_with_retry
+from mira.core.review_status import tracker as review_tracker
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
 from mira.models import PRInfo
@@ -647,6 +649,11 @@ async def dispatch_github_event(
     return "ignored"
 
 
+# How long a review job waits for another review to release the PR's slot.
+_SLOT_WAIT_SECONDS = 1800.0
+_SLOT_POLL_SECONDS = 15.0
+
+
 async def handle_pull_request(
     payload: dict[str, Any],
     app_auth: GitHubAppAuth,
@@ -675,6 +682,10 @@ async def handle_pull_request(
         logger.info("Review job %s closed before it started; skipped", job_id)
         return
     owned = claim == review_jobs.CLAIMED
+    if not full_diff and review_jobs.job_source(job_id) == review_jobs.RETARGET_SOURCE:
+        # A plain delivery for a head whose retarget is queued: the job it
+        # shares is a full review against the new base.
+        full_diff = True
     try:
         pr = payload["pull_request"]
         owner = payload["repository"]["owner"]["login"]
@@ -770,13 +781,32 @@ async def handle_pull_request(
                 summary="The PR was closed, changed or is no longer eligible for automatic review.",
             )
 
-        result = await run_with_retry(
-            _attempt,
-            policy=RetryPolicy.from_config(load_config().review),
-            still_current=_still_current,
-            label=pr_url,
-            on_abandon=_abandon,
-        )
+        async def _run() -> Any:
+            return await run_with_retry(
+                _attempt,
+                policy=RetryPolicy.from_config(load_config().review),
+                still_current=_still_current,
+                label=pr_url,
+                on_abandon=_abandon,
+            )
+
+        result = await _run()
+        # Another review holds the PR's slot (a delayed delivery for an older
+        # head, or the plain review a retarget replaced). This job's head is
+        # still due: wait for the slot instead of closing the job unreviewed.
+        waited = 0.0
+        while (
+            owned
+            and result is None
+            and review_tracker.is_reviewing(repo_full, number)
+            and waited < _SLOT_WAIT_SECONDS
+        ):
+            while review_tracker.is_reviewing(repo_full, number) and waited < _SLOT_WAIT_SECONDS:
+                await asyncio.sleep(_SLOT_POLL_SECONDS)
+                waited += _SLOT_POLL_SECONDS
+            if review_tracker.is_reviewing(repo_full, number) or not await _still_current():
+                break
+            result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
         if owned:
