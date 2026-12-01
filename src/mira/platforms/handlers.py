@@ -110,6 +110,7 @@ async def run_pr_review(
     pr_title: str = "",
     retry: RetryAttempt | None = None,
     expected_head_sha: str = "",
+    full_diff: bool = False,
 ) -> ReviewResult | None:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -120,6 +121,9 @@ async def run_pr_review(
     ``retry`` is set by the automatic retry loop: it lets the engine word the
     check run ("retrying, attempt 2 of 3") and, after a partly failed review,
     resumes only the failed paths exactly like ``review-rest``.
+
+    ``full_diff`` skips the round-2 narrowing to the commits since the last
+    reviewed head (used when the PR's base branch changed).
 
     Returns the review result, or ``None`` when another review already holds
     the PR's slot.
@@ -149,6 +153,8 @@ async def run_pr_review(
             security_llm=security_llm,
         )
         engine.expected_head_sha = expected_head_sha
+        if full_diff:
+            engine._force_full_diff = True  # type: ignore[attr-defined]
         if retry is not None:
             engine.retry_info = retry
             if retry.resume_paths:

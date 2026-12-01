@@ -330,8 +330,17 @@ def purge_old(db: Any, max_age_seconds: float) -> None:
 # ── webhook-payload helpers (the only calls handle_pull_request makes) ──
 
 
-def begin_from_payload(payload: dict[str, Any]) -> int | None:
-    """Record + mark running the job for a ``pull_request`` webhook payload."""
+# A job for a PR whose base branch changed: its review covers the whole diff
+# against the new base, even though the head may already be reviewed.
+RETARGET_SOURCE = "retarget"
+
+
+def begin_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> int | None:
+    """Record + mark running the job for a ``pull_request`` webhook payload.
+
+    ``full_diff`` marks the job as a retarget review, so a restart resumes it
+    as a full review instead of treating the unchanged head as reviewed.
+    """
     try:
         pr = payload.get("pull_request") or {}
         head_sha = (pr.get("head") or {}).get("sha") or ""
@@ -349,8 +358,15 @@ def begin_from_payload(payload: dict[str, Any]) -> int | None:
             head_sha=head_sha,
             installation_id=int((payload.get("installation") or {}).get("id") or 0),
             pr_title=pr.get("title") or "",
-            source="webhook",
+            source=RETARGET_SOURCE if full_diff else "webhook",
         )
+        if full_diff and job_id is not None:
+            # An active job reused for this head keeps its old source: mark it.
+            _run(
+                db,
+                "UPDATE review_jobs SET source=? WHERE id=?",
+                (RETARGET_SOURCE, job_id),
+            )
         mark_running(db, job_id)
         return job_id
     except Exception as exc:  # noqa: BLE001

@@ -218,6 +218,39 @@ class TestRecovery:
         handler.assert_not_awaited()
         assert _status(db, jid) == "done"
 
+    async def test_retarget_job_resumes_as_full_review_on_reviewed_head(
+        self, db, app_auth, monkeypatch
+    ):
+        # A PR moved to a new base keeps its head: that head is "already
+        # reviewed" against the old base, yet the new-base diff is not.
+        jid = _job(db, source=review_jobs.RETARGET_SOURCE)
+        db.set_last_reviewed_sha("o", "r", 1, "a" * 40)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+
+        assert stats["resumed"] == 1
+        assert handler.await_args.kwargs == {"full_diff": True}
+        job = review_jobs.get_job(db, jid)
+        assert job is not None and job.source == review_jobs.RETARGET_SOURCE
+
+    async def test_retarget_payload_marks_a_reused_active_job(self, db, monkeypatch):
+        jid = _job(db)
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        payload = {
+            "installation": {"id": 7},
+            "repository": {"owner": {"login": "o"}, "name": "r"},
+            "pull_request": {"number": 1, "title": "t", "head": {"sha": "a" * 40}},
+        }
+        assert review_jobs.begin_from_payload(payload, full_diff=True) == jid
+        job = review_jobs.get_job(db, jid)
+        assert job is not None and job.source == review_jobs.RETARGET_SOURCE
+        assert job.status == "running"
+
     async def test_off_switch(self, db, app_auth, monkeypatch):
         _job(db)
         provider = FakeProvider(open_pr=_ref())

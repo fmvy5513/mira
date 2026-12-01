@@ -169,7 +169,13 @@ async def recover_interrupted_jobs(
             ref: OpenPRRef | None = None
             if resumable:
                 ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
-            already = db.get_last_reviewed_sha(job.owner, job.repo, job.pr_number) == job.head_sha
+            # A retarget review is due although this head was already reviewed
+            # against the old base.
+            retarget = job.source == review_jobs.RETARGET_SOURCE
+            already = (
+                not retarget
+                and db.get_last_reviewed_sha(job.owner, job.repo, job.pr_number) == job.head_sha
+            )
             if ref is None or ref.head_sha != job.head_sha or already:
                 code = "NOT_RESUMED_STALE" if not resumable else "NOT_RESUMED_PR_CHANGED"
                 if already:
@@ -190,7 +196,8 @@ async def recover_interrupted_jobs(
 
     for job, ref, _provider_unused in to_resume:
         try:
-            review_jobs.requeue(db, job.id, "resume")
+            retarget = job.source == review_jobs.RETARGET_SOURCE
+            review_jobs.requeue(db, job.id, review_jobs.RETARGET_SOURCE if retarget else "resume")
             payload = build_payload(
                 ref,
                 job.owner,
@@ -199,7 +206,10 @@ async def recover_interrupted_jobs(
                 _private_flag(db, job.owner, job.repo),
             )
             logger.info("Resuming interrupted review %s/%s#%s", job.owner, job.repo, job.pr_number)
-            await handler(payload, app_auth, bot_name)
+            if retarget:
+                await handler(payload, app_auth, bot_name, full_diff=True)  # type: ignore[call-arg]
+            else:
+                await handler(payload, app_auth, bot_name)
             stats["resumed"] += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning(
