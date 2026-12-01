@@ -607,6 +607,10 @@ def test_fenced_json_repair_cases_stay_inside_the_fence():
     )
     files = _parse_summarize_response(multi)
     assert files[0]["summary"] == "Uses ```x``` and " + bs + "App."
+    # Prose with a quote after the closing fence does not reopen the block.
+    quoted = "```json " + body + '``` Note: "summary" is short.'
+    assert strip_code_fences(quoted) == body
+    assert _parse_summarize_response(quoted)[0]["summary"] == "Uses " + bs + "App."
     # Deep nesting does not crash the fence scan.
     deep = "```json" + nl + "[" * 100000 + nl + "```"
     assert strip_code_fences(deep) == "[" * 100000

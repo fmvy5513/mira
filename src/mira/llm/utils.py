@@ -192,10 +192,11 @@ def _fenced_body(text: str, start: int) -> str | None:
 
 
 def _last_fence_outside_strings(line: str) -> int:
-    """Index of the last fence on ``line`` that is not inside a JSON string,
-    or -1. A string still open at the line end continues on the next line,
-    so no fence on this line closes the block then."""
-    last = -1
+    """Index of the first fence on ``line`` that is not inside a JSON string,
+    or -1. That fence closes the block, so text after it (prose that may
+    quote something) is never read as JSON. A string still open before any
+    such fence continues on the next line, so no fence on this line closes
+    the block then."""
     in_string = False
     i = 0
     while i < len(line):
@@ -209,11 +210,9 @@ def _last_fence_outside_strings(line: str) -> int:
         elif c == '"':
             in_string = True
         elif line.startswith("```", i):
-            last = i
-            i += 3
-            continue
+            return i
         i += 1
-    return -1 if in_string else last
+    return -1
 
 
 def _json_starts(text: str, start: int, end: int) -> list[int]:
