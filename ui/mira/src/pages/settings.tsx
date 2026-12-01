@@ -25,12 +25,7 @@ import {
 import { useParams } from "react-router"
 
 import { api } from "@/lib/api"
-import {
-  type BackupRow,
-  backupPayload,
-  usesServerVariable,
-  withSavedUrl,
-} from "@/lib/backup-rows"
+import { type BackupRow, backupPayload, withSavedUrl } from "@/lib/backup-rows"
 import type {
   ApprovedEndpoint,
   FallbackModel,
@@ -811,15 +806,7 @@ export function SettingsPage() {
               }
               testKey={probeToken ?? ""}
               onTest={(i) => api.testFallback(i, probeToken ?? "")}
-              onListModels={(row) =>
-                api.listFallbackModels({
-                  api_style: row.api_style,
-                  base_url: row.base_url,
-                  api_key: usesServerVariable(row) ? "" : (row.api_key ?? ""),
-                  api_key_env: usesServerVariable(row) ? row.api_key_env : "",
-                  use_saved_key: !row.clear_key,
-                })
-              }
+              onListModels={(req) => api.listFallbackModels(req)}
             />
             {!modelsLoaded && !modelsError && (
               <p role="status" className="text-sm text-muted-foreground">

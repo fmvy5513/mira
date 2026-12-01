@@ -17,9 +17,11 @@ provider's error text.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -28,6 +30,8 @@ from mira.exceptions import NonRetriableLLMError
 
 LIST_TIMEOUT_SECONDS = 15
 MAX_MODELS = 500
+# A model list is a few hundred KB at most; more is not a model list.
+MAX_LIST_BYTES = 4_000_000
 ANTHROPIC_VERSION = "2023-06-01"
 
 # Where the list differs from "Test connection": the page then asks for the
@@ -38,6 +42,7 @@ _LIST_MESSAGES = {
     "not_found": "This endpoint has no model list. Type the model name.",
     "no_models": "The endpoint listed no models. Type the model name.",
     "failed": "Mira could not read the model list.",
+    "too_large": "The model list is too large to read. Type the model name.",
 }
 
 
@@ -53,15 +58,17 @@ class ModelList:
 
 
 def models_url(api_style: str, base_url: str) -> str:
-    """``GET`` address of the model list for this endpoint."""
+    """``GET`` address of the model list for this endpoint.
+
+    Always INSIDE the base URL: the key was given for that base URL (and a
+    server variable approved for it), so nothing is stripped from it. An
+    Anthropic base without ``/v1`` gets ``/v1/models``; any other base gets
+    ``/models``.
+    """
     base = base_url.strip().rstrip("/")
-    if api_style == "anthropic":
-        if base.endswith("/messages"):
-            base = base[: -len("/messages")]
-        return f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
-    for suffix in ("/chat/completions", "/responses"):
-        if base.endswith(suffix):
-            base = base[: -len(suffix)]
+    path = urlsplit(base).path.rstrip("/")
+    if api_style == "anthropic" and not path.endswith("/v1"):
+        return f"{base}/v1/models"
     return f"{base}/models"
 
 
@@ -77,6 +84,35 @@ def model_ids(payload: object) -> list[str]:
     }
     # Only ids a model field accepts (FallbackModelConfig: 1-200 characters).
     return sorted((i for i in ids if len(i) <= 200), key=str.lower)[:MAX_MODELS]
+
+
+async def _read_bounded(
+    client: httpx.AsyncClient, url: str, headers: dict, params: dict | None
+) -> tuple[int, bytes | None]:
+    """Status and body, reading at most MAX_LIST_BYTES (None: more than that)."""
+    async with client.stream("GET", url, headers=headers, params=params) as resp:
+        limit = 4000 if resp.status_code >= 400 else MAX_LIST_BYTES
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in resp.aiter_bytes():
+            size += len(chunk)
+            if size > limit:
+                if resp.status_code >= 400:
+                    chunks.append(chunk)
+                    break
+                return resp.status_code, None
+            chunks.append(chunk)
+        return resp.status_code, b"".join(chunks)
+
+
+def _safe_detail(detail: str | None, key: str) -> str | None:
+    """Drop a detail that repeats any part of the key that was sent."""
+    if not detail or not key:
+        return detail
+    value = detail.split(": ", 1)[-1]
+    if key in detail or (len(value) >= 8 and value in key):
+        return None
+    return detail
 
 
 async def list_models(api_style: str, base_url: str, key: str, *, direct: bool = True) -> ModelList:
@@ -107,19 +143,23 @@ async def list_models(api_style: str, base_url: str, key: str, *, direct: bool =
             httpx.AsyncClient(timeout=LIST_TIMEOUT_SECONDS, follow_redirects=False),
             direct=direct,
         ) as client:
-            resp = await asyncio.wait_for(
-                client.get(url, headers=headers, params=params),
+            status, raw = await asyncio.wait_for(
+                _read_bounded(client, url, headers, params),
                 timeout=LIST_TIMEOUT_SECONDS + 5,
             )
-        if resp.status_code >= 400:
-            raise NonRetriableLLMError("api_error", status=resp.status_code, body=resp.text[:4000])
+        if raw is None:
+            return done("too_large", http_status=status)
+        if status >= 400:
+            raise NonRetriableLLMError(
+                "api_error", status=status, body=raw[:4000].decode("utf-8", "replace")
+            )
         try:
-            ids = model_ids(resp.json())
-        except ValueError:
+            ids = model_ids(json.loads(raw))
+        except (ValueError, RecursionError):
             ids = []
     except Exception as exc:
         result, status = classify(exc)
-        return done(result, http_status=status, detail=api_detail(exc))
+        return done(result, http_status=status, detail=_safe_detail(api_detail(exc), key))
     if not ids:
         return done("no_models")
     return done("ok", models=ids)
@@ -166,8 +206,13 @@ def resolve_list_key(
             return "Enter a base URL that starts with https:// or http://."
         if not fallback_approved(row, approved_fallback_endpoints()):
             return "This server variable is not approved for this base URL."
+        key = os.environ.get(api_key_env, "")
+        if not key.strip():
+            # As "Test connection" (key_missing): never list anonymously for
+            # a backup that cannot run.
+            return f"The server variable {api_key_env} is not set."
         # A deployment-approved endpoint: the proxy rules of mira.yaml apply.
-        return os.environ.get(api_key_env, ""), False
+        return key, False
     if not dashboard_endpoint_allowed(base_url):
         return "This base URL is not allowed (a link-local or cloud metadata address)."
     key = typed_key or (saved_keys.get(url, "") if use_saved_key else "")

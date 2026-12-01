@@ -22,11 +22,17 @@ class TestModelsUrl:
         [
             ("chat", "https://api.openai.com/v1", "https://api.openai.com/v1/models"),
             ("chat", "https://api.openai.com/v1/", "https://api.openai.com/v1/models"),
-            ("chat", "https://x.test/v1/chat/completions", "https://x.test/v1/models"),
-            ("responses", "https://x.test/v1/responses", "https://x.test/v1/models"),
+            # Never outside the base URL: nothing is stripped from it.
+            (
+                "chat",
+                "https://x.test/v1/chat/completions",
+                "https://x.test/v1/chat/completions/models",
+            ),
+            ("responses", "https://responses", "https://responses/models"),
             ("anthropic", "https://api.anthropic.com", "https://api.anthropic.com/v1/models"),
             ("anthropic", "https://api.anthropic.com/v1", "https://api.anthropic.com/v1/models"),
-            ("anthropic", "https://p.test/v1/messages", "https://p.test/v1/models"),
+            ("anthropic", "https://p.test/v1/messages", "https://p.test/v1/messages/v1/models"),
+            ("anthropic", "https://v1", "https://v1/v1/models"),
         ],
     )
     def test_address(self, style, base, url):
@@ -83,6 +89,18 @@ class TestResolveKey:
         monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS", raising=False)
         monkeypatch.setenv("SOME_KEY", "secret")
         assert isinstance(self._go(api_key_env="SOME_KEY"), str)
+
+    def test_unset_server_variable_refused(self, monkeypatch):
+        monkeypatch.setenv(
+            "MIRA_FALLBACK_ENDPOINTS", "https://api.anthropic.com=MIRA_FALLBACK_1_KEY"
+        )
+        monkeypatch.delenv("MIRA_FALLBACK_1_KEY", raising=False)
+        result = self._go(
+            api_style="anthropic",
+            base_url="https://api.anthropic.com",
+            api_key_env="MIRA_FALLBACK_1_KEY",
+        )
+        assert isinstance(result, str) and "not set" in result
 
     def test_approved_server_variable(self, monkeypatch):
         monkeypatch.setenv(
@@ -164,6 +182,23 @@ class TestListModels:
         assert missing.result == "not_found" and "Type the model name" in missing.message
 
     @pytest.mark.asyncio
+    async def test_key_in_a_detail_field_is_dropped(self, monkeypatch):
+        _mock(
+            monkeypatch,
+            lambda r: httpx.Response(400, json={"error": {"code": "abcdefghijkl"}}),
+        )
+        result = await list_models("chat", "https://x.test/v1", "abcdefghijkl")
+        assert result.detail is None
+        assert "abcdefghijkl" not in repr(result)
+
+    @pytest.mark.asyncio
+    async def test_oversized_list_is_not_buffered(self, monkeypatch):
+        monkeypatch.setattr("mira.dashboard.backup_models_list.MAX_LIST_BYTES", 100)
+        _mock(monkeypatch, lambda r: httpx.Response(200, content=b"x" * 1000))
+        result = await list_models("chat", "https://x.test/v1", "")
+        assert result.result == "too_large" and not result.ok
+
+    @pytest.mark.asyncio
     async def test_empty_list(self, monkeypatch):
         _mock(monkeypatch, lambda r: httpx.Response(200, json={"data": []}))
         assert (await list_models("chat", "https://x.test/v1", "")).result == "no_models"
@@ -193,6 +228,26 @@ class TestEndpoint:
             (_TYPED["base_url"], _KEY, True),
             ("https://evil.example.com/v1", "", True),
         ]
+
+    @pytest.mark.asyncio
+    async def test_anthropic_style_accepted(self, app, monkeypatch):  # noqa: F811
+        async def fake(style, url, key, *, direct=True):
+            from mira.dashboard.backup_models_list import ModelList
+
+            return ModelList(ok=True, result="ok", message="", latency_ms=1, models=[style])
+
+        monkeypatch.setattr("mira.dashboard.backup_models_list.list_models", fake)
+        body = {"api_style": "anthropic", "base_url": "https://api.anthropic.com"}
+        response = await _call(app, "post", _PATH, body)
+        assert response.status_code == 200 and response.json()["models"] == ["anthropic"]
+
+    @pytest.mark.asyncio
+    async def test_rejected_key_is_not_echoed(self, app):  # noqa: F811
+        marker = "MARKER" + "x" * 1200
+        body = {"api_style": "chat", "base_url": "https://a.test", "api_key": marker}
+        response = await _call(app, "post", _PATH, body)
+        assert response.status_code == 422
+        assert "MARKER" not in response.text
 
     @pytest.mark.asyncio
     async def test_bad_input_and_admin_only(self, app):  # noqa: F811

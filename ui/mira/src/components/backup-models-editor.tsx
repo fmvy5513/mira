@@ -13,6 +13,9 @@ import {
   type BackupRow,
   endpointKey,
   hasSavedKey,
+  listIdentity,
+  type ListModelsRequest,
+  listRequest,
   usesServerVariable,
 } from "@/lib/backup-rows"
 import { describeApiError } from "@/lib/api/http"
@@ -85,16 +88,16 @@ type Props = {
   testKey: string
   onTest: (index: number) => Promise<BackupTestResult>
   // Ask the endpoint which models it offers, with the key on the page.
-  onListModels: (row: BackupRow) => Promise<BackupModelList>
+  onListModels: (req: ListModelsRequest) => Promise<BackupModelList>
 }
 
 type ListState =
   { busy: true } | { busy: false; models: string[]; text: string; ok: boolean }
 
-// A list belongs to the endpoint it was read from: a new base URL or API
-// style needs a new list.
-const listKey = (i: number, r: BackupRow) =>
-  `${i}|${r.api_style}|${r.base_url.trim()}`
+// A list belongs to the row, endpoint and key it was read with: a new base
+// URL, API style or key needs a new list.
+const listKey = (i: number, rows: BackupRow[]) =>
+  `${i}|${listIdentity(listRequest(rows, i))}`
 
 type TestState = { busy: true } | { busy: false; ok: boolean; text: string }
 
@@ -126,12 +129,12 @@ export function BackupModelsEditor({
   const [lists, setLists] = useState<Record<string, ListState>>({})
   // Rows whose model is typed although a list was read ("Type the name").
   const [typing, setTyping] = useState<Record<string, boolean>>({})
-  const runList = async (i: number, row: BackupRow) => {
-    const id = listKey(i, row)
+  const runList = async (i: number) => {
+    const id = listKey(i, rows)
     setLists((l) => ({ ...l, [id]: { busy: true } }))
     let next: ListState
     try {
-      const r = await onListModels(row)
+      const r = await onListModels(listRequest(rows, i))
       const status = r.http_status
         ? ` (HTTP ${r.http_status}${r.detail ? `, ${r.detail}` : ""})`
         : ""
@@ -245,7 +248,7 @@ export function BackupModelsEditor({
         const envMode = usesServerVariable(f)
         const recovery = editable ? recoveryOf(f) : null
         const test = testState(i)
-        const lkey = listKey(i, f)
+        const lkey = listKey(i, rows)
         const list = editable ? lists[lkey] : undefined
         const picker =
           list && !list.busy && list.ok && !typing[lkey] ? list.models : null
@@ -332,7 +335,7 @@ export function BackupModelsEditor({
                   size="sm"
                   variant="outline"
                   disabled={!f.base_url.trim() || list?.busy === true}
-                  onClick={() => runList(i, f)}
+                  onClick={() => runList(i)}
                 >
                   {list?.busy
                     ? "Reading…"

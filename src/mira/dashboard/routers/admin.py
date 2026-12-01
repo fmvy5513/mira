@@ -655,22 +655,35 @@ class BackupListModelsRequest(BaseModel):
 
 
 @router.post("/api/settings/models/list-fallback-models")
-async def list_fallback_models(body: BackupListModelsRequest, request: Request) -> dict:
+async def list_fallback_models(request: Request) -> dict:
     """The model ids one backup endpoint offers, for the model dropdown.
 
     A typed key goes only to the typed base URL; a saved key only to the base
     URL it was saved for. The answer is model ids and a result code, never
     the provider's text.
     """
+    from pydantic import ValidationError
+
+    from mira.config import FALLBACK_API_STYLES
     from mira.dashboard.backup_models_list import list_models, resolve_list_key
-    from mira.dashboard.models_config import (
-        API_STYLE_VALUES,
-        FALLBACK_KEYS_SETTING,
-        read_fallback_keys,
-    )
+    from mira.dashboard.models_config import FALLBACK_KEYS_SETTING, read_fallback_keys
 
     _require_admin(request)
-    if body.api_style not in API_STYLE_VALUES:
+    try:
+        body = BackupListModelsRequest.model_validate(json.loads(await request.body()))
+    except ValueError as exc:
+        # Never FastAPI's default 422: it echoes the rejected input, and that
+        # input can be an API key. ValidationError is a ValueError.
+        detail = (
+            [
+                {"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]}
+                for e in exc.errors(include_input=False, include_url=False, include_context=False)
+            ]
+            if isinstance(exc, ValidationError)
+            else "Send the request as JSON."
+        )
+        raise HTTPException(status_code=422, detail=detail) from None
+    if body.api_style not in FALLBACK_API_STYLES:
         raise HTTPException(status_code=400, detail="Choose an API style.")
     typed = body.api_key.strip()
     if typed and not _usable_api_key(typed):

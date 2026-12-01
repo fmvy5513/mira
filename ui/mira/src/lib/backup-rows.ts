@@ -107,3 +107,61 @@ export function backupPayload(
   }
   return { rows: payload }
 }
+
+/** What "List models" sends for one row. */
+export type ListModelsRequest = {
+  api_style: string
+  base_url: string
+  api_key: string
+  api_key_env: string
+  use_saved_key: boolean
+}
+
+/**
+ * The "List models" request for row `i`, with the key the row would use
+ * after a save: a save applies a typed key, or a key removal, to every
+ * backup with the same base URL, so the list does too.
+ */
+export function listRequest(rows: BackupRow[], i: number): ListModelsRequest {
+  const row = rows[i]
+  const base = { api_style: row.api_style, base_url: row.base_url }
+  if (usesServerVariable(row)) {
+    return {
+      ...base,
+      api_key: "",
+      api_key_env: row.api_key_env,
+      use_saved_key: false,
+    }
+  }
+  const same = rows.filter(
+    (r) =>
+      !usesServerVariable(r) &&
+      endpointKey(r.base_url) === endpointKey(row.base_url)
+  )
+  const typed =
+    (row.api_key ?? "").trim() ||
+    (same.find((r) => (r.api_key ?? "").trim())?.api_key ?? "").trim()
+  return {
+    ...base,
+    api_key: typed,
+    api_key_env: "",
+    use_saved_key: !same.some((r) => r.clear_key),
+  }
+}
+
+/**
+ * Identifies the endpoint AND the credential a model list was read with: a
+ * new key, key source or removal gives a new identity, so a list read with
+ * another key is never shown (or published by a late answer).
+ */
+export function listIdentity(req: ListModelsRequest): string {
+  let h = 0
+  for (const c of req.api_key) h = (Math.imul(h, 31) + c.charCodeAt(0)) | 0
+  return [
+    req.api_style,
+    endpointKey(req.base_url),
+    req.api_key_env.trim(),
+    req.use_saved_key ? "saved" : "nosaved",
+    req.api_key ? `k${req.api_key.length}:${h}` : "nokey",
+  ].join("|")
+}
