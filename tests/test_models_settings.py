@@ -242,7 +242,7 @@ class TestIndexingTemperatureSettings:
     @pytest.mark.asyncio
     async def test_get_reports_effective_config_and_source(self, in_memory_db, no_catalog_fetch):
         in_memory_db.set_setting("indexing_temperature", '"omit"')
-        response = (await get_models()).model_dump()
+        response = (await get_models(_admin_req())).model_dump()
         assert response.get("indexing_temperature") == "omit"
         assert response.get("config_indexing_temperature") == 0.0
         assert response.get("indexing_temperature_source") == "dashboard"
@@ -268,7 +268,7 @@ class TestGetModelsSource:
         self, in_memory_db: AppDatabase, no_catalog_fetch
     ):
         in_memory_db.set_setting("review_model", "custom/model-x")
-        resp = await get_models()
+        resp = await get_models(_admin_req())
         assert resp.review_source == "dashboard"
         assert resp.review_model == "custom/model-x"
         assert resp.indexing_source == "config"
@@ -279,7 +279,7 @@ class TestGetModelsSource:
     async def test_reports_config_source_without_override(
         self, in_memory_db: AppDatabase, no_catalog_fetch
     ):
-        resp = await get_models()
+        resp = await get_models(_admin_req())
         assert resp.review_source == "config"
         assert resp.indexing_source == "config"
         assert resp.review_model == resp.config_review_model
@@ -296,6 +296,11 @@ class TestFallbackSettings:
 
     @pytest.fixture(autouse=True)
     def _approved(self, monkeypatch):
+        from mira.dashboard import models_config
+
+        for name in models_config._KEY_SECRET_ENVS:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("MIRA_SECRET_KEY", "test-deployment-secret")
         monkeypatch.setenv(
             "MIRA_FALLBACK_ENDPOINTS",
             "https://api.anthropic.com=MIRA_FALLBACK_1_KEY, http://llm-gateway:4000",
@@ -492,7 +497,173 @@ class TestFallbackSettings:
             },
         )
         assert response.status_code == 400
-        assert "one key per base URL" in response.text
+        assert "share one key" in response.text
+        assert self._KEY not in response.text
+
+    async def _put_raw(self, app, payload, *, admin=True):
+
+        return await self._client_call(app, "put", payload, admin=admin)
+
+    async def _client_call(self, app, method, payload=None, *, admin=True):
+        import httpx
+        from fastapi import FastAPI
+
+        from mira.dashboard.api import router
+
+        if not admin:
+            app = FastAPI()
+
+            @app.middleware("http")
+            async def viewer(request, call_next):
+                user = _admin_req().state.user
+                user.is_admin = False
+                request.state.user = user
+                return await call_next(request)
+
+            app.include_router(router)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test.invalid",
+        ) as client:
+            if method == "get":
+                return await client.get("/api/settings/models")
+            return await client.put(
+                "/api/settings/models",
+                json={"indexing_model": "", "review_model": "", **payload},
+            )
+
+    @pytest.mark.asyncio
+    async def test_rotate_on_one_row_while_the_other_is_blank(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        other = {**self._TYPED, "model": "other"}
+        await self._put(
+            models_http_app,
+            {"fallbacks": [{**self._TYPED, "api_key": self._KEY}, other]},
+        )
+        new = self._KEY + "NEW"
+        response, current = await self._put(
+            models_http_app, {"fallbacks": [{**self._TYPED, "api_key": new}, other]}
+        )
+        assert response.status_code == 200
+        resolved = llm_config_for("review", LLMConfig())
+        assert [f.api_key.get_secret_value() for f in resolved.fallbacks] == [new, new]
+        # Removing on one row while the other is blank removes it for both.
+        response, current = await self._put(
+            models_http_app, {"fallbacks": [other, {**self._TYPED, "clear_key": True}]}
+        )
+        assert response.status_code == 200
+        assert [f["key_source"] for f in current["fallbacks"]] == ["none", "none"]
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    @pytest.mark.asyncio
+    async def test_key_plus_clear_on_one_base_url_is_refused(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        response, _ = await self._put(
+            models_http_app,
+            {
+                "fallbacks": [
+                    {**self._TYPED, "api_key": self._KEY},
+                    {**self._TYPED, "model": "other", "clear_key": True},
+                ]
+            },
+        )
+        assert response.status_code == 400
+        assert "share one key" in response.text
+
+    @pytest.mark.asyncio
+    async def test_stored_keys_are_encrypted(self, in_memory_db, no_catalog_fetch, models_http_app):
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        raw = in_memory_db.get_setting("fallback_keys")
+        assert raw and self._KEY not in raw and "llm.example.com" not in raw
+
+    @pytest.mark.asyncio
+    async def test_other_secret_cannot_read_keys_and_says_so(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch
+    ):
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        monkeypatch.setenv("MIRA_SECRET_KEY", "a-different-secret")
+        current = (await self._client_call(models_http_app, "get")).json()
+        assert current["fallback_keys_unreadable"] is True
+        assert current["fallbacks"][0]["key_source"] == "none"
+        assert not llm_config_for("review", LLMConfig()).fallbacks[0].api_key
+
+    @pytest.mark.asyncio
+    async def test_no_secret_refuses_a_typed_key(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch
+    ):
+        monkeypatch.delenv("MIRA_SECRET_KEY")
+        response, _ = await self._put(
+            models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]}
+        )
+        assert response.status_code == 400
+        assert "MIRA_SECRET_KEY" in response.text
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url, ok",
+        [
+            ("http://llm.example.com/v1", False),
+            ("http://10.0.0.5:4000/v1", False),
+            ("http://127.0.0.1:4000/v1", True),
+            ("http://localhost:4000/v1", True),
+        ],
+    )
+    async def test_key_needs_https_except_loopback(
+        self, in_memory_db, no_catalog_fetch, models_http_app, url, ok
+    ):
+        response, _ = await self._put(
+            models_http_app,
+            {"fallbacks": [{**self._TYPED, "base_url": url, "api_key": self._KEY}]},
+        )
+        assert (response.status_code == 200) is ok
+        if not ok:
+            assert "https" in response.text
+
+    @pytest.mark.asyncio
+    async def test_key_hint_is_for_admins_only(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        viewer = (await self._client_call(models_http_app, "get", admin=False)).json()
+        assert viewer["fallbacks"][0]["key_source"] == "stored"
+        assert viewer["fallbacks"][0]["key_hint"] == ""
+
+    @pytest.mark.asyncio
+    async def test_a_non_list_is_refused_without_echoing_the_key(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        response = await self._put_raw(
+            models_http_app, {"fallbacks": {**self._TYPED, "api_key": self._KEY}}
+        )
+        assert response.status_code == 400
+        assert self._KEY not in response.text
+
+    @pytest.mark.asyncio
+    async def test_stale_revision_is_refused(self, in_memory_db, no_catalog_fetch, models_http_app):
+        loaded = (await self._client_call(models_http_app, "get")).json()["fallbacks_rev"]
+        first = await self._put_raw(
+            models_http_app,
+            {"fallbacks": [{**self._TYPED, "api_key": self._KEY}], "fallbacks_rev": loaded},
+        )
+        assert first.status_code == 200
+        # A second admin who loaded the page before that save.
+        second = await self._put_raw(models_http_app, {"fallbacks": [], "fallbacks_rev": loaded})
+        assert second.status_code == 409
+        assert in_memory_db.get_setting("fallback_models") != "[]"
+
+    def test_conditional_write_on_a_file_database(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+        db = AppDatabase(url="", admin_password="admin")
+        if db._sqlite_path == ":memory:":
+            pytest.skip("file database not used here")
+        assert db.set_settings_if("rev", None, "a", {"k": "1"})
+        assert not db.set_settings_if("rev", None, "b", {"k": "2"})
+        assert db.get_settings_many(["k", "rev", "nope"]) == {"k": "1", "rev": "a", "nope": None}
+        assert db.set_settings_if("rev", "a", "b", {"k": "2"})
+        assert db.get_setting("k") == "2"
 
     @pytest.mark.asyncio
     async def test_admin_settings_dump_never_carries_a_typed_key(

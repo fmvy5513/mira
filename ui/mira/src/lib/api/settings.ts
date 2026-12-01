@@ -72,6 +72,8 @@ export const settingsApi = {
       fallback_api_style_options?: { value: string; label: string }[]
       max_fallbacks?: number
       approved_fallback_endpoints?: ApprovedEndpoint[]
+      fallbacks_rev?: string
+      fallback_keys_unreadable?: boolean
     }>("/api/settings/models"),
 
   saveModels: (
@@ -82,7 +84,9 @@ export const settingsApi = {
     api_style: string = "chat",
     indexing_temperature?: IndexingTemperature | null,
     // undefined = leave unchanged, null = use mira.yaml, [] = no backups.
-    fallbacks?: FallbackModel[] | null
+    fallbacks?: FallbackModel[] | null,
+    // The backup revision the page loaded; a stale one is refused (409).
+    fallbacks_rev?: string
   ) =>
     putJson<{ ok: boolean }>("/api/settings/models", {
       indexing_model,
@@ -91,7 +95,7 @@ export const settingsApi = {
       review_thinking_mode,
       api_style,
       indexing_temperature,
-      ...(fallbacks === undefined ? {} : { fallbacks }),
+      ...(fallbacks === undefined ? {} : { fallbacks, fallbacks_rev }),
     }),
 
   getCostEstimate: () =>

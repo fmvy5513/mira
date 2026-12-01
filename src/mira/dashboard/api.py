@@ -464,6 +464,10 @@ class ModelsResponse(BaseModel):
     max_fallbacks: int = 3
     # Endpoints (origin + key variable) the deployment lets the dashboard use.
     approved_fallback_endpoints: list[ApprovedEndpointView] = []
+    # Revision of the saved backup list; send it back with a save.
+    fallbacks_rev: str = "0"
+    # Saved keys exist but this deployment's secret cannot read them.
+    fallback_keys_unreadable: bool = False
 
 
 class ModelsUpdate(BaseModel):
@@ -475,9 +479,11 @@ class ModelsUpdate(BaseModel):
     api_style: str = "chat"
     # Omitted by older clients (left unchanged); null clears the dashboard
     # override so mira.yaml's list applies; [] turns backups off.
-    # Raw rows: the handler validates them so a refused URL (which may carry
-    # credentials) is never echoed back in a validation error.
-    fallbacks: list[dict[str, Any]] | None = None
+    # Raw value: the handler checks its shape and rows itself, so a refused
+    # URL or a typed API key is never echoed back in a validation error.
+    fallbacks: Any = None
+    # The backup revision the page loaded; a save over a newer one is refused.
+    fallbacks_rev: str | None = None
 
     @field_validator("indexing_temperature", mode="wrap")
     @classmethod

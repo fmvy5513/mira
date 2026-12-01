@@ -7,16 +7,24 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { type BackupRow, hasSavedKey } from "@/lib/backup-rows"
-import type { FallbackModelView } from "@/lib/api/settings"
+import {
+  type BackupRow,
+  hasSavedKey,
+  usesServerVariable,
+} from "@/lib/backup-rows"
+import type { ApprovedEndpoint, FallbackModelView } from "@/lib/api/settings"
 
 export type BackupMode = "config" | "dashboard"
 
 function keyStatus(row: BackupRow): string {
-  if (row.api_key_env) {
+  if (usesServerVariable(row)) {
+    const name = row.api_key_env.trim()
+    if (!name)
+      return "Enter the name of the server variable that holds the key."
+    if (row.key_source !== "env") return `Uses the server variable ${name}.`
     return row.key_set
-      ? `Uses the server variable ${row.api_key_env}.`
-      : `The server variable ${row.api_key_env} is not set. Mira skips this backup.`
+      ? `Uses the server variable ${name}.`
+      : `The server variable ${name} is not set. Mira skips this backup.`
   }
   if (row.api_key?.trim()) return "The new key is saved when you save."
   if (hasSavedKey(row)) {
@@ -36,6 +44,8 @@ type Props = {
   onRowsChange: (rows: BackupRow[]) => void
   configRows: FallbackModelView[]
   styleOptions: { value: string; label: string }[]
+  approved: ApprovedEndpoint[]
+  keysUnreadable: boolean
   max: number
   error: string
 }
@@ -48,6 +58,8 @@ export function BackupModelsEditor({
   onRowsChange,
   configRows,
   styleOptions,
+  approved,
+  keysUnreadable,
   max,
   error,
 }: Props) {
@@ -63,9 +75,16 @@ export function BackupModelsEditor({
         When the primary model fails (outage, quota, bad key), Mira tries these
         endpoints in order. Up to {max}. Each one can be an OpenAI-compatible or
         Claude-compatible API. Enter its base URL, model and API key here. The
-        key is saved on the server, sent only to that base URL, and never shown
-        again. If you change the base URL, enter the key again.
+        key is saved encrypted on the server, sent only to that base URL over
+        https, and never shown again. If you change the base URL, enter the key
+        again.
       </p>
+      {keysUnreadable && (
+        <p role="alert" className="text-sm text-destructive">
+          The saved API keys cannot be read with this server&apos;s secret. Mira
+          sends these backups no key. Enter the keys again and save.
+        </p>
+      )}
       <Select value={mode} onValueChange={(v) => onModeChange(v as BackupMode)}>
         <SelectTrigger>
           <SelectValue />
@@ -77,97 +96,147 @@ export function BackupModelsEditor({
           <SelectItem value="dashboard">Set here</SelectItem>
         </SelectContent>
       </Select>
-      {shown.map((f, i) => (
-        <div key={i} className="space-y-2 rounded-md border p-3 text-sm">
-          <div className="flex items-center justify-between">
-            <span className="font-medium">Backup {i + 1}</span>
-            {editable && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => onRowsChange(rows.filter((_, j) => j !== i))}
-              >
-                Remove
-              </Button>
-            )}
-          </div>
-          <Select
-            value={f.api_style}
-            disabled={!editable}
-            onValueChange={(v) =>
-              update(i, { api_style: v as FallbackModelView["api_style"] })
-            }
-          >
-            <SelectTrigger>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {styleOptions.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value}>
-                  {opt.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Input
-            aria-label={`Backup ${i + 1} base URL`}
-            placeholder="Base URL, e.g. https://api.anthropic.com"
-            value={f.base_url}
-            disabled={!editable}
-            onChange={(e) => update(i, { base_url: e.target.value })}
-          />
-          <Input
-            aria-label={`Backup ${i + 1} model`}
-            placeholder="Model, e.g. claude-sonnet-5-5"
-            value={f.model}
-            disabled={!editable}
-            onChange={(e) => update(i, { model: e.target.value })}
-          />
-          {editable && !f.api_key_env && (
-            <Input
-              type="password"
-              autoComplete="new-password"
-              aria-label={`Backup ${i + 1} API key`}
-              placeholder={
-                hasSavedKey(f)
-                  ? "API key (leave blank to keep the saved key)"
-                  : "API key (leave blank if the endpoint needs none)"
+      {shown.map((f, i) => {
+        const envMode = usesServerVariable(f)
+        return (
+          <div key={i} className="space-y-2 rounded-md border p-3 text-sm">
+            <div className="flex items-center justify-between">
+              <span className="font-medium">Backup {i + 1}</span>
+              {editable && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => onRowsChange(rows.filter((_, j) => j !== i))}
+                >
+                  Remove
+                </Button>
+              )}
+            </div>
+            <Select
+              value={f.api_style}
+              disabled={!editable}
+              onValueChange={(v) =>
+                update(i, { api_style: v as FallbackModelView["api_style"] })
               }
-              value={f.api_key ?? ""}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {styleOptions.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Input
+              aria-label={`Backup ${i + 1} base URL`}
+              placeholder="Base URL, e.g. https://api.anthropic.com"
+              value={f.base_url}
+              disabled={!editable}
+              // A key typed for one URL is never sent to another: changing
+              // the URL drops the draft key and any pending removal.
               onChange={(e) =>
-                update(i, { api_key: e.target.value, clear_key: false })
+                update(i, {
+                  base_url: e.target.value,
+                  api_key: "",
+                  clear_key: false,
+                })
               }
             />
-          )}
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs text-muted-foreground">{keyStatus(f)}</p>
-            {editable && f.api_key_env && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() =>
-                  update(i, {
-                    api_key_env: "",
-                    key_set: false,
-                    key_source: "none",
-                  })
+            <Input
+              aria-label={`Backup ${i + 1} model`}
+              placeholder="Model, e.g. claude-sonnet-5-5"
+              value={f.model}
+              disabled={!editable}
+              onChange={(e) => update(i, { model: e.target.value })}
+            />
+            {editable && !envMode && (
+              <Input
+                type="password"
+                autoComplete="new-password"
+                aria-label={`Backup ${i + 1} API key`}
+                placeholder={
+                  hasSavedKey(f)
+                    ? "API key (leave blank to keep the saved key)"
+                    : "API key (leave blank if the endpoint needs none)"
                 }
-              >
-                Enter a key instead
-              </Button>
+                value={f.api_key ?? ""}
+                onChange={(e) =>
+                  update(i, { api_key: e.target.value, clear_key: false })
+                }
+              />
             )}
-            {editable && !f.api_key_env && hasSavedKey(f) && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => update(i, { clear_key: true, api_key: "" })}
-              >
-                Remove saved key
-              </Button>
+            {editable && envMode && (
+              <Input
+                aria-label={`Backup ${i + 1} server variable`}
+                placeholder="Server variable name, e.g. MIRA_FALLBACK_1_KEY"
+                value={f.api_key_env}
+                onChange={(e) =>
+                  update(i, { api_key_env: e.target.value, key_source: "none" })
+                }
+              />
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs text-muted-foreground">{keyStatus(f)}</p>
+              {editable && envMode && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    update(i, {
+                      key_mode: "typed",
+                      api_key_env: "",
+                      key_set: false,
+                      key_source: "none",
+                    })
+                  }
+                >
+                  Enter a key instead
+                </Button>
+              )}
+              {editable && !envMode && (
+                <div className="flex gap-1">
+                  {hasSavedKey(f) && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        update(i, { clear_key: true, api_key: "" })
+                      }
+                    >
+                      Remove saved key
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      update(i, {
+                        key_mode: "env",
+                        api_key: "",
+                        clear_key: false,
+                      })
+                    }
+                  >
+                    Use a server variable
+                  </Button>
+                </div>
+              )}
+            </div>
+            {editable && envMode && approved.length > 0 && (
+              <p className="text-xs text-muted-foreground">
+                The server approves these pairs:{" "}
+                {approved
+                  .map((a) => `${a.url} = ${a.api_key_env || "(no key)"}`)
+                  .join("; ")}
+                .
+              </p>
             )}
           </div>
-        </div>
-      ))}
+        )
+      })}
       {editable && rows.length < max && (
         <Button
           size="sm"
@@ -182,6 +251,7 @@ export function BackupModelsEditor({
                 api_key_env: "",
                 key_set: false,
                 key_source: "none",
+                key_mode: "typed",
               },
             ])
           }

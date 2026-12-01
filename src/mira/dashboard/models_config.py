@@ -7,6 +7,8 @@ model there; this file picks it up automatically.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import ipaddress
 import json
 import logging
@@ -14,6 +16,9 @@ import os
 from typing import Literal, NamedTuple
 from urllib.parse import urlsplit
 
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import SecretStr, TypeAdapter, ValidationError
 
 from mira.config import (
@@ -24,6 +29,7 @@ from mira.config import (
     deployment_llm_config,
 )
 from mira.llm import registry
+from mira.llm.endpoint_guard import blocked_host
 
 logger = logging.getLogger(__name__)
 _INDEXING_TEMPERATURE: TypeAdapter[IndexingTemperature] = TypeAdapter(IndexingTemperature)
@@ -190,14 +196,31 @@ def fallback_approved(backup: FallbackModelConfig, approved: list[ApprovedEndpoi
     )
 
 
-# Settings row holding the API keys admins typed for backup models, as a JSON
-# object {normalized base URL: key}. It is its own row so no settings dump
-# or Models response ever carries it, and a key is bound to the base URL it
-# was saved for: change the URL and the key is no longer used.
+# Settings row holding the API keys admins typed for backup models: an
+# encrypted JSON object {normalized base URL: key}. It is its own row so no
+# settings dump or Models response ever carries it, and a key is bound to the
+# base URL it was saved for: change the URL and the key is no longer used.
 FALLBACK_KEYS_SETTING = "fallback_keys"
 
-# Hosts a dashboard-typed backup may never point at: cloud metadata services.
-_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata", "metadata.azure.com"})
+# Settings row bumped on every backup save. A save names the revision it
+# loaded; a stale one is refused, so two admins never overwrite each other.
+FALLBACK_REV_SETTING = "fallback_rev"
+
+# Deployment secrets the key-encryption key may be derived from, in order.
+# MIRA_SECRET_KEY is the dedicated one; the others are secrets every
+# deployment already holds and never stores in the database.
+_KEY_SECRET_ENVS = (
+    "MIRA_SECRET_KEY",
+    "MIRA_GITHUB_PRIVATE_KEY",
+    "MIRA_WEBHOOK_SECRET",
+    "MIRA_GITLAB_WEBHOOK_SECRET",
+    "MIRA_FORGEJO_WEBHOOK_SECRET",
+    "MIRA_BITBUCKET_WEBHOOK_SECRET",
+    "MIRA_GITLAB_TOKEN",
+    "MIRA_FORGEJO_TOKEN",
+    "MIRA_BITBUCKET_TOKEN",
+    "MIRA_GIT_TOKEN",
+)
 
 
 def dashboard_endpoint_allowed(url: str) -> bool:
@@ -205,40 +228,103 @@ def dashboard_endpoint_allowed(url: str) -> bool:
 
     No server-held key goes there, so any usable http(s) endpoint is allowed
     except a link-local address or a cloud metadata host, which can hand out
-    the server's own cloud credentials.
+    the server's own cloud credentials. The HTTP client checks the resolved
+    address again when it connects (``mira.llm.endpoint_guard``).
     """
-    split = _split_endpoint(url)
-    if split is None:
+    if _split_endpoint(url) is None:
         return False
-    host = (urlsplit(url.strip()).hostname or "").lower().rstrip(".")
-    if host in _METADATA_HOSTS:
-        return False
+    return not blocked_host(urlsplit(url.strip()).hostname or "")
+
+
+def key_transport_ok(url: str) -> bool:
+    """Whether a saved key may be sent to ``url``: https, or this machine."""
     try:
-        ip = ipaddress.ip_address(host)
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").lower().rstrip(".")
     except ValueError:
+        return False
+    if parsed.scheme == "https":
         return True
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        ip = mapped
-    return not (ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+    if parsed.scheme != "http":
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _key_cipher() -> tuple[Fernet, str] | None:
+    """(cipher, key id) from the first deployment secret set, or None."""
+    for name in _KEY_SECRET_ENVS:
+        secret = os.environ.get(name, "").strip()
+        if not secret:
+            continue
+        derived = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=b"mira fallback keys v1",
+        ).derive(secret.encode())
+        kid = hashlib.sha256(derived).hexdigest()[:12]
+        return Fernet(base64.urlsafe_b64encode(derived)), kid
+    return None
+
+
+def can_store_fallback_keys() -> bool:
+    """Whether this deployment can encrypt a typed key (a secret is set)."""
+    return _key_cipher() is not None
+
+
+class FallbackKeys(NamedTuple):
+    keys: dict[str, str]
+    unreadable: bool  # a stored value exists but cannot be decrypted here
+
+
+def read_fallback_keys(db_value: str | None) -> FallbackKeys:
+    """Decrypt the stored backup keys."""
+    if not db_value:
+        return FallbackKeys({}, False)
+    cipher = _key_cipher()
+    try:
+        box = json.loads(db_value)
+        if not isinstance(box, dict) or box.get("v") != 1 or cipher is None:
+            raise ValueError("unreadable")
+        fernet, kid = cipher
+        if box.get("kid") != kid:
+            raise ValueError("other key")
+        data = json.loads(fernet.decrypt(str(box.get("data", "")).encode()))
+        if not isinstance(data, dict):
+            raise ValueError("unreadable")
+    except (ValueError, InvalidToken):
+        logger.warning(
+            "Saved backup model keys cannot be read with this deployment's secret. "
+            "Enter the keys again in Models settings."
+        )
+        return FallbackKeys({}, True)
+    keys = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v}
+    return FallbackKeys(keys, False)
 
 
 def load_fallback_keys(db_value: str | None) -> dict[str, str]:
     """The stored backup keys, {normalized base URL: key}; {} if unreadable."""
-    if not db_value:
-        return {}
-    try:
-        data = json.loads(db_value)
-    except ValueError:
-        logger.warning("Saved backup model keys are unreadable. Enter them again.")
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v}
+    return read_fallback_keys(db_value).keys
 
 
 def dump_fallback_keys(keys: dict[str, str]) -> str:
-    return json.dumps(keys, sort_keys=True)
+    """Encrypt the backup keys for storage ("" when there are none).
+
+    Raises RuntimeError when no deployment secret is set to encrypt with.
+    """
+    if not keys:
+        return ""
+    cipher = _key_cipher()
+    if cipher is None:
+        raise RuntimeError("no secret to encrypt backup keys with")
+    fernet, kid = cipher
+    token = fernet.encrypt(json.dumps(keys, sort_keys=True).encode()).decode()
+    return json.dumps({"v": 1, "kid": kid, "data": token})
 
 
 def stored_key_for(backup: FallbackModelConfig, keys: dict[str, str]) -> str | None:
@@ -283,6 +369,8 @@ def resolve_fallbacks(
                 attached = []
                 for b in stored:
                     key = stored_key_for(b, keys)
+                    if key and not key_transport_ok(b.base_url):
+                        key = None
                     attached.append(b.model_copy(update={"api_key": SecretStr(key)}) if key else b)
                 return attached, "dashboard"
             logger.warning(

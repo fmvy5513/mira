@@ -25,8 +25,13 @@ import {
 import { useParams } from "react-router"
 
 import { api } from "@/lib/api"
-import { type BackupRow, withSavedUrl } from "@/lib/backup-rows"
+import {
+  type BackupRow,
+  usesServerVariable,
+  withSavedUrl,
+} from "@/lib/backup-rows"
 import type {
+  ApprovedEndpoint,
   FallbackModel,
   FallbackModelView,
   IndexingTemperature,
@@ -74,6 +79,11 @@ export function SettingsPage() {
     { value: string; label: string }[]
   >([])
   const [maxFallbacks, setMaxFallbacks] = useState(3)
+  const [approvedEndpoints, setApprovedEndpoints] = useState<
+    ApprovedEndpoint[]
+  >([])
+  const [fallbacksRev, setFallbacksRev] = useState<string | undefined>()
+  const [keysUnreadable, setKeysUnreadable] = useState(false)
   const [fallbacksError, setFallbacksError] = useState("")
   // Bumped on every backup edit, so a refresh that returns after an edit
   // does not overwrite it.
@@ -128,6 +138,9 @@ export function SettingsPage() {
         setConfigFallbacks(m.config_fallbacks ?? [])
         setFallbackStyleOptions(m.fallback_api_style_options ?? [])
         setMaxFallbacks(m.max_fallbacks ?? 3)
+        setApprovedEndpoints(m.approved_fallback_endpoints ?? [])
+        setFallbacksRev(m.fallbacks_rev)
+        setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
         const temperature = m.indexing_temperature
         setConfigTemperature(m.config_indexing_temperature)
         setTemperatureSource(m.indexing_temperature_source)
@@ -195,17 +208,27 @@ export function SettingsPage() {
     let fallbackPayload: FallbackModel[] | null = null
     if (fallbackMode === "dashboard") {
       fallbackPayload = fallbacks.map((f) => {
-        const key = (f.api_key ?? "").trim()
+        const env = usesServerVariable(f)
+        const key = env ? "" : (f.api_key ?? "").trim()
         const row: FallbackModel = {
           model: f.model.trim(),
           api_style: f.api_style,
           base_url: f.base_url.trim(),
-          api_key_env: f.api_key_env.trim(),
+          api_key_env: env ? f.api_key_env.trim() : "",
         }
         if (key) row.api_key = key
-        else if (f.clear_key && !f.api_key_env) row.clear_key = true
+        else if (f.clear_key && !env) row.clear_key = true
         return row
       })
+      const noVar = fallbacks.findIndex(
+        (f) => usesServerVariable(f) && !f.api_key_env.trim()
+      )
+      if (noVar >= 0) {
+        setFallbacksError(
+          `Backup ${noVar + 1}: enter the server variable name, or enter a key instead.`
+        )
+        return
+      }
       const bad = fallbackPayload.findIndex((f) => !f.model || !f.base_url)
       if (bad >= 0) {
         setFallbacksError(
@@ -234,7 +257,8 @@ export function SettingsPage() {
         thinkingMode,
         apiStyle,
         httpBackend ? temperature : undefined,
-        fallbackPayload
+        fallbackPayload,
+        fallbacksRev
       )
       if (httpBackend) {
         setTemperatureSource(temperature === null ? "config" : "dashboard")
@@ -250,6 +274,10 @@ export function SettingsPage() {
       api
         .getModels()
         .then((m) => {
+          // The revision is the server's after this save, so a later save
+          // from this page is not refused as stale.
+          setFallbacksRev(m.fallbacks_rev)
+          setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
           if (fallbackEdits.current !== editsAtSave) return
           setFallbacks(withSavedUrl(m.fallbacks ?? []))
           setConfigFallbacks(m.config_fallbacks ?? [])
@@ -783,6 +811,8 @@ export function SettingsPage() {
               }}
               configRows={configFallbacks}
               styleOptions={fallbackStyleOptions}
+              approved={approvedEndpoints}
+              keysUnreadable={keysUnreadable}
               max={maxFallbacks}
               error={fallbacksError}
             />
