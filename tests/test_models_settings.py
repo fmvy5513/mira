@@ -323,7 +323,9 @@ class TestFallbackSettings:
         response, current = await self._put(models_http_app, {"fallbacks": [self._ONE]})
         assert response.status_code == 200
         assert current["fallbacks_source"] == "dashboard"
-        assert current["fallbacks"] == [{**self._ONE, "key_set": True}]
+        assert current["fallbacks"] == [
+            {**self._ONE, "key_set": True, "key_source": "env", "key_hint": ""}
+        ]
         assert "secret-value" not in json.dumps(current)
         assert current["max_fallbacks"] == 3
         resolved = llm_config_for("review", LLMConfig())
@@ -352,14 +354,10 @@ class TestFallbackSettings:
     @pytest.mark.parametrize(
         "patch",
         [
-            # A key approved for one host must not go to another.
+            # A server-held key approved for one host must not go to another.
             {"api_key_env": "DATABASE_URL"},
             {"api_key_env": "OPENROUTER_API_KEY"},
             {"base_url": "https://evil.example.com"},
-            # Internal destinations the deployment did not approve.
-            {"base_url": "http://169.254.169.254/latest", "api_key_env": ""},
-            {"base_url": "http://10.0.0.5:8000/v1", "api_key_env": ""},
-            {"base_url": "http://localhost:6379", "api_key_env": ""},
             # The approved gateway, but with a key it was not approved with.
             {"base_url": "http://llm-gateway:4000", "api_key_env": "MIRA_FALLBACK_1_KEY"},
         ],
@@ -373,9 +371,142 @@ class TestFallbackSettings:
             {"review_model": "changed", "fallbacks": [{**self._ONE, **patch}]},
         )
         assert response.status_code == 400
-        assert "MIRA_FALLBACK_ENDPOINTS" in response.text
+        assert "server variable is not approved" in response.text
         assert in_memory_db.get_setting("review_model") == "original"
         assert not in_memory_db.get_setting("fallback_models")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://169.254.169.254/latest",
+            "http://[fe80::1]/v1",
+            "https://metadata.google.internal/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+        ],
+    )
+    async def test_refuses_metadata_addresses_for_typed_keys(
+        self, in_memory_db, no_catalog_fetch, models_http_app, url
+    ):
+        row = {"model": "m", "base_url": url, "api_key_env": "", "api_key": "sk-test-key-123456"}
+        response, _ = await self._put(models_http_app, {"fallbacks": [row]})
+        assert response.status_code == 400
+        assert "not allowed" in response.text
+        assert not in_memory_db.get_setting("fallback_models")
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    _TYPED = {
+        "model": "gpt-x",
+        "api_style": "chat",
+        "base_url": "https://llm.example.com/v1",
+        "api_key_env": "",
+    }
+    _KEY = "sk-typed-key-0123456789abcd"
+
+    @pytest.mark.asyncio
+    async def test_typed_key_is_saved_used_and_never_shown(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch
+    ):
+        monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS")
+        response, current = await self._put(
+            models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]}
+        )
+        assert response.status_code == 200
+        assert self._KEY not in response.text
+        assert self._KEY not in json.dumps(current)
+        assert current["fallbacks"] == [
+            {**self._TYPED, "key_set": True, "key_source": "stored", "key_hint": "…abcd"}
+        ]
+        resolved = llm_config_for("review", LLMConfig())
+        assert resolved.fallbacks[0].api_key.get_secret_value() == self._KEY
+        # The key is never part of a dump of the config or the stored list.
+        assert self._KEY not in json.dumps(resolved.model_dump())
+        assert self._KEY not in in_memory_db.get_setting("fallback_models")
+
+    @pytest.mark.asyncio
+    async def test_blank_key_keeps_the_saved_one_clear_key_removes_it(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        _, current = await self._put(
+            models_http_app, {"fallbacks": [{**self._TYPED, "api_key": ""}]}
+        )
+        assert current["fallbacks"][0]["key_source"] == "stored"
+        _, current = await self._put(
+            models_http_app, {"fallbacks": [{**self._TYPED, "clear_key": True}]}
+        )
+        assert current["fallbacks"][0]["key_source"] == "none"
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    @pytest.mark.asyncio
+    async def test_key_is_bound_to_its_base_url(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        moved = {**self._TYPED, "base_url": "https://other.example.com/v1"}
+        _, current = await self._put(models_http_app, {"fallbacks": [moved]})
+        assert current["fallbacks"][0]["key_source"] == "none"
+        assert self._KEY not in (in_memory_db.get_setting("fallback_keys") or "")
+        # Moving back does not bring the old key back either.
+        _, current = await self._put(models_http_app, {"fallbacks": [self._TYPED]})
+        assert current["fallbacks"][0]["key_source"] == "none"
+
+    @pytest.mark.asyncio
+    async def test_removing_backups_removes_their_keys(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        await self._put(models_http_app, {"fallbacks": None})
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "row, needle",
+        [
+            ({"api_key": "has space"}, "printable"),
+            ({"api_key": "bad\nline"}, "printable"),
+            ({"api_key": "x" * 1001}, "printable"),
+            ({"api_key": "sk-abc", "api_key_env": "MIRA_FALLBACK_1_KEY"}, "not both"),
+        ],
+    )
+    async def test_refuses_unusable_keys_without_echo(
+        self, in_memory_db, no_catalog_fetch, models_http_app, row, needle
+    ):
+        response, _ = await self._put(models_http_app, {"fallbacks": [{**self._TYPED, **row}]})
+        assert response.status_code == 400
+        assert needle in response.text
+        assert row["api_key"] not in response.text
+        assert not in_memory_db.get_setting("fallback_keys")
+
+    @pytest.mark.asyncio
+    async def test_two_keys_for_one_base_url_are_refused(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        response, _ = await self._put(
+            models_http_app,
+            {
+                "fallbacks": [
+                    {**self._TYPED, "api_key": self._KEY},
+                    {**self._TYPED, "model": "other", "api_key": self._KEY + "x"},
+                ]
+            },
+        )
+        assert response.status_code == 400
+        assert "one key per base URL" in response.text
+
+    @pytest.mark.asyncio
+    async def test_admin_settings_dump_never_carries_a_typed_key(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        import httpx
+
+        await self._put(models_http_app, {"fallbacks": [{**self._TYPED, "api_key": self._KEY}]})
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=models_http_app, raise_app_exceptions=False),
+            base_url="http://test.invalid",
+        ) as client:
+            text = (await client.get("/api/admin/settings")).text
+        assert self._KEY not in text
 
     @pytest.mark.asyncio
     async def test_accepts_approved_internal_gateway(

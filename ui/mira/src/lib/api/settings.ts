@@ -7,9 +7,19 @@ export type FallbackModel = {
   api_style: "chat" | "responses" | "anthropic"
   base_url: string
   api_key_env: string
+  // Write-only: a key typed on the Models page. Blank keeps the saved key.
+  api_key?: string
+  // Remove the key saved for this base URL.
+  clear_key?: boolean
 }
 
-export type FallbackModelView = FallbackModel & { key_set: boolean }
+export type FallbackModelView = FallbackModel & {
+  key_set: boolean
+  // "stored": typed on this page; "env": a server variable; "none": no key.
+  key_source?: "stored" | "env" | "none"
+  // The stored key's last four characters, e.g. "…abcd". Never the key.
+  key_hint?: string
+}
 export type ApprovedEndpoint = {
   url: string
   api_key_env: string

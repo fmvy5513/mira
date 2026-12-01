@@ -7,19 +7,36 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import type { ApprovedEndpoint, FallbackModelView } from "@/lib/api/settings"
+import { type BackupRow, hasSavedKey } from "@/lib/backup-rows"
+import type { FallbackModelView } from "@/lib/api/settings"
 
 export type BackupMode = "config" | "dashboard"
+
+function keyStatus(row: BackupRow): string {
+  if (row.api_key_env) {
+    return row.key_set
+      ? `Uses the server variable ${row.api_key_env}.`
+      : `The server variable ${row.api_key_env} is not set. Mira skips this backup.`
+  }
+  if (row.api_key?.trim()) return "The new key is saved when you save."
+  if (hasSavedKey(row)) {
+    return `A key is saved${row.key_hint ? ` (${row.key_hint})` : ""}. Leave the field blank to keep it.`
+  }
+  if (row.key_source === "stored" && !row.clear_key) {
+    return "The saved key belongs to the old base URL. Enter the key again."
+  }
+  if (row.clear_key) return "The saved key is removed when you save."
+  return "No key. Mira sends the request without a key."
+}
 
 type Props = {
   mode: BackupMode
   onModeChange: (mode: BackupMode) => void
-  rows: FallbackModelView[]
-  onRowsChange: (rows: FallbackModelView[]) => void
+  rows: BackupRow[]
+  onRowsChange: (rows: BackupRow[]) => void
   configRows: FallbackModelView[]
   styleOptions: { value: string; label: string }[]
   max: number
-  approved: ApprovedEndpoint[]
   error: string
 }
 
@@ -32,12 +49,11 @@ export function BackupModelsEditor({
   configRows,
   styleOptions,
   max,
-  approved,
   error,
 }: Props) {
   const editable = mode === "dashboard"
-  const shown = editable ? rows : configRows
-  const update = (i: number, patch: Partial<FallbackModelView>) =>
+  const shown: BackupRow[] = editable ? rows : configRows
+  const update = (i: number, patch: Partial<BackupRow>) =>
     onRowsChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
 
   return (
@@ -45,41 +61,11 @@ export function BackupModelsEditor({
       <label className="text-sm font-medium">Backup models</label>
       <p className="text-xs text-muted-foreground">
         When the primary model fails (outage, quota, bad key), Mira tries these
-        endpoints in order. Up to {max}. Each backup reads its API key from an
-        environment variable on the server, for example{" "}
-        <code className="text-xs">MIRA_FALLBACK_1_KEY</code>. You never enter
-        the key itself here. The server allows only the endpoints listed in
-        mira.yaml or in <code className="text-xs">MIRA_FALLBACK_ENDPOINTS</code>
-        , each with the one key variable it was approved with.
+        endpoints in order. Up to {max}. Each one can be an OpenAI-compatible or
+        Claude-compatible API. Enter its base URL, model and API key here. The
+        key is saved on the server, sent only to that base URL, and never shown
+        again. If you change the base URL, enter the key again.
       </p>
-      {editable && (
-        <div className="text-xs text-muted-foreground">
-          {approved.length === 0 ? (
-            "No endpoints are approved on the server yet."
-          ) : (
-            <>
-              Approved endpoints:
-              <ul className="mt-1 list-disc pl-5">
-                {approved.map((a) => (
-                  <li key={`${a.url}=${a.api_key_env}`}>
-                    <code className="text-xs">
-                      {a.any_path ? `${a.url}/…` : a.url}
-                    </code>
-                    {a.api_key_env ? (
-                      <>
-                        {" "}
-                        with <code className="text-xs">{a.api_key_env}</code>
-                      </>
-                    ) : (
-                      " with no key"
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
-      )}
       <Select value={mode} onValueChange={(v) => onModeChange(v as BackupMode)}>
         <SelectTrigger>
           <SelectValue />
@@ -137,25 +123,49 @@ export function BackupModelsEditor({
             disabled={!editable}
             onChange={(e) => update(i, { model: e.target.value })}
           />
-          <Input
-            aria-label={`Backup ${i + 1} key variable`}
-            placeholder="Key variable, e.g. MIRA_FALLBACK_1_KEY"
-            value={f.api_key_env}
-            disabled={!editable}
-            onChange={(e) =>
-              update(i, {
-                api_key_env: e.target.value.toUpperCase(),
-                key_set: false,
-              })
-            }
-          />
-          <p className="text-xs text-muted-foreground">
-            {!f.api_key_env
-              ? "No key variable. Mira sends the request without a key."
-              : f.key_set
-                ? `${f.api_key_env} is set on the server.`
-                : `${f.api_key_env} is not set on the server, or not saved yet. Mira skips this backup until the variable is set.`}
-          </p>
+          {editable && !f.api_key_env && (
+            <Input
+              type="password"
+              autoComplete="new-password"
+              aria-label={`Backup ${i + 1} API key`}
+              placeholder={
+                hasSavedKey(f)
+                  ? "API key (leave blank to keep the saved key)"
+                  : "API key (leave blank if the endpoint needs none)"
+              }
+              value={f.api_key ?? ""}
+              onChange={(e) =>
+                update(i, { api_key: e.target.value, clear_key: false })
+              }
+            />
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs text-muted-foreground">{keyStatus(f)}</p>
+            {editable && f.api_key_env && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  update(i, {
+                    api_key_env: "",
+                    key_set: false,
+                    key_source: "none",
+                  })
+                }
+              >
+                Enter a key instead
+              </Button>
+            )}
+            {editable && !f.api_key_env && hasSavedKey(f) && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => update(i, { clear_key: true, api_key: "" })}
+              >
+                Remove saved key
+              </Button>
+            )}
+          </div>
         </div>
       ))}
       {editable && rows.length < max && (
@@ -169,8 +179,9 @@ export function BackupModelsEditor({
                 model: "",
                 api_style: "chat",
                 base_url: "",
-                api_key_env: `MIRA_FALLBACK_${rows.length + 1}_KEY`,
+                api_key_env: "",
                 key_set: false,
+                key_source: "none",
               },
             ])
           }

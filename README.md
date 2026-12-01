@@ -246,18 +246,23 @@ llm:
   whose variable is not set is skipped; Mira never sends it another key.
 - An endpoint that fails is skipped for the rest of that review or indexing
   run. When every endpoint has failed, the next call tries them all again.
-- The dashboard's **Models → Backup models** setting overrides this list. It
-  never shows or stores a key. It can use only endpoints the deployment
-  approved, each with the one key variable it was approved with: the primary
-  endpoint (unless it is Bedrock or Codex), the entries above, and
-  `MIRA_FALLBACK_ENDPOINTS`, for example
-  `MIRA_FALLBACK_ENDPOINTS=https://api.anthropic.com=MIRA_FALLBACK_1_KEY,http://llm-gateway:4000/v1`
-  (an entry with no `=KEY` is keyless). An approved URL with a path approves
-  that base URL only; a bare origin such as `https://api.anthropic.com`
-  approves every path on that host. Approvals come only from the server's own
-  configuration, never from a repository's `.mira.yaml`. This keeps a
-  dashboard user from pointing a server-side request, or a key, at a host of
-  their choice.
+- The dashboard's **Models → Backup models** setting overrides this list. An
+  admin enters each backup's base URL, model and API key on that page; no
+  environment variable or restart is needed. The key is stored in Mira's
+  database, is sent only to the base URL it was entered for, and is never
+  shown again (the page shows its last four characters). If the base URL
+  changes, the key is dropped and must be entered again. A blank key field
+  keeps the saved key. Removing a backup removes its key.
+- A backup set on the page may point at any host except a link-local or cloud
+  metadata address (such as `169.254.169.254` or `metadata.google.internal`).
+  Private and internal hosts, such as an LLM gateway on the same network, are
+  allowed: only admins can change this setting.
+- A page backup may still name a server variable instead of a key, but only
+  for an endpoint the deployment approved with that variable: the primary
+  endpoint (unless it is Bedrock or Codex), the mira.yaml entries above, or
+  `MIRA_FALLBACK_ENDPOINTS` (for example
+  `https://api.anthropic.com=MIRA_FALLBACK_1_KEY`). This keeps a server-held
+  key from being sent to another host.
 - A backup base URL may not contain a user name, a password, a query string
   or a fragment.
 - A repository's `.mira.yaml` cannot set `llm.fallbacks`, `llm.base_url` or

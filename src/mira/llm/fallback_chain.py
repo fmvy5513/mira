@@ -49,6 +49,8 @@ def backup_llm_config(base: LLMConfig, backup: FallbackModelConfig) -> LLMConfig
             "api_style": "chat" if backup.api_style == "anthropic" else backup.api_style,
             "base_url": backup.base_url,
             "api_key_env": backup.api_key_env,
+            # Only the backup's own stored key, never the primary's.
+            "api_key": backup.api_key,
         }
     )
 
@@ -178,6 +180,7 @@ class FallbackChainProvider:
             try:
                 if (
                     backup is not None
+                    and backup.api_key is None
                     and backup.api_key_env
                     and not os.environ.get(backup.api_key_env)
                 ):

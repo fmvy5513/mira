@@ -214,6 +214,7 @@ async def get_models() -> ModelsResponse:
     from mira.dashboard.models_config import (
         API_STYLES,
         FALLBACK_API_STYLES,
+        FALLBACK_KEYS_SETTING,
         THINKING_MODES,
         approved_fallback_endpoints,
         get_indexing_model,
@@ -240,7 +241,9 @@ async def get_models() -> ModelsResponse:
     )
     api_style = resolve_api_style(config.llm, _api._app_db.get_setting("api_style"))
     fallbacks, fallbacks_source = resolve_fallbacks(
-        config.llm, _api._app_db.get_setting("fallback_models")
+        config.llm,
+        _api._app_db.get_setting("fallback_models"),
+        _api._app_db.get_setting(FALLBACK_KEYS_SETTING),
     )
 
     backend = active_backend(config.llm)
@@ -281,13 +284,31 @@ async def get_models() -> ModelsResponse:
 
 def _fallback_view(backup: FallbackModelConfig) -> FallbackModelView:
     """A backup endpoint for the Models page: whether its key is set, never the key."""
+    if backup.api_key is not None:
+        key = backup.api_key.get_secret_value()
+        return FallbackModelView(
+            model=backup.model,
+            api_style=backup.api_style,
+            base_url=backup.base_url,
+            api_key_env="",
+            key_set=True,
+            key_source="stored",
+            # Only for keys long enough that four characters reveal little.
+            key_hint=f"…{key[-4:]}" if len(key) >= 16 else "",
+        )
     return FallbackModelView(
         model=backup.model,
         api_style=backup.api_style,
         base_url=backup.base_url,
         api_key_env=backup.api_key_env,
         key_set=not backup.api_key_env or bool(os.environ.get(backup.api_key_env)),
+        key_source="env" if backup.api_key_env else "none",
     )
+
+
+def _usable_api_key(key: str) -> bool:
+    """1 to 1000 printable ASCII characters, no spaces: safe in a header."""
+    return 0 < len(key) <= 1000 and all(33 <= ord(c) <= 126 for c in key)
 
 
 @router.get("/api/admin/settings", response_model=GlobalSettingsResponse)
@@ -368,13 +389,18 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
     # Backups are checked before anything is written, so a refused list
     # leaves every other setting as it was.
     fallbacks_value: str | None = None
+    fallback_keys_value = ""
     if "fallbacks" in body.model_fields_set:
         from mira.config import MAX_LLM_FALLBACKS
         from mira.dashboard.models_config import (
-            FALLBACK_ENDPOINTS_ENV,
+            FALLBACK_KEYS_SETTING,
             approved_fallback_endpoints,
+            dashboard_endpoint_allowed,
+            dump_fallback_keys,
             dump_fallbacks,
             fallback_approved,
+            load_fallback_keys,
+            normalize_endpoint,
         )
 
         if body.fallbacks is None:
@@ -389,29 +415,76 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
 
             from mira.config import FallbackModelConfig
 
+            saved_keys = load_fallback_keys(_api._app_db.get_setting(FALLBACK_KEYS_SETTING))
+            new_keys: dict[str, str] = {}
             backups: list[FallbackModelConfig] = []
-            for number, row in enumerate(body.fallbacks, start=1):
+            approved = approved_fallback_endpoints()
+            for number, raw_row in enumerate(body.fallbacks, start=1):
+                row = dict(raw_row)
+                # Write-only: never validated into the model, never echoed.
+                typed = row.pop("api_key", None)
+                clear = row.pop("clear_key", False) is True
+                for display_only in ("key_set", "key_source", "key_hint"):
+                    row.pop(display_only, None)
                 try:
-                    backups.append(FallbackModelConfig.model_validate(row))
+                    backup = FallbackModelConfig.model_validate(row)
                 except ValidationError as exc:
                     first = exc.errors(include_input=False, include_url=False)[0]
                     raise HTTPException(
                         status_code=400,
                         detail=f"Backup {number}: {_humanize_pydantic_message(first)}",
                     ) from None
-            approved = approved_fallback_endpoints()
-            for number, backup in enumerate(backups, start=1):
-                if not fallback_approved(backup, approved):
+                typed = typed.strip() if isinstance(typed, str) else ""
+                if typed and not _usable_api_key(typed):
                     raise HTTPException(
                         status_code=400,
                         detail=(
-                            f"Backup {number}: this base URL and key variable are not "
-                            "an approved pair. Approve them on the server in "
-                            f"{FALLBACK_ENDPOINTS_ENV} (base_url=KEY_VARIABLE), or in "
-                            "mira.yaml llm.fallbacks."
+                            f"Backup {number}: the API key must be 1 to 1000 printable "
+                            "characters with no spaces."
                         ),
                     )
+                if backup.api_key_env:
+                    if typed:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Backup {number}: enter an API key or name a server "
+                                "variable, not both."
+                            ),
+                        )
+                    if not fallback_approved(backup, approved):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Backup {number}: this server variable is not approved "
+                                "for this base URL. Enter the API key on this page instead."
+                            ),
+                        )
+                elif not dashboard_endpoint_allowed(backup.base_url):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Backup {number}: this base URL is not allowed "
+                            "(a link-local or cloud metadata address)."
+                        ),
+                    )
+                else:
+                    url = normalize_endpoint(backup.base_url) or ""
+                    key = typed or ("" if clear else saved_keys.get(url, ""))
+                    if key:
+                        if new_keys.get(url, key) != key:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    f"Backup {number}: another backup uses this base URL "
+                                    "with a different API key. Use one key per base URL."
+                                ),
+                            )
+                        new_keys[url] = key
+                backups.append(backup)
             fallbacks_value = dump_fallbacks(backups)
+            # Only keys for base URLs still in the list are kept.
+            fallback_keys_value = dump_fallback_keys(new_keys) if new_keys else ""
     # "" clears the override so mira.yaml is authoritative again. Any other id
     # is stored as-is — the dashboard accepts the same free-form model ids as
     # mira.yaml (the dropdown still guides toward registry models), and the
@@ -434,6 +507,7 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
     settings["review_thinking_mode"] = body.review_thinking_mode or ""
     if fallbacks_value is not None:
         settings["fallback_models"] = fallbacks_value
+        settings[FALLBACK_KEYS_SETTING] = fallback_keys_value
     # Clear "chat" (default) to "" so a stored value never shadows mira.yaml config overrides.
     settings["api_style"] = body.api_style if body.api_style != "chat" else ""
     _api._app_db.set_settings(settings)

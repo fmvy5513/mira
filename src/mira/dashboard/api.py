@@ -416,6 +416,11 @@ class FallbackModelView(BaseModel):
     base_url: str
     api_key_env: str
     key_set: bool
+    # "stored": a key typed on the Models page is saved for this base URL;
+    # "env": read from the server variable api_key_env; "none": no key.
+    key_source: str = "none"
+    # The stored key's last four characters, e.g. "…a1b2". Never the key.
+    key_hint: str = ""
 
 
 class ApprovedEndpointView(BaseModel):

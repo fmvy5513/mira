@@ -1,0 +1,25 @@
+import type { FallbackModelView } from "@/lib/api/settings"
+
+/** A backup row while it is edited on the Models page. */
+export type BackupRow = FallbackModelView & {
+  // A key typed in this session. Never filled from the server.
+  api_key?: string
+  // Remove the key saved for this base URL on the next save.
+  clear_key?: boolean
+  // The base URL the saved key belongs to, as loaded.
+  saved_base_url?: string
+}
+
+/** Give each loaded row the base URL its saved key belongs to. */
+export function withSavedUrl(rows: FallbackModelView[]): BackupRow[] {
+  return rows.map((r) => ({ ...r, saved_base_url: r.base_url }))
+}
+
+/** Whether a saved key will still be used for this row after a save. */
+export function hasSavedKey(row: BackupRow): boolean {
+  return (
+    row.key_source === "stored" &&
+    !row.clear_key &&
+    row.base_url.trim() === (row.saved_base_url ?? row.base_url).trim()
+  )
+}

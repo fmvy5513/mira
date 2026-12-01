@@ -7,13 +7,14 @@ model there; this file picks it up automatically.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 from typing import Literal, NamedTuple
 from urllib.parse import urlsplit
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 from mira.config import (
     _ENV_NAME_RE,
@@ -189,21 +190,101 @@ def fallback_approved(backup: FallbackModelConfig, approved: list[ApprovedEndpoi
     )
 
 
+# Settings row holding the API keys admins typed for backup models, as a JSON
+# object {normalized base URL: key}. It is its own row so no settings dump
+# or Models response ever carries it, and a key is bound to the base URL it
+# was saved for: change the URL and the key is no longer used.
+FALLBACK_KEYS_SETTING = "fallback_keys"
+
+# Hosts a dashboard-typed backup may never point at: cloud metadata services.
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata", "metadata.azure.com"})
+
+
+def dashboard_endpoint_allowed(url: str) -> bool:
+    """Whether an admin may point a backup with its own (or no) key at ``url``.
+
+    No server-held key goes there, so any usable http(s) endpoint is allowed
+    except a link-local address or a cloud metadata host, which can hand out
+    the server's own cloud credentials.
+    """
+    split = _split_endpoint(url)
+    if split is None:
+        return False
+    host = (urlsplit(url.strip()).hostname or "").lower().rstrip(".")
+    if host in _METADATA_HOSTS:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return not (ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def load_fallback_keys(db_value: str | None) -> dict[str, str]:
+    """The stored backup keys, {normalized base URL: key}; {} if unreadable."""
+    if not db_value:
+        return {}
+    try:
+        data = json.loads(db_value)
+    except ValueError:
+        logger.warning("Saved backup model keys are unreadable. Enter them again.")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+
+def dump_fallback_keys(keys: dict[str, str]) -> str:
+    return json.dumps(keys, sort_keys=True)
+
+
+def stored_key_for(backup: FallbackModelConfig, keys: dict[str, str]) -> str | None:
+    """The key an admin saved for this backup's base URL, if any."""
+    if backup.api_key_env:
+        return None
+    normalized = normalize_endpoint(backup.base_url)
+    return keys.get(normalized) if normalized else None
+
+
+def dashboard_fallback_allowed(
+    backup: FallbackModelConfig, approved: list[ApprovedEndpoint]
+) -> bool:
+    """A backup set on the Models page.
+
+    With a key variable it reads a server-held key, so the endpoint must be
+    one the deployment approved for that variable. Without one it sends only
+    the key the admin typed for it (or none), so any endpoint the admin
+    chose is allowed except a metadata or link-local address.
+    """
+    if backup.api_key_env:
+        return fallback_approved(backup, approved)
+    return dashboard_endpoint_allowed(backup.base_url)
+
+
 def resolve_fallbacks(
-    config: LLMConfig, db_value: str | None = None
+    config: LLMConfig, db_value: str | None = None, db_keys: str | None = None
 ) -> tuple[list[FallbackModelConfig], Literal["dashboard", "config"]]:
     """Resolve the backup endpoints: DB → mira.yaml → none.
 
     A stored list (also an empty one, which turns backups off) is the admin's
     override; "" means "use mira.yaml". A stored value that no longer
-    validates falls back to the config and says so in the log.
+    validates falls back to the config and says so in the log. Each stored
+    backup without a key variable gets the key saved for its base URL.
     """
     if db_value:
         try:
             stored = _FALLBACKS.validate_json(db_value)
             approved = approved_fallback_endpoints()
-            if all(fallback_approved(b, approved) for b in stored):
-                return stored, "dashboard"
+            if all(dashboard_fallback_allowed(b, approved) for b in stored):
+                keys = load_fallback_keys(db_keys)
+                attached = []
+                for b in stored:
+                    key = stored_key_for(b, keys)
+                    attached.append(b.model_copy(update={"api_key": SecretStr(key)}) if key else b)
+                return attached, "dashboard"
             logger.warning(
                 "Saved backup models name an endpoint the deployment has not approved. "
                 "Using deployment config."
@@ -333,6 +414,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
     db_style: str | None = None
     db_temperature: str | None = None
     db_fallbacks: str | None = None
+    db_fallback_keys: str | None = None
     if use_dashboard:
         try:
             from mira.dashboard.api import _app_db
@@ -350,13 +432,14 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
                     db_review = _app_db.get_setting("review_model")
                 db_style = _app_db.get_setting("api_style")
                 db_fallbacks = _app_db.get_setting("fallback_models")
+                db_fallback_keys = _app_db.get_setting(FALLBACK_KEYS_SETTING)
         except Exception:
             pass  # DB not available — resolve from config fields alone
 
     # Thinking mode only applies to reviews; other purposes leave it off.
     thinking_mode: str | None = None
     resolved_style = resolve_api_style(base, db_style)
-    fallbacks = resolve_fallbacks(base, db_fallbacks)[0]
+    fallbacks = resolve_fallbacks(base, db_fallbacks, db_fallback_keys)[0]
     if purpose == "indexing":
         resolved = get_indexing_model(base, db_model)
         config_model = base.indexing_model

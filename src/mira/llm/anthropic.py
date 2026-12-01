@@ -198,7 +198,9 @@ class AnthropicProvider:
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "anthropic-version": ANTHROPIC_VERSION}
         env = self.config.api_key_env
-        if env:
+        if self.config.api_key is not None:
+            headers["x-api-key"] = self.config.api_key.get_secret_value()
+        elif env:
             key = os.environ.get(env, "")
             if not key:
                 raise LLMError("no_api_key", api_key_env=env)
