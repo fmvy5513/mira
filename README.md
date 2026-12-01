@@ -273,6 +273,12 @@ llm:
   exempt its host with `NO_PROXY`. Private and internal
   hosts, such as an LLM gateway on the same network, are allowed: only admins
   can change this setting.
+- **Test connection** on each saved backup sends a one-line prompt to that
+  backup the way a review would (its saved key, one attempt, 30-second
+  timeout) and says whether it answered. A failure is named by kind (key
+  refused, unknown model, rate limit, timeout, no connection) with the HTTP
+  status; the endpoint's own error text is never shown. Save first: the test
+  uses the saved backups, not unsaved edits on the page.
 - Two admins saving at once cannot overwrite each other: a save over a newer
   list is refused, and the page asks to reload.
 - A page backup may still name a server variable instead of a key, but only

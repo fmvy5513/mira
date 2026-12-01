@@ -1,4 +1,13 @@
-import { fetchJson, putJson } from "./http"
+import { fetchJson, postJson, putJson } from "./http"
+
+/** What the backup "Test connection" button reports. */
+export type BackupTestResult = {
+  ok: boolean
+  result: string
+  message: string
+  latency_ms: number
+  http_status: number | null
+}
 
 export type IndexingTemperature = number | "omit"
 
@@ -74,6 +83,7 @@ export const settingsApi = {
       approved_fallback_endpoints?: ApprovedEndpoint[]
       fallbacks_rev?: string
       fallback_keys_unreadable?: boolean
+      fallbacks_probe_token?: string
     }>("/api/settings/models"),
 
   saveModels: (
@@ -97,6 +107,14 @@ export const settingsApi = {
       api_style,
       indexing_temperature,
       ...(fallbacks === undefined ? {} : { fallbacks, fallbacks_rev }),
+    }),
+
+  // Send a tiny prompt to one SAVED backup model; `token` names the list the
+  // page shows (fallbacks_probe_token; a stale one is refused, 409).
+  testFallback: (index: number, token: string) =>
+    postJson<BackupTestResult>("/api/settings/models/test-fallback", {
+      index,
+      token,
     }),
 
   getCostEstimate: () =>

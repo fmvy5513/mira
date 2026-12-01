@@ -25,11 +25,7 @@ import {
 import { useParams } from "react-router"
 
 import { api } from "@/lib/api"
-import {
-  type BackupRow,
-  usesServerVariable,
-  withSavedUrl,
-} from "@/lib/backup-rows"
+import { type BackupRow, backupPayload, withSavedUrl } from "@/lib/backup-rows"
 import type {
   ApprovedEndpoint,
   FallbackModel,
@@ -88,6 +84,10 @@ export function SettingsPage() {
   // Bumped on every backup edit, so a refresh that returns after an edit
   // does not overwrite it.
   const fallbackEdits = useRef(0)
+  // True while the backup list on the page differs from the saved one.
+  const [fallbacksDirty, setFallbacksDirty] = useState(false)
+  // Names the saved list the page shows; Test connection sends it back.
+  const [probeToken, setProbeToken] = useState<string | undefined>()
   // Counts saves: a refresh from an older save is dropped.
   const saveGeneration = useRef(0)
 
@@ -142,6 +142,8 @@ export function SettingsPage() {
         setMaxFallbacks(m.max_fallbacks ?? 3)
         setApprovedEndpoints(m.approved_fallback_endpoints ?? [])
         setFallbacksRev(m.fallbacks_rev)
+        setProbeToken(m.fallbacks_probe_token)
+        setFallbacksDirty(false)
         setKeysUnreadable(Boolean(m.fallback_keys_unreadable))
         const temperature = m.indexing_temperature
         setConfigTemperature(m.config_indexing_temperature)
@@ -209,44 +211,12 @@ export function SettingsPage() {
     setFallbacksError("")
     let fallbackPayload: FallbackModel[] | null = null
     if (fallbackMode === "dashboard") {
-      fallbackPayload = fallbacks.map((f) => {
-        const env = usesServerVariable(f)
-        const key = env ? "" : (f.api_key ?? "").trim()
-        const row: FallbackModel = {
-          model: f.model.trim(),
-          api_style: f.api_style,
-          base_url: f.base_url.trim(),
-          api_key_env: env ? f.api_key_env.trim() : "",
-        }
-        if (key) row.api_key = key
-        else if (f.clear_key && !env) row.clear_key = true
-        return row
-      })
-      const noVar = fallbacks.findIndex(
-        (f) => usesServerVariable(f) && !f.api_key_env.trim()
-      )
-      if (noVar >= 0) {
-        setFallbacksError(
-          `Backup ${noVar + 1}: enter the server variable name, or enter a key instead.`
-        )
+      const built = backupPayload(fallbacks)
+      if ("error" in built) {
+        setFallbacksError(built.error)
         return
       }
-      const bad = fallbackPayload.findIndex((f) => !f.model || !f.base_url)
-      if (bad >= 0) {
-        setFallbacksError(
-          `Backup ${bad + 1}: enter a model and a base URL, or remove it.`
-        )
-        return
-      }
-      const badKey = fallbackPayload.findIndex(
-        (f) => f.api_key !== undefined && /[^\x21-\x7e]/.test(f.api_key)
-      )
-      if (badKey >= 0) {
-        setFallbacksError(
-          `Backup ${badKey + 1}: the API key must be printable characters with no spaces.`
-        )
-        return
-      }
+      fallbackPayload = built.rows
     }
     setSavingModels(true)
     setModelsSaved(false)
@@ -269,7 +239,10 @@ export function SettingsPage() {
       // This save's own revision: the next save from this page names it.
       if (saved.fallbacks_rev) setFallbacksRev(saved.fallbacks_rev)
       // The typed keys are saved: clear them from the page at once.
+      // The list changed: test again once the refresh below names it.
+      setProbeToken(undefined)
       if (fallbackEdits.current === editsAtSave) {
+        setFallbacksDirty(false)
         setFallbacks((rows) =>
           rows.map((r) => ({ ...r, api_key: "", clear_key: false }))
         )
@@ -286,6 +259,7 @@ export function SettingsPage() {
           // another admin's revision without their mode or rows would let
           // this page undo their save without a conflict.
           setFallbacksRev(m.fallbacks_rev)
+          setProbeToken(m.fallbacks_probe_token)
           setFallbackMode(
             m.fallbacks_source === "dashboard" ? "dashboard" : "config"
           )
@@ -812,11 +786,13 @@ export function SettingsPage() {
               mode={fallbackMode}
               onModeChange={(m) => {
                 fallbackEdits.current += 1
+                setFallbacksDirty(true)
                 setFallbackMode(m)
               }}
               rows={fallbacks}
               onRowsChange={(rows) => {
                 fallbackEdits.current += 1
+                setFallbacksDirty(true)
                 setFallbacks(rows)
               }}
               configRows={configFallbacks}
@@ -825,6 +801,11 @@ export function SettingsPage() {
               keysUnreadable={keysUnreadable}
               max={maxFallbacks}
               error={fallbacksError}
+              canTest={
+                !fallbacksDirty && !savingModels && probeToken !== undefined
+              }
+              testKey={probeToken ?? ""}
+              onTest={(i) => api.testFallback(i, probeToken ?? "")}
             />
             {!modelsLoaded && !modelsError && (
               <p role="status" className="text-sm text-muted-foreground">

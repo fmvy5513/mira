@@ -146,6 +146,10 @@ class GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+class ProxyRefusedError(httpx.ConnectError):
+    """A dashboard-set backup asked to go through the server's proxy."""
+
+
 class ProxyRefusedTransport(httpx.AsyncBaseTransport):
     """A proxy route a dashboard-set backup may not use.
 
@@ -155,7 +159,7 @@ class ProxyRefusedTransport(httpx.AsyncBaseTransport):
     """
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError(
+        raise ProxyRefusedError(
             "This server sends LLM traffic through a proxy. A backup set on the "
             "dashboard does not use the proxy; set this backup in mira.yaml.",
             request=request,
