@@ -257,13 +257,30 @@ def set_status(db: Any, job_id: int, status: str, code: str = "") -> None:
     )
 
 
-def requeue(db: Any, job_id: int, source: str) -> None:
+def requeue(db: Any, job_id: int, source: str) -> bool:
+    """Put a still-active job back in the queue. False when another event
+    closed or superseded it in the meantime (the caller must not run it)."""
     now = time.time()
     _run(
         db,
-        "UPDATE review_jobs SET status=?, source=?, updated_at=? WHERE id=?",
+        "UPDATE review_jobs SET status=?, source=?, updated_at=? "
+        "WHERE id=? AND status IN ('queued','running')",
         (QUEUED, source, now, job_id),
     )
+    job = get_job(db, job_id)
+    return job is not None and job.status == QUEUED and job.source == source
+
+
+def abandon_active_before(db: Any, before: float, code: str) -> int:
+    """Mark every queued/running job created before ``before`` abandoned.
+
+    Used when startup recovery is switched off: rows a dead process left
+    active would otherwise block the sweep from ever retrying their head.
+    """
+    jobs = [j for j in list_active(db) if j.created_at <= before]
+    for job in jobs:
+        set_status(db, job.id, ABANDONED, code)
+    return len(jobs)
 
 
 def list_active(db: Any, platform: str = "github") -> list[ReviewJob]:
@@ -304,6 +321,18 @@ def has_done_job(db: Any, owner: str, repo: str, pr_number: int, head_sha: str) 
     return bool(rows)
 
 
+def has_job_for_other_head(db: Any, owner: str, repo: str, pr_number: int, head_sha: str) -> bool:
+    """True when this PR already had a review job for a different head."""
+    rows = _run(
+        db,
+        "SELECT 1 FROM review_jobs WHERE owner=? AND repo=? AND pr_number=? AND head_sha<>? "
+        "LIMIT 1",
+        (owner, repo, pr_number, head_sha),
+        fetch=True,
+    )
+    return bool(rows)
+
+
 def failed_attempts(db: Any, owner: str, repo: str, pr_number: int, head_sha: str) -> int:
     rows = _run(
         db,
@@ -335,38 +364,58 @@ def purge_old(db: Any, max_age_seconds: float) -> None:
 RETARGET_SOURCE = "retarget"
 
 
+def _record_from_payload(payload: dict[str, Any], full_diff: bool) -> tuple[Any, int | None]:
+    pr = payload.get("pull_request") or {}
+    head_sha = (pr.get("head") or {}).get("sha") or ""
+    if not head_sha:
+        return None, None
+    from mira.platforms.index_handlers import _get_app_db
+
+    db = _get_app_db()
+    repo = payload.get("repository") or {}
+    job_id = record_job(
+        db,
+        owner=(repo.get("owner") or {}).get("login", ""),
+        repo=repo.get("name", ""),
+        pr_number=int(pr.get("number") or 0),
+        head_sha=head_sha,
+        installation_id=int((payload.get("installation") or {}).get("id") or 0),
+        pr_title=pr.get("title") or "",
+        source=RETARGET_SOURCE if full_diff else "webhook",
+    )
+    if full_diff and job_id is not None:
+        # An active job reused for this head keeps its old source: mark it.
+        _run(
+            db,
+            "UPDATE review_jobs SET source=? WHERE id=?",
+            (RETARGET_SOURCE, job_id),
+        )
+    return db, job_id
+
+
+def queue_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> int | None:
+    """Record a queued job for an accepted webhook, before it is acknowledged.
+
+    The background handler's :func:`begin_from_payload` then reuses the row.
+    """
+    try:
+        return _record_from_payload(payload, full_diff)[1]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("review job queue failed: %s", error_code(exc))
+        return None
+
+
 def begin_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> int | None:
-    """Record + mark running the job for a ``pull_request`` webhook payload.
+    """Record (or reuse the queued row) + mark running the job for a
+    ``pull_request`` webhook payload.
 
     ``full_diff`` marks the job as a retarget review, so a restart resumes it
     as a full review instead of treating the unchanged head as reviewed.
     """
     try:
-        pr = payload.get("pull_request") or {}
-        head_sha = (pr.get("head") or {}).get("sha") or ""
-        if not head_sha:
+        db, job_id = _record_from_payload(payload, full_diff)
+        if job_id is None:
             return None
-        from mira.platforms.index_handlers import _get_app_db
-
-        db = _get_app_db()
-        repo = payload.get("repository") or {}
-        job_id = record_job(
-            db,
-            owner=(repo.get("owner") or {}).get("login", ""),
-            repo=repo.get("name", ""),
-            pr_number=int(pr.get("number") or 0),
-            head_sha=head_sha,
-            installation_id=int((payload.get("installation") or {}).get("id") or 0),
-            pr_title=pr.get("title") or "",
-            source=RETARGET_SOURCE if full_diff else "webhook",
-        )
-        if full_diff and job_id is not None:
-            # An active job reused for this head keeps its old source: mark it.
-            _run(
-                db,
-                "UPDATE review_jobs SET source=? WHERE id=?",
-                (RETARGET_SOURCE, job_id),
-            )
         mark_running(db, job_id)
         return job_id
     except Exception as exc:  # noqa: BLE001
@@ -374,13 +423,42 @@ def begin_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> i
         return None
 
 
-def complete_job(job_id: int | None, exc: BaseException | None = None) -> None:
-    """Close the job opened by :func:`begin_from_payload`."""
+def not_run_code(result: Any) -> str:
+    """Why a review attempt produced no review of its head, or ``""``.
+
+    ``None`` means another review held the PR's slot or the pending retry was
+    dropped; a ``superseded`` result means the head moved while it ran.
+    """
+    if result is None:
+        return "NOT_RUN"
+    if getattr(result, "superseded", False):
+        return "HEAD_MOVED"
+    return ""
+
+
+def complete_job(
+    job_id: int | None, exc: BaseException | None = None, *, not_run: str = ""
+) -> None:
+    """Close the job opened by :func:`begin_from_payload`.
+
+    ``not_run`` (a code from :func:`not_run_code`) closes it ``superseded``
+    instead of ``done``: the head was not reviewed, so the sweep may retry it.
+    """
     if job_id is None:
         return
     try:
         from mira.platforms.index_handlers import _get_app_db
 
-        finish_job(_get_app_db(), job_id, exc)
+        db = _get_app_db()
+        if not_run and exc is None:
+            now = time.time()
+            _run(
+                db,
+                "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? "
+                "WHERE id=? AND status IN ('queued','running')",
+                (SUPERSEDED, not_run[:64], now, now, job_id),
+            )
+            return
+        finish_job(db, job_id, exc)
     except Exception as err:  # noqa: BLE001
         logger.warning("review job complete failed: %s", error_code(err))

@@ -15,7 +15,7 @@ from mira.models import (
     UnresolvedThread,
 )
 
-CheckConclusion = Literal["success", "failure", "neutral"]
+CheckConclusion = Literal["success", "failure", "neutral", "cancelled"]
 CHECK_RUN_NAME = "Mira"
 
 

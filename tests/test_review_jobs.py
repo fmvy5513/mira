@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pathlib
 import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -94,6 +95,37 @@ class TestLifecycle:
         # A payload with no head SHA is simply not tracked.
         assert review_jobs.begin_from_payload({"pull_request": {"number": 1}}) is None
 
+    def test_queued_before_ack_is_reused_by_the_handler(self, db, monkeypatch):
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        payload: dict[str, Any] = {
+            "installation": {"id": 3},
+            "pull_request": {"number": 9, "title": "t", "head": {"sha": "d" * 40}},
+            "repository": {"owner": {"login": "o"}, "name": "r"},
+        }
+        queued = review_jobs.queue_from_payload(payload)
+        assert _status(db, queued) == "queued"
+        assert review_jobs.begin_from_payload(payload) == queued
+        assert _status(db, queued) == "running"
+
+    @pytest.mark.parametrize(
+        ("result", "code"),
+        [(None, "NOT_RUN"), (MagicMock(superseded=True), "HEAD_MOVED")],
+    )
+    def test_review_that_did_not_run_is_not_done(self, db, monkeypatch, result, code):
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        review_jobs.complete_job(jid, not_run=review_jobs.not_run_code(result))
+        job = review_jobs.get_job(db, jid)
+        assert (job.status, job.error_code) == ("superseded", code)
+        assert not review_jobs.has_done_job(db, "o", "r", 1, "a" * 40)
+
+    def test_a_real_review_is_done(self, db, monkeypatch):
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        jid = _job(db)
+        review_jobs.complete_job(jid, not_run=review_jobs.not_run_code(MagicMock(superseded=False)))
+        assert _status(db, jid) == "done"
+
 
 # ── recovery ────────────────────────────────────────────────────────────
 
@@ -159,7 +191,8 @@ class TestRecovery:
         assert payload["pull_request"]["head"]["sha"] == "a" * 40
         assert payload["installation"]["id"] == 7
         # The dead run's check is closed before the new review starts its own.
-        assert provider.finished and provider.finished[0][1] == "neutral"
+        # Cancelled, not neutral: an unfinished review is not a passing check.
+        assert provider.finished and provider.finished[0][1] == "cancelled"
         assert "review" in provider.finished[0][2]
         assert _status(db, jid) == "queued"  # the handler's begin marks it running
 
@@ -252,7 +285,7 @@ class TestRecovery:
         assert job.status == "running"
 
     async def test_off_switch(self, db, app_auth, monkeypatch):
-        _job(db)
+        jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
         handler = AsyncMock()
@@ -261,6 +294,64 @@ class TestRecovery:
         )
         handler.assert_not_awaited()
         assert provider.finished == []
+        # Not resumed, but no longer "active": the sweep may retry the head.
+        job = review_jobs.get_job(db, jid)
+        assert (job.status, job.error_code) == ("abandoned", "RESUME_OFF")
+        assert not review_jobs.has_active_job(db, "o", "r", 1, "a" * 40)
+
+    async def test_paused_since_is_not_resumed(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref(labels=["mira-paused"]))
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert stats["abandoned"] == 1
+        job = review_jobs.get_job(db, jid)
+        assert (job.status, job.error_code) == ("abandoned", "NOT_RESUMED_PAUSED")
+
+    async def test_unknown_labels_are_not_resumed(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref(labels_known=False))
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert review_jobs.get_job(db, jid).error_code == "NOT_RESUMED_LABELS_UNKNOWN"
+
+    async def test_resume_uses_the_prs_own_visibility(self, db, app_auth, monkeypatch):
+        _job(db)
+        provider = FakeProvider(open_pr=_ref(private=False))
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        payload = handler.await_args.args[0]
+        assert payload["repository"]["private"] is False
+
+    async def test_job_closed_meanwhile_is_not_run(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_requeue = review_jobs.requeue
+
+        def closing_requeue(d, job_id, source):
+            review_jobs.set_status(d, job_id, review_jobs.SUPERSEDED)
+            return real_requeue(d, job_id, source)
+
+        monkeypatch.setattr(review_jobs, "requeue", closing_requeue)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert stats["resumed"] == 0
+        assert _status(db, jid) == "superseded"
 
 
 # ── sweep ───────────────────────────────────────────────────────────────
@@ -327,6 +418,38 @@ class TestSweep:
         assert (await run([_ref()], cfg))["enqueued"] == 0
         assert (await run([_ref(author="x", body="@mira ignore")]))["enqueued"] == 0
 
+    async def test_author_filters_skip_because_the_pusher_is_unknown(self, db, sweep_env):
+        # The webhook filters on the pusher, which a listed PR does not carry.
+        run, handler = sweep_env
+        cfg = MiraConfig()
+        cfg.filter.allowed_authors = ["dev"]
+        assert (await run([_ref(author="dev")], cfg))["enqueued"] == 0
+        handler.assert_not_awaited()
+
+    async def test_unknown_labels_skip(self, db, sweep_env):
+        run, handler = sweep_env
+        assert (await run([_ref(labels_known=False)]))["enqueued"] == 0
+
+    async def test_synchronize_off_skips_a_pushed_head(self, db, sweep_env):
+        run, handler = sweep_env
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        # An earlier job for another head: this head came from a push.
+        old = _job(db, sha="b" * 40)
+        review_jobs.finish_job(db, old, RuntimeError("x"))
+        assert (await run([_ref()], cfg))["enqueued"] == 0
+
+    async def test_synchronize_off_still_reviews_the_opening_head(self, db, sweep_env):
+        run, handler = sweep_env
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        assert (await run([_ref()], cfg))["enqueued"] == 1
+
+    async def test_sweep_uses_the_prs_own_visibility(self, db, sweep_env):
+        run, handler = sweep_env
+        await run([_ref(private=False)])
+        assert handler.await_args.args[0]["repository"]["private"] is False
+
     async def test_old_pr_is_not_swept(self, db, sweep_env):
         run, handler = sweep_env
         old = _ref(updated_at=time.time() - 10 * 86400)
@@ -349,3 +472,53 @@ class TestSweep:
         # The webhook path does not skip drafts, so neither does the sweep.
         run, handler = sweep_env
         assert (await run([_ref(draft=True)]))["enqueued"] == 1
+
+
+# ── provider + webhook details ─────────────────────────────────────────
+
+
+def _gh_pr(labels_error: bool = False, private: object = True) -> MagicMock:
+    pr = MagicMock()
+    pr.number = 4
+    pr.title = "t"
+    pr.body = ""
+    pr.head.sha = "e" * 40
+    pr.head.ref = "feat"
+    pr.base.ref = "main"
+    pr.base.repo.private = private
+    pr.user.login = "dev"
+    pr.draft = False
+    pr.html_url = "https://github.com/o/r/pull/4"
+    pr.updated_at = None
+    if labels_error:
+        type(pr).labels = property(lambda _self: (_ for _ in ()).throw(RuntimeError("boom")))
+    else:
+        pr.labels = []
+    return pr
+
+
+def test_open_pr_ref_reports_unreadable_labels_as_unknown() -> None:
+    from mira.providers.github import _open_pr_ref
+
+    ref = _open_pr_ref(_gh_pr(labels_error=True))
+    assert ref.labels == [] and ref.labels_known is False
+    ok = _open_pr_ref(_gh_pr())
+    assert ok.labels_known is True
+
+
+def test_open_pr_ref_carries_the_repo_visibility() -> None:
+    from mira.providers.github import _open_pr_ref
+
+    assert _open_pr_ref(_gh_pr(private=False)).private is False
+    assert _open_pr_ref(_gh_pr(private=True)).private is True
+    assert _open_pr_ref(_gh_pr(private="?")).private is None
+
+
+def test_webhook_source_has_no_control_characters() -> None:
+    # A literal TAB/BACKSPACE once replaced "\t" and "\b" in the ignore-marker
+    # regex, so "@mira ignore" stopped matching when a retry re-checked the PR.
+    import mira.platforms.github.webhook as webhook
+
+    text = pathlib.Path(webhook.__file__).read_text(encoding="utf-8")
+    assert "\x08" not in text
+    assert "\t" not in text

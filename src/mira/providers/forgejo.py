@@ -431,7 +431,12 @@ class ForgejoProvider(BaseProvider):
             return
         # Forgejo's commit statuses accept success/failure/error | pending;
         # "neutral" (completed with warnings) renders as a success.
-        state = {"success": "success", "failure": "failure", "neutral": "success"}[conclusion]
+        state = {
+            "success": "success",
+            "failure": "failure",
+            "neutral": "success",
+            "cancelled": "error",
+        }[conclusion]
         payload: dict[str, str] = {
             "state": state,
             "context": CHECK_RUN_NAME,
