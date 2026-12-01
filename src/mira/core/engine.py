@@ -35,6 +35,7 @@ from mira.core.review_retry import (
     RetryAttempt,
     format_delay,
     is_transient_error,
+    merge_carried_failures,
     result_needs_retry,
     safe_failure_reason,
 )
@@ -83,6 +84,10 @@ from mira.providers.base import BaseProvider, CheckConclusion
 from mira.security.secrets_scan import scan_secrets
 
 logger = logging.getLogger(__name__)
+
+
+class _HeadMoved(Exception):
+    """The PR head moved while this review was reading the diff."""
 
 
 def _audit_drop(c: ReviewComment, stage: str, reason: str = "") -> dict:
@@ -624,6 +629,8 @@ class ReviewEngine:
         # Set by the retry loop (``run_with_retry``) so the check run can say
         # "retrying (attempt 2 of 3)"; ``None`` for a one-shot review.
         self.retry_info: RetryAttempt | None = None
+        # When set, the attempt reviews only this head commit (webhook retries).
+        self.expected_head_sha: str = ""
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
@@ -665,7 +672,7 @@ class ReviewEngine:
             "failure",
             "Code Review Failed",
             "The review stopped due to an unexpected error and did not produce findings. "
-            "Comment `{mention} review-rest` to retry.",
+            "Comment `{mention} {rest}` to retry.",
         ),
         "neutral": (
             "neutral",
@@ -723,6 +730,26 @@ class ReviewEngine:
             return "skipped"
         return "success" if result.comments else "no_findings"
 
+    @staticmethod
+    def _rest_command(pr_info: PRInfo) -> str:
+        """``review-rest`` only when saved progress has files left to resume.
+
+        An attempt that raised before saving progress has nothing to resume
+        (``review-rest`` would say every file is covered), so a full ``review``
+        is the right retry.
+        """
+        try:
+            from mira.dashboard.api import _app_db
+
+            progress = _app_db.get_pr_review_progress(
+                pr_info.owner, pr_info.repo, pr_info.number, platform=pr_info.platform
+            )
+            if progress and progress.skipped_paths:
+                return "review-rest"
+        except Exception as exc:
+            logger.debug("Could not read review progress: %s", exc)
+        return "review"
+
     def _retry_pending(self) -> bool:
         info = self.retry_info
         return info is not None and info.will_retry
@@ -737,13 +764,27 @@ class ReviewEngine:
         """Best-effort: start a check run for the head commit; never fails a review."""
         if self.dry_run or self.provider is None or not pr_info.head_sha:
             return None
+        info = self.retry_info
         try:
-            return await self.provider.start_check_run(
+            if info is not None and info.state.check_run_id is not None:
+                # A retry keeps the run it started: it stayed in progress.
+                run_id = info.state.check_run_id
+                await self.provider.update_check_run(
+                    pr_info,
+                    run_id,
+                    title=f"Code Review In Progress{self._attempt_suffix()}",
+                    summary="Mira is analyzing your code changes…",
+                )
+                return run_id
+            run_id = await self.provider.start_check_run(
                 pr_info,
                 title=f"Code Review In Progress{self._attempt_suffix()}",
                 summary="Mira is analyzing your code changes…",
                 details_url=pr_info.url,
             )
+            if info is not None:
+                info.state.check_run_id = run_id
+            return run_id
         except Exception as exc:
             logger.warning("Failed to start check run for %s: %s", pr_info.url, exc)
             return None
@@ -785,6 +826,7 @@ class ReviewEngine:
         status_key: str,
         result: ReviewResult | None,
         error: BaseException | None,
+        rest: str = "review-rest",
     ) -> tuple[CheckConclusion, str, str]:
         """Conclusion, title and summary for the finished check run.
 
@@ -804,7 +846,7 @@ class ReviewEngine:
                 f"Attempt {info.number} of {info.max_attempts} hit a temporary "
                 f"problem{reason}. Mira will retry automatically in about "
                 f"{format_delay(info.next_delay)} (attempt {nxt} of {info.max_attempts}). "
-                f"You can also comment `{mention} review-rest`.",
+                f"You can also comment `{mention} {rest}`.",
             )
         if status_key == "no_findings":
             files = result.reviewed_files if result else 0
@@ -826,7 +868,7 @@ class ReviewEngine:
             reason = (result.skipped_reason or "Nothing to review").rstrip(".")
             return ("success", "Code Review Skipped", f"{reason}. No review was needed.")
         conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
-        summary = summary.format(mention=mention)
+        summary = summary.replace("{rest}", rest).format(mention=mention)
         if status_key in {"failure", "review_failed"} and error is not None:
             summary += f" Reason: {safe_failure_reason(error)}"
         if status_key in {"failure", "review_failed"} and info is not None and info.number > 1:
@@ -844,10 +886,21 @@ class ReviewEngine:
         """Best-effort: complete the check run (success/failure/neutral)."""
         if run_id is None:
             return
-        conclusion, title, summary = self._check_text(status_key, result, error)
+        rest = self._rest_command(pr_info) if result is None else "review-rest"
+        conclusion, title, summary = self._check_text(status_key, result, error, rest)
         details = self._check_details(result)
         info = self.retry_info
-        if info is not None and info.number > 1 and status_key != "retrying":
+        if status_key == "retrying":
+            # Never complete the run while a retry is pending: any conclusion
+            # (even neutral) can satisfy a required check. Keep it in progress.
+            try:
+                await self.provider.update_check_run(  # type: ignore[union-attr]
+                    pr_info, run_id, title=title, summary=summary
+                )
+            except Exception as exc:
+                logger.warning("Failed to update check run for %s: %s", pr_info.url, exc)
+            return
+        if info is not None and info.number > 1:
             note = f"completed on attempt {info.number} of {info.max_attempts}"
             details = f"{details} · {note}" if details else note
         try:
@@ -977,6 +1030,17 @@ class ReviewEngine:
         pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
 
+        if (
+            self.expected_head_sha
+            and pr_info.head_sha
+            and pr_info.head_sha != self.expected_head_sha
+        ):
+            # The head moved after this attempt was queued; the newer head gets
+            # its own review, so this one reviews nothing.
+            logger.info("Review of %s superseded by a newer head commit", pr_url)
+            held = self.retry_info.state.check_run_id if self.retry_info else None
+            return await self._superseded(pr_info, held)
+
         delivery_handle = None
         if not self.dry_run:
             try:
@@ -996,14 +1060,56 @@ class ReviewEngine:
         run_id = await self._start_check(pr_info)
         try:
             result = await self._review_pr(pr_info)
+        except _HeadMoved:
+            # The diff was read after a newer push: it is not this commit's
+            # diff, so this commit gets no verdict from it.
+            logger.info("Review of %s superseded: the head moved while reading the diff", pr_url)
+            await finish_delivery(None)
+            return await self._superseded(pr_info, run_id)
         except BaseException as exc:
             await finish_delivery(None)
             key = "retrying" if self._retry_pending() and is_transient_error(exc) else "failure"
             await self._finish_check(pr_info, run_id, key, None, error=exc)
             raise
+        if self.retry_info is not None and self.retry_info.state.carried_failures:
+            # A resumed attempt reviewed only the retryable paths; failures a
+            # retry cannot fix still count against the final outcome.
+            merge_carried_failures(result, self.retry_info.state.carried_failures)
         await finish_delivery(result)
         await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
         return result
+
+    async def _superseded(self, pr_info: PRInfo, run_id: int | None) -> ReviewResult:
+        """Close this commit's check as superseded; the newer head has its own review."""
+        if run_id is not None and self.provider is not None:
+            try:
+                await self.provider.finish_check_run(
+                    pr_info,
+                    run_id,
+                    "neutral",
+                    title="Code Review Superseded",
+                    summary="A newer push replaced this commit. The new commit has its own review.",
+                )
+            except Exception as exc:
+                logger.warning("Failed to close check run for %s: %s", pr_info.url, exc)
+        return ReviewResult(
+            summary="Superseded by a newer push.",
+            skipped_reason="Superseded by a newer push",
+            superseded=True,
+        )
+
+    async def _ensure_head_unchanged(self, pr_info: PRInfo) -> None:
+        """Raise _HeadMoved when the PR head is no longer the commit under review.
+
+        Run after the diff is read: the diff APIs serve the PR's CURRENT head,
+        so a push between reading the metadata and reading the diff would
+        otherwise pair the newer diff with the older commit's check.
+        """
+        if not pr_info.head_sha or self.provider is None:
+            return
+        now = await self.provider.get_pr_info(pr_info.url)
+        if now.head_sha and now.head_sha != pr_info.head_sha:
+            raise _HeadMoved(now.head_sha)
 
     async def _review_pr(self, pr_info: PRInfo) -> ReviewResult:
         """Core review pipeline: review the fetched PR and post results.
@@ -1038,6 +1144,8 @@ class ReviewEngine:
             _resolve_threads(),
             self.provider.get_pr_diff(pr_info),
         )
+
+        await self._ensure_head_unchanged(pr_info)
 
         threads_checked, llm_resolved, unresolved_threads, thread_decisions = thread_result
 

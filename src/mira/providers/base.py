@@ -136,6 +136,22 @@ class BaseProvider(abc.ABC):
         """
         return None
 
+    async def update_check_run(
+        self,
+        pr_info: PRInfo,
+        run_id: int | None,
+        *,
+        title: str = "",
+        summary: str = "",
+    ) -> None:
+        """Change the text of a check run that stays in progress.
+
+        Used while a review waits to retry, so the run never shows a
+        conclusion (which could satisfy a required check) before the final
+        outcome. Platforms without an updatable run ignore it.
+        """
+        return
+
     async def finish_check_run(
         self,
         pr_info: PRInfo,

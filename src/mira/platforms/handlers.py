@@ -104,11 +104,12 @@ async def run_pr_review(
     repo: str,
     number: int,
     pr_url: str,
-    is_private: bool,
+    is_private: bool | None,
     bot_name: str,
     platform: str = "github",
     pr_title: str = "",
     retry: RetryAttempt | None = None,
+    expected_head_sha: str = "",
 ) -> ReviewResult | None:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -131,42 +132,47 @@ async def run_pr_review(
         logger.info("Review already in progress for %s, skipping", pr_url)
         return None
 
-    config = load_config()
-    from mira.dashboard.models_config import llm_config_for
-
-    llm = create_llm(llm_config_for("review", config.llm))
-    indexing_llm = create_llm(llm_config_for("indexing", config.llm))
-    security_llm = create_llm(llm_config_for("security", config.llm))
-    engine = ReviewEngine(
-        config=config,
-        llm=llm,
-        provider=provider,
-        bot_name=bot_name,
-        indexing_llm=indexing_llm,
-        security_llm=security_llm,
-    )
-    if retry is not None:
-        engine.retry_info = retry
-        if retry.resume_paths:
-            engine._review_only_paths = set(retry.resume_paths)  # type: ignore[attr-defined]
-
-    from mira.dashboard.api import _app_db
-
-    # Keep visibility current — the blast-radius filter relies on it to avoid
-    # naming private repos in a public repo's review.
+    # Any failure after the claim (setup included) must release the slot.
     try:
-        _app_db.set_repo_visibility(owner, repo, is_private, platform=platform)
-    except sqlite3.OperationalError as exc:
-        logger.debug("set_repo_visibility failed (ignored): %s", exc)
+        config = load_config()
+        from mira.dashboard.models_config import llm_config_for
 
-    repo_record = _app_db.get_repo(owner, repo, platform=platform)
-    is_indexed = bool(repo_record and repo_record.status == "ready")
+        llm = create_llm(llm_config_for("review", config.llm))
+        indexing_llm = create_llm(llm_config_for("indexing", config.llm))
+        security_llm = create_llm(llm_config_for("security", config.llm))
+        engine = ReviewEngine(
+            config=config,
+            llm=llm,
+            provider=provider,
+            bot_name=bot_name,
+            indexing_llm=indexing_llm,
+            security_llm=security_llm,
+        )
+        engine.expected_head_sha = expected_head_sha
+        if retry is not None:
+            engine.retry_info = retry
+            if retry.resume_paths:
+                engine._review_only_paths = set(retry.resume_paths)  # type: ignore[attr-defined]
 
-    logger.info("Reviewing %s (indexed=%s)", pr_url, is_indexed)
-    try:
+        from mira.dashboard.api import _app_db
+
+        # Keep visibility current — the blast-radius filter relies on it to avoid
+        # naming private repos in a public repo's review. ``None`` = unknown (a
+        # retry does not replay the original event's value).
+        if is_private is not None:
+            try:
+                _app_db.set_repo_visibility(owner, repo, is_private, platform=platform)
+            except sqlite3.OperationalError as exc:
+                logger.debug("set_repo_visibility failed (ignored): %s", exc)
+
+        repo_record = _app_db.get_repo(owner, repo, platform=platform)
+        is_indexed = bool(repo_record and repo_record.status == "ready")
+
+        logger.info("Reviewing %s (indexed=%s)", pr_url, is_indexed)
         result = await engine.review_pr(pr_url)
         # A partly failed review that will be retried is not "completed".
-        if retry is not None and retry.will_retry and result_needs_retry(result):
+        will_retry = bool(retry is not None and retry.will_retry and result_needs_retry(result))
+        if will_retry:
             review_tracker.fail(repo_full, number, "incomplete; retrying")
         else:
             review_tracker.complete(repo_full, number)
@@ -179,6 +185,11 @@ async def run_pr_review(
     # would repeat on every push.
 
     logger.info("Review complete for %s", pr_url)
+
+    # Outbound events describe the FINAL outcome: a partial attempt that will
+    # be retried, or one superseded by a newer push, reports nothing here.
+    if will_retry or result.superseded:
+        return result
 
     from mira.models import Severity, build_review_stats
     from mira.outbound_webhooks import (
@@ -236,12 +247,30 @@ def _manual_review_reply(result: Any, actor: str, mention: str) -> str:
     return f"> @{actor}: review done. Reviewed {what} and found no issues."
 
 
-def _manual_failure_reply(actor: str, mention: str, exc: BaseException) -> str:
-    """Reply for a manual review that raised. Safe reason only, never ``str(exc)``."""
+def _manual_failure_reply(
+    actor: str, mention: str, exc: BaseException, *, has_progress: bool = False
+) -> str:
+    """Reply for a manual review that raised. Safe reason only, never ``str(exc)``.
+
+    ``review-rest`` resumes saved progress; with none saved it would claim every
+    file is covered, so a full ``review`` is recommended instead.
+    """
+    cmd = "review-rest" if has_progress else "review"
     return (
         f"> @{actor}: the review failed. {safe_failure_reason(exc)} "
-        f"Comment `{mention} review-rest` to retry."
+        f"Comment `{mention} {cmd}` to retry."
     )
+
+
+def _has_resumable_progress(owner: str, repo: str, number: int, platform: str) -> bool:
+    try:
+        from mira.dashboard.api import _app_db
+
+        progress = _app_db.get_pr_review_progress(owner, repo, number, platform=platform)
+        return bool(progress and progress.skipped_paths)
+    except Exception as exc:
+        logger.debug("Could not read review progress: %s", exc)
+        return False
 
 
 async def _reply_to_command(provider: Any, pr_url: str, text: str) -> None:
@@ -308,11 +337,20 @@ async def run_pr_command(
         logger.info("Help requested on %s by @%s", pr_url, actor)
         return
 
+    progress = None
     if is_review_rest:
         from mira.dashboard.api import _app_db
 
         progress = _app_db.get_pr_review_progress(owner, repo, number, platform=platform)
-        if not progress or not progress.skipped_paths:
+        if not progress:
+            # Nothing recorded (e.g. the earlier attempt raised before saving
+            # progress): there is nothing to resume, so run a full review.
+            logger.info("review-rest on %s has no recorded progress; full review", pr_url)
+            is_review_rest = False
+            is_review = True
+
+    if is_review_rest and progress is not None:
+        if not progress.skipped_paths:
             pr_info_for_reply = await provider.get_pr_info(pr_url)
             await provider.post_comment(
                 pr_info_for_reply,
@@ -342,7 +380,14 @@ async def run_pr_command(
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
             await _reply_to_command(
-                provider, pr_url, _manual_failure_reply(actor, f"@{bot_name}", exc)
+                provider,
+                pr_url,
+                _manual_failure_reply(
+                    actor,
+                    f"@{bot_name}",
+                    exc,
+                    has_progress=_has_resumable_progress(owner, repo, number, platform),
+                ),
             )
             raise
         await _reply_to_command(
@@ -368,7 +413,14 @@ async def run_pr_command(
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
             await _reply_to_command(
-                provider, pr_url, _manual_failure_reply(actor, f"@{bot_name}", exc)
+                provider,
+                pr_url,
+                _manual_failure_reply(
+                    actor,
+                    f"@{bot_name}",
+                    exc,
+                    has_progress=_has_resumable_progress(owner, repo, number, platform),
+                ),
             )
             raise
         await _reply_to_command(

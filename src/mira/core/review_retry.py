@@ -24,14 +24,14 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from mira.exceptions import LLMError, MiraError, NonRetriableLLMError, ProviderError
 
 if TYPE_CHECKING:
     from mira.config import ReviewConfig
-    from mira.models import ReviewResult
+    from mira.models import ChunkFailure, ReviewResult
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,17 @@ class RetryPolicy:
         return self.delays[min(attempt - 1, len(self.delays) - 1)]
 
 
+@dataclass
+class RetryState:
+    """Mutable state shared by every attempt of one retry loop."""
+
+    # The check run kept in progress across attempts (reused, not recreated).
+    check_run_id: int | None = None
+    # Failures a retry cannot fix (e.g. chunk budget): carried forward so the
+    # final outcome still reports them as incomplete.
+    carried_failures: list[ChunkFailure] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class RetryAttempt:
     """What one review attempt needs to know about the retry loop."""
@@ -94,6 +105,7 @@ class RetryAttempt:
     # Seconds the loop will wait if this attempt fails transiently; ``None``
     # when no attempt remains.
     next_delay: float | None = None
+    state: RetryState = field(default_factory=RetryState)
 
     @property
     def will_retry(self) -> bool:
@@ -142,6 +154,34 @@ def retryable_paths(result: object) -> frozenset[str]:
     return frozenset(paths)
 
 
+def non_retryable_failures(result: object) -> list[ChunkFailure]:
+    """Failed chunks a retry cannot fix (their paths are not resumable)."""
+    from mira.models import ReviewResult
+
+    if not isinstance(result, ReviewResult):
+        return []
+    return [
+        f
+        for f in result.failed_chunks
+        if (f.reason or "").startswith(_PERMANENT_CHUNK_REASON_PREFIXES)
+    ]
+
+
+def merge_carried_failures(result: ReviewResult, carried: list[ChunkFailure]) -> None:
+    """Add failures from earlier attempts to ``result`` (no duplicates)."""
+    seen = {(tuple(f.paths), f.reason) for f in result.failed_chunks}
+    for f in carried:
+        key = (tuple(f.paths), f.reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.failed_chunks.append(f)
+        result.total_chunks += 1
+        for p in f.paths:
+            if p and p not in result.failed_paths:
+                result.failed_paths.append(p)
+
+
 def result_needs_retry(result: object) -> bool:
     return bool(retryable_paths(result))
 
@@ -178,6 +218,7 @@ async def run_with_retry(
     still_current: Callable[[], Awaitable[bool]],
     label: str = "",
     sleep: Callable[[float], Awaitable[None]] | None = None,
+    on_abandon: Callable[[RetryState], Awaitable[None]] | None = None,
 ) -> ReviewResult | None:
     """Run a review attempt, retrying transient failures with backoff.
 
@@ -185,8 +226,10 @@ async def run_with_retry(
     ``still_current`` is checked after each wait: it must return False when the
     PR was closed/merged or got a newer push (which triggers its own review),
     and the retry is then dropped. A non-transient failure, or one on the last
-    attempt, propagates unchanged.
+    attempt, propagates unchanged. ``on_abandon`` runs when a pending retry is
+    dropped, so a check run kept in progress can be closed.
     """
+    state = RetryState()
     resume: frozenset[str] | None = None
     number = 1
     while True:
@@ -196,6 +239,7 @@ async def run_with_retry(
             max_attempts=policy.max_attempts,
             resume_paths=resume,
             next_delay=None if last else policy.delay_after(number),
+            state=state,
         )
         try:
             result = await attempt_fn(info)
@@ -204,6 +248,7 @@ async def run_with_retry(
                 raise
             reason = type(exc).__name__
         else:
+            state.carried_failures = non_retryable_failures(result)
             paths = retryable_paths(result)
             if last or not paths:
                 return result
@@ -221,6 +266,11 @@ async def run_with_retry(
         )
         await (sleep or asyncio.sleep)(delay)
         if not await still_current():
-            logger.info("Dropping review retry for %s: PR closed or has a newer push", label)
+            logger.info("Dropping review retry for %s: PR no longer eligible", label)
+            if on_abandon is not None:
+                try:
+                    await on_abandon(state)
+                except Exception as exc:
+                    logger.warning("Retry cleanup failed for %s: %s", label, type(exc).__name__)
             return None
         number += 1
