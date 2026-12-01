@@ -117,8 +117,12 @@ async def _close_checks(
         same_second = await provider.list_in_progress_check_runs(
             job.owner, job.repo, job.head_sha, started_before + 1
         )
-        # Compare ids: one finishing between the two reads must not hide another.
+        # Compare ids: one finishing between the two reads must not hide
+        # another, and one missing from the second read has finished (its
+        # conclusion must not be overwritten), so only ids in both are cancelled.
         ambiguous = bool(set(same_second) - set(run_ids))
+        still_open = set(same_second)
+        run_ids = [r for r in run_ids if r in still_open]
     except Exception as exc:  # noqa: BLE001 - best effort
         logger.warning(
             "Could not list check runs for %s/%s#%s: %s",
@@ -242,10 +246,18 @@ async def recover_interrupted_jobs(
         return 0.0 if done else checks_before
 
     def close(
-        job: review_jobs.ReviewJob, status: str, code: str = "", left_before: float = started
+        job: review_jobs.ReviewJob,
+        status: str,
+        code: str = "",
+        left_before: float = started,
+        seen: float | None = None,
     ) -> None:
         with_suppress(
-            partial(review_jobs.close_if_left, check_open_before=pending_checks(job)),
+            partial(
+                review_jobs.close_if_left,
+                check_open_before=pending_checks(job),
+                seen_updated_at=seen,
+            ),
             db,
             job.id,
             status,
@@ -297,17 +309,26 @@ async def recover_interrupted_jobs(
             if current is None or not review_jobs.is_left(current, started):
                 continue  # a live event's handler owns it
             outcome = _resume_outcome(current, ref, db, load_config(), names, bot_name)
+            # Writes are bound to the row this decision read.
+            seen = current.updated_at
             if outcome == review_jobs.DONE:
-                close(current, review_jobs.DONE)
+                close(current, review_jobs.DONE, seen=seen)
                 continue
             if outcome or ref is None:
-                close(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
+                close(
+                    current,
+                    review_jobs.ABANDONED,
+                    outcome or "NOT_RESUMED_PR_CHANGED",
+                    seen=seen,
+                )
                 continue
             if pending_checks(current):
                 # Resuming closes the row through the handler, which knows
                 # nothing of the old check: remember it for a later startup.
                 review_jobs.mark_check_open(db, job.id, pending_checks(current))
-            if not review_jobs.requeue(db, job.id, "resume", left_before=started):
+            if not review_jobs.requeue(
+                db, job.id, "resume", left_before=started, seen_updated_at=seen
+            ):
                 continue
             requeued_at = time.time()
             requeued = review_jobs.get_job(db, job.id) or current

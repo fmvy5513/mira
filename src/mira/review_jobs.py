@@ -386,13 +386,22 @@ def is_left(job: ReviewJob, left_before: float) -> bool:
     )
 
 
-def requeue(db: Any, job_id: int, source: str, left_before: float | None = None) -> bool:
+def requeue(
+    db: Any,
+    job_id: int,
+    source: str,
+    left_before: float | None = None,
+    *,
+    seen_updated_at: float | None = None,
+) -> bool:
     """Put a still-active job back in the queue. False when another event
     closed, superseded or took it in the meantime (the caller must not run it).
 
     ``left_before`` (startup time): only a row nothing touched since then is
     requeued; a live event's handler owns any other. A retarget or sweep
     source is kept as it is now in the row, not as the caller last read it.
+    ``seen_updated_at``: the row version the caller decided on; any later
+    change (a webhook re-sourcing it, say) invalidates that decision.
     """
     now = time.time()
     where = f"id=? AND {_LEFT_BEFORE}" if left_before is not None else (
@@ -401,6 +410,9 @@ def requeue(db: Any, job_id: int, source: str, left_before: float | None = None)
     params: tuple[Any, ...] = (QUEUED, source, now, job_id)
     if left_before is not None:
         params += (left_before, PROCESS_STARTED)
+    if seen_updated_at is not None:
+        where += " AND updated_at=?"
+        params += (seen_updated_at,)
     count = _update(
         db,
         "UPDATE review_jobs SET status=?, "
@@ -419,31 +431,38 @@ def close_if_left(
     left_before: float,
     *,
     check_open_before: float = 0.0,
+    seen_updated_at: float | None = None,
 ) -> bool:
     """Close a row the dead process left (see :func:`requeue`). True if it did.
 
     ``check_open_before``: its checks started before that time could not be
     cancelled; startup recovery retries them (:func:`list_open_checks`)
-    without the row blocking the sweep.
+    without the row blocking the sweep. ``seen_updated_at``: as for
+    :func:`requeue`.
     """
     now = time.time()
+    params: tuple[Any, ...] = (
+        status,
+        code[:64],
+        now,
+        now,
+        check_open_before,
+        check_open_before,
+        job_id,
+        left_before,
+        PROCESS_STARTED,
+    )
+    where = f"id=? AND {_LEFT_BEFORE}"
+    if seen_updated_at is not None:
+        where += " AND updated_at=?"
+        params += (seen_updated_at,)
     return bool(
         _update(
             db,
             "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=?, "
             "check_open_before=CASE WHEN check_open_before>? THEN check_open_before ELSE ? END "
-            f"WHERE id=? AND {_LEFT_BEFORE}",
-            (
-                status,
-                code[:64],
-                now,
-                now,
-                check_open_before,
-                check_open_before,
-                job_id,
-                left_before,
-                PROCESS_STARTED,
-            ),
+            f"WHERE {where}",
+            params,
         )
     )
 

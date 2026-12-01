@@ -367,9 +367,9 @@ class TestRecovery:
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
         real_requeue = review_jobs.requeue
 
-        def closing_requeue(d, job_id, source, left_before=None):
+        def closing_requeue(d, job_id, source, left_before=None, **kw):
             review_jobs.set_status(d, job_id, review_jobs.SUPERSEDED)
-            return real_requeue(d, job_id, source, left_before)
+            return real_requeue(d, job_id, source, left_before, **kw)
 
         monkeypatch.setattr(review_jobs, "requeue", closing_requeue)
         handler = AsyncMock()
@@ -1147,3 +1147,40 @@ class TestReviewRound8:
             app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
         )
         assert review_jobs.get_job(db, jid).check_open_before > 0
+
+
+class TestReviewRound9:
+    async def test_a_check_that_finished_between_reads_is_not_cancelled(
+        self, db, app_auth, monkeypatch
+    ):
+        _job(db)
+        calls = []
+
+        class Finishing(FakeProvider):
+            async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
+                calls.append(started_before)
+                return [101] if len(calls) == 1 else [102]
+
+        provider = Finishing(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert provider.finished == []
+
+    def test_recovery_writes_are_bound_to_the_row_version(self, db):
+        jid = _job(db)
+        seen = review_jobs.get_job(db, jid).updated_at
+        started = time.time() + 5
+        # A live webhook changes the row after recovery read it.
+        review_jobs._run(db, "UPDATE review_jobs SET updated_at=? WHERE id=?", (seen - 1, jid))
+        assert not review_jobs.close_if_left(
+            db, jid, review_jobs.ABANDONED, "X", started, seen_updated_at=seen
+        )
+        assert not review_jobs.requeue(
+            db, jid, "resume", left_before=started, seen_updated_at=seen
+        )
+        now_seen = review_jobs.get_job(db, jid).updated_at
+        assert review_jobs.close_if_left(
+            db, jid, review_jobs.ABANDONED, "X", started, seen_updated_at=now_seen
+        )
