@@ -268,7 +268,7 @@ async def test_blank_token_limit_response_retries_without_raising_budget(complet
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ["chat", "responses"])
 @pytest.mark.parametrize("cue", ["refusal", "filter"])
-async def test_nonblank_text_preserves_existing_metadata_policy(completion, protocol, cue):
+async def test_nonblank_text_with_a_refusal_cue_is_blocked(completion, protocol, cue):
     payload = _reply(protocol, _GOOD)
     if protocol == "chat":
         if cue == "refusal":
@@ -282,7 +282,11 @@ async def test_nonblank_text_preserves_existing_metadata_policy(completion, prot
         payload["incomplete_details"] = {"reason": "content_filter"}
     provider, requests = completion(protocol, lambda body, number: payload, fallback="fallback")
 
-    assert await provider.complete([{"role": "user", "content": "Synthetic task"}]) == _GOOD
+    # Partial text cut off by the filter is not an answer, and the
+    # fallback model is not asked.
+    with pytest.raises(NonRetriableLLMError) as error:
+        await provider.complete([{"role": "user", "content": "Synthetic task"}])
+    assert error.value.code == "completion_blocked"
     assert len(requests) == 1
 
 

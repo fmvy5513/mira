@@ -242,9 +242,11 @@ class ResponsesProvider(OpenAICompatibleProvider):
 
         self._account_usage(data)
         text = _output_text(data) or ""
+        # A filtered stop is checked before the text: partial text cut off
+        # by the filter is not an answer.
+        if _responses_refused(data):
+            raise NonRetriableLLMError("completion_blocked", protocol="responses")
         if not text.strip():
-            if _responses_refused(data):
-                raise NonRetriableLLMError("completion_blocked", protocol="responses")
             response_status = data.get("status")
             if response_status not in (
                 "completed",

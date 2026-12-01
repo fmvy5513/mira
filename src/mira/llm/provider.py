@@ -122,9 +122,11 @@ class LLMProvider(OpenAICompatibleProvider):
         choice = data["choices"][0]
         message = choice["message"]
         content = message.get("content") or ""
+        # A filtered stop is checked before the text: partial text cut off
+        # by the filter is not an answer.
+        if _chat_refused(choice):
+            raise NonRetriableLLMError("completion_blocked", protocol="chat")
         if not content.strip():
-            if _chat_refused(choice):
-                raise NonRetriableLLMError("completion_blocked", protocol="chat")
             finish_reason = choice.get("finish_reason")
             if finish_reason not in (
                 "stop",

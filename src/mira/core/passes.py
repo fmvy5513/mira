@@ -110,6 +110,8 @@ async def _force_submit_review(
             logger.debug("Forced submit_review returned prose: %s", exc)
             last_error = f"structured output failed: {_response_excerpt(str(exc))}"
         except Exception as exc:
+            if is_blocked(exc):
+                raise
             logger.warning("Forced submit_review call failed: %s", exc)
             return "", f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
         else:
@@ -311,7 +313,21 @@ async def _force_and_finish(
 ) -> AgenticLoopResult:
     """Force the submission over the transcript, record it, then run the second look."""
     logger.info("Agentic loop forcing submit_review (%s) after %d messages", why, len(convo))
-    raw, error = await _force_submit_review(llm, convo, tools, hit_hop_cap=hit_hop_cap)
+    try:
+        raw, error = await _force_submit_review(llm, convo, tools, hit_hop_cap=hit_hop_cap)
+    except Exception as exc:
+        if not is_blocked(exc):
+            raise
+        # A refusal is an answer: nothing is retried after it.
+        return AgenticLoopResult(
+            conversation=convo,
+            hops=hops,
+            hit_hop_cap=hit_hop_cap,
+            tool_calls=calls_made,
+            last_content=last_content,
+            error=f"{type(exc).__name__}: {_response_excerpt(str(exc))}",
+            blocked=True,
+        )
     if raw:
         convo.append({"role": "assistant", "content": "Submitted review:\n" + raw})
         raw = await _finish_submission(llm, convo, raw, executor, second_look)
@@ -687,6 +703,7 @@ async def _security_scan_once(
                 exc,
             )
             loop_error = f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
+            blocked = is_blocked(exc)
             raw = ""
     if blocked:
         # A refusal is an answer: no one-shot or main-LLM retry.
@@ -818,8 +835,9 @@ async def dependency_review_pass(
             force_tool="submit_review",
         )
     except Exception as exc:
-        # Retry on the main LLM rather than drop the pass entirely.
-        if dep_llm is not llm:
+        # Retry on the main LLM rather than drop the pass entirely; a refusal
+        # is an answer and is not retried.
+        if dep_llm is not llm and not is_blocked(exc):
             logger.warning(
                 "Dependency pass on indexing tier failed (%s); retrying on review LLM",
                 exc,
