@@ -197,6 +197,8 @@ async def test_direct_clients_without_proxy_are_unchanged(monkeypatch):
         "https_proxy",
         "http_proxy",
         "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
     ):
         monkeypatch.delenv(name, raising=False)
     client = guarded(httpx.AsyncClient(), direct=True)

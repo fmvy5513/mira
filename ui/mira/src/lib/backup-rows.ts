@@ -23,6 +23,21 @@ export function withSavedUrl(rows: FallbackModelView[]): BackupRow[] {
   return rows.map((r) => ({ ...r, saved_base_url: r.base_url }))
 }
 
+/**
+ * The base URL as the server keys a saved key: origin plus path, no trailing
+ * slash, default port dropped. Rows with the same value share one key.
+ * Mirrors `normalize_endpoint` on the server; an unparsable URL is its own key.
+ */
+export function endpointKey(url: string): string {
+  const raw = url.trim()
+  try {
+    const u = new URL(raw)
+    return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`
+  } catch {
+    return raw
+  }
+}
+
 /** Whether a saved key will still be used for this row after a save. */
 export function hasSavedKey(row: BackupRow): boolean {
   return (

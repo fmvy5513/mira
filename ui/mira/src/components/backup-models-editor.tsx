@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/select"
 import {
   type BackupRow,
+  endpointKey,
   hasSavedKey,
   usesServerVariable,
 } from "@/lib/backup-rows"
@@ -16,7 +17,18 @@ import type { ApprovedEndpoint, FallbackModelView } from "@/lib/api/settings"
 
 export type BackupMode = "config" | "dashboard"
 
-function keyStatus(row: BackupRow, keysUnreadable: boolean): string {
+/** How the key of one base URL is recovered while saved keys are unreadable. */
+type Recovery = {
+  // 1-based number of the first backup that uses this base URL.
+  first: number
+  choice: "key" | "none" | null
+}
+
+function keyStatus(
+  row: BackupRow,
+  recovery: Recovery | null,
+  number: number
+): string {
   if (usesServerVariable(row)) {
     const name = row.api_key_env.trim()
     if (!name)
@@ -27,10 +39,14 @@ function keyStatus(row: BackupRow, keysUnreadable: boolean): string {
       : `The server variable ${name} is not set. Mira skips this backup.`
   }
   if (row.api_key?.trim()) return "The new key is saved when you save."
-  if (keysUnreadable) {
-    return row.clear_key
-      ? "Mira sends this backup no key."
-      : "Enter the key again, or choose Use no key."
+  if (recovery) {
+    if (recovery.choice === "key") {
+      return `Uses the key entered for this base URL (Backup ${recovery.first}).`
+    }
+    if (recovery.choice === "none") return "Mira sends this base URL no key."
+    return recovery.first === number
+      ? "Enter the key again, or choose Use no key."
+      : `Same base URL as Backup ${recovery.first}: choose its key there.`
   }
   if (hasSavedKey(row)) {
     return `A key is saved${row.key_hint ? ` (${row.key_hint})` : ""}. Leave the field blank to keep it.`
@@ -73,6 +89,38 @@ export function BackupModelsEditor({
   const update = (i: number, patch: Partial<BackupRow>) =>
     onRowsChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
 
+  // While the saved keys cannot be read, the server needs one choice per base
+  // URL (backups with one base URL share one key): a new key or no key.
+  const recovering = editable && keysUnreadable
+  const recoveries = new Map<string, Recovery>()
+  if (recovering) {
+    rows.forEach((r, i) => {
+      if (usesServerVariable(r)) return
+      const k = endpointKey(r.base_url)
+      const rec = recoveries.get(k) ?? { first: i + 1, choice: null }
+      if (r.api_key?.trim()) rec.choice = "key"
+      else if (r.clear_key && rec.choice === null) rec.choice = "none"
+      recoveries.set(k, rec)
+    })
+  }
+  const recoveryOf = (r: BackupRow) =>
+    recovering && !usesServerVariable(r)
+      ? (recoveries.get(endpointKey(r.base_url)) ?? null)
+      : null
+  // Apply a key choice to every backup that shares this base URL.
+  const chooseForUrl = (i: number, patch: Partial<BackupRow>) => {
+    const k = endpointKey(rows[i].base_url)
+    onRowsChange(
+      rows.map((r, j) =>
+        j === i
+          ? { ...r, ...patch }
+          : !usesServerVariable(r) && endpointKey(r.base_url) === k
+            ? { ...r, api_key: "", clear_key: patch.clear_key === true }
+            : r
+      )
+    )
+  }
+
   return (
     <div className="space-y-3">
       <label className="text-sm font-medium">Backup models</label>
@@ -84,12 +132,12 @@ export function BackupModelsEditor({
         https, and never shown again. If you change the base URL, enter the key
         again.
       </p>
-      {keysUnreadable && (
+      {recovering && recoveries.size > 0 && (
         <p role="alert" className="text-sm text-destructive">
           The saved API keys cannot be read with this server&apos;s secret. Mira
           sends these backups no key. Restore the secret and reload, or, for
-          every backup below, enter its key again or choose Use no key, then
-          save.
+          each base URL below, enter its key again or choose Use no key, then
+          save. Backups with one base URL share one key.
         </p>
       )}
       <Select value={mode} onValueChange={(v) => onModeChange(v as BackupMode)}>
@@ -105,6 +153,7 @@ export function BackupModelsEditor({
       </Select>
       {shown.map((f, i) => {
         const envMode = usesServerVariable(f)
+        const recovery = editable ? recoveryOf(f) : null
         return (
           <div key={i} className="space-y-2 rounded-md border p-3 text-sm">
             <div className="flex items-center justify-between">
@@ -171,7 +220,12 @@ export function BackupModelsEditor({
                 }
                 value={f.api_key ?? ""}
                 onChange={(e) =>
-                  update(i, { api_key: e.target.value, clear_key: false })
+                  recovery
+                    ? chooseForUrl(i, {
+                        api_key: e.target.value,
+                        clear_key: false,
+                      })
+                    : update(i, { api_key: e.target.value, clear_key: false })
                 }
               />
             )}
@@ -187,7 +241,7 @@ export function BackupModelsEditor({
             )}
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs text-muted-foreground">
-                {keyStatus(f, keysUnreadable)}
+                {keyStatus(f, recovery, i + 1)}
               </p>
               {editable && envMode && (
                 <Button
@@ -207,17 +261,19 @@ export function BackupModelsEditor({
               )}
               {editable && !envMode && (
                 <div className="flex gap-1">
-                  {keysUnreadable && !f.clear_key && !f.api_key?.trim() && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() =>
-                        update(i, { clear_key: true, api_key: "" })
-                      }
-                    >
-                      Use no key
-                    </Button>
-                  )}
+                  {recovery &&
+                    recovery.first === i + 1 &&
+                    recovery.choice !== "none" && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          chooseForUrl(i, { clear_key: true, api_key: "" })
+                        }
+                      >
+                        Use no key
+                      </Button>
+                    )}
                   {hasSavedKey(f) && (
                     <Button
                       size="sm"

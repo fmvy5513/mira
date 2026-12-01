@@ -806,7 +806,12 @@ class TestFallbackSettings:
             plain = await client.put(
                 "/api/settings/models", content=body, headers={"content-type": "text/plain"}
             )
-            broken = await client.put("/api/settings/models", content=body[:-3])
+            unlabeled = await client.put("/api/settings/models", content=body)
+            broken = await client.put(
+                "/api/settings/models",
+                content=body[:-3],
+                headers={"content-type": "application/json"},
+            )
             wrong = await client.put(
                 "/api/settings/models",
                 json={
@@ -815,8 +820,8 @@ class TestFallbackSettings:
                     "fallbacks": [{**self._TYPED, "api_key": self._KEY}],
                 },
             )
-        assert plain.status_code == 415
-        for response in (plain, broken, wrong):
+        assert plain.status_code == 415 and unlabeled.status_code == 415
+        for response in (plain, unlabeled, broken, wrong):
             assert response.status_code in (400, 415, 422)
             assert self._KEY not in response.text
         assert wrong.status_code == 422
