@@ -11,6 +11,8 @@ the prompt.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -23,6 +25,9 @@ from mira.config import FallbackModelConfig, LLMConfig
 PROBE_TIMEOUT_SECONDS = 30
 PROBE_DEADLINE_SECONDS = 45
 PROBE_PROMPT = "Reply with the single word OK."
+# Small, but room for a reasoning model's hidden tokens. An explicit budget
+# also keeps the provider from re-sending with a larger one.
+PROBE_MAX_TOKENS = 1024
 
 MESSAGES: dict[str, str] = {
     "ok": "The backup model answered.",
@@ -38,6 +43,7 @@ MESSAGES: dict[str, str] = {
     "proxied": "This server sends LLM traffic through a proxy, which a backup set here does not use. Set this backup in mira.yaml.",
     "unreachable": "Mira could not connect to the endpoint.",
     "setup_failed": "Mira could not set up this backup.",
+    "empty": "The endpoint answered with no text. The model may need a larger output budget.",
     "failed": "The test failed.",
 }
 
@@ -70,6 +76,8 @@ def classify(exc: BaseException) -> tuple[str, int | None]:
         return "key_missing", None
     if "completion_blocked" in codes:
         return "refused", None
+    if "empty_response" in codes:
+        return "empty", None
     for e in chain:
         status = getattr(e, "status", None)
         if isinstance(status, int):
@@ -91,6 +99,16 @@ def classify(exc: BaseException) -> tuple[str, int | None]:
     if any(isinstance(e, httpx.NetworkError) for e in chain):
         return "unreachable", None
     return "failed", None
+
+
+def probe_token(source: str, fallbacks: list[FallbackModelConfig], rev: str) -> str:
+    """Names the backup list in effect: its source, order, endpoints and the
+    database save revision. Never key material."""
+    rows = [
+        [b.api_style, b.base_url, b.model, b.api_key_env, bool(b.direct_connect)] for b in fallbacks
+    ]
+    raw = json.dumps([source, rev, rows], separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
 def probe_config(base: LLMConfig) -> LLMConfig:
@@ -126,7 +144,11 @@ async def probe_backup(base: LLMConfig, backup: FallbackModelConfig) -> ProbeRes
         return done("setup_failed")
     try:
         await asyncio.wait_for(
-            provider.complete([{"role": "user", "content": PROBE_PROMPT}], json_mode=False),
+            provider.complete(
+                [{"role": "user", "content": PROBE_PROMPT}],
+                json_mode=False,
+                max_tokens=PROBE_MAX_TOKENS,
+            ),
             timeout=PROBE_DEADLINE_SECONDS,
         )
     except Exception as exc:

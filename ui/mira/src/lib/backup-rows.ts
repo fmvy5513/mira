@@ -1,4 +1,4 @@
-import type { FallbackModelView } from "@/lib/api/settings"
+import type { FallbackModel, FallbackModelView } from "@/lib/api/settings"
 
 /** A backup row while it is edited on the Models page. */
 export type BackupRow = FallbackModelView & {
@@ -61,4 +61,49 @@ export function hasSavedKey(row: BackupRow): boolean {
     !row.clear_key &&
     row.base_url.trim() === (row.saved_base_url ?? row.base_url).trim()
   )
+}
+
+/**
+ * The backup list a save sends, or the first problem to show. A typed key is
+ * sent only when entered; a blank one keeps the saved key.
+ */
+export function backupPayload(
+  rows: BackupRow[]
+): { rows: FallbackModel[] } | { error: string } {
+  const noVar = rows.findIndex(
+    (f) => usesServerVariable(f) && !f.api_key_env.trim()
+  )
+  if (noVar >= 0) {
+    return {
+      error: `Backup ${noVar + 1}: enter the server variable name, or enter a key instead.`,
+    }
+  }
+  const payload = rows.map((f) => {
+    const env = usesServerVariable(f)
+    const key = env ? "" : (f.api_key ?? "").trim()
+    const row: FallbackModel = {
+      model: f.model.trim(),
+      api_style: f.api_style,
+      base_url: f.base_url.trim(),
+      api_key_env: env ? f.api_key_env.trim() : "",
+    }
+    if (key) row.api_key = key
+    else if (f.clear_key && !env) row.clear_key = true
+    return row
+  })
+  const bad = payload.findIndex((f) => !f.model || !f.base_url)
+  if (bad >= 0) {
+    return {
+      error: `Backup ${bad + 1}: enter a model and a base URL, or remove it.`,
+    }
+  }
+  const badKey = payload.findIndex(
+    (f) => f.api_key !== undefined && /[^\x21-\x7e]/.test(f.api_key)
+  )
+  if (badKey >= 0) {
+    return {
+      error: `Backup ${badKey + 1}: the API key must be printable characters with no spaces.`,
+    }
+  }
+  return { rows: payload }
 }

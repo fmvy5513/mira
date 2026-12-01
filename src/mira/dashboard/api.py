@@ -468,6 +468,10 @@ class ModelsResponse(BaseModel):
     fallbacks_rev: str = "0"
     # Saved keys exist but this deployment's secret cannot read them.
     fallback_keys_unreadable: bool = False
+    # Names the backup list in effect (source, order, endpoints, save
+    # revision); "Test connection" sends it back so a test never reaches a
+    # different backup than the page shows.
+    fallbacks_probe_token: str = ""
 
 
 class ModelsUpdate(BaseModel):

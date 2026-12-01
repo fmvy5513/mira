@@ -76,6 +76,7 @@ class TestClassify:
             "key_missing"
         )
         assert classify(LLMError("completion_blocked", protocol="chat"))[0] == "refused"
+        assert classify(LLMError("empty_response", detail="d"))[0] == "empty"
         assert classify(ValueError("odd"))[0] == "failed"
 
     def test_every_result_has_a_sentence(self):
@@ -105,6 +106,7 @@ class _FakeProvider:
 
     async def complete(self, messages, json_mode=True, **kwargs):
         self.calls.append(messages)
+        self.max_tokens = kwargs.get("max_tokens")
         if self.raises is not None:
             raise self.raises
         return "OK"
@@ -174,7 +176,7 @@ async def _call(app, method, path, payload=None):
 async def _save(app, rows) -> str:
     response = await _call(app, "put", "/api/settings/models", {"fallbacks": rows})
     assert response.status_code == 200, response.text
-    return (await _call(app, "get", "/api/settings/models")).json()["fallbacks_rev"]
+    return (await _call(app, "get", "/api/settings/models")).json()["fallbacks_probe_token"]
 
 
 class TestEndpoint:
@@ -182,7 +184,7 @@ class TestEndpoint:
     async def test_tests_the_saved_backup_with_its_saved_key(self, app, fake):
         rev = await _save(app, [_ENV_ROW, {**_TYPED, "api_key": _KEY}])
         response = await _call(
-            app, "post", "/api/settings/models/test-fallback", {"index": 1, "rev": rev}
+            app, "post", "/api/settings/models/test-fallback", {"index": 1, "token": rev}
         )
         assert response.status_code == 200
         body = response.json()
@@ -196,6 +198,7 @@ class TestEndpoint:
         assert provider.config.base.max_retries == 1
         assert provider.config.base.request_timeout == 30
         assert len(provider.calls) == 1
+        assert provider.max_tokens == 1024
 
     @pytest.mark.asyncio
     async def test_provider_error_text_never_reaches_the_page(self, app, fake):
@@ -204,7 +207,7 @@ class TestEndpoint:
             NonRetriableLLMError("api_error", status=401, body=f"bad key {_KEY}")
         )
         response = await _call(
-            app, "post", "/api/settings/models/test-fallback", {"index": 0, "rev": rev}
+            app, "post", "/api/settings/models/test-fallback", {"index": 0, "token": rev}
         )
         body = response.json()
         assert body == {
@@ -222,7 +225,7 @@ class TestEndpoint:
         rev = await _save(app, [_ENV_ROW])
         monkeypatch.delenv("MIRA_FALLBACK_1_KEY")
         response = await _call(
-            app, "post", "/api/settings/models/test-fallback", {"index": 0, "rev": rev}
+            app, "post", "/api/settings/models/test-fallback", {"index": 0, "token": rev}
         )
         assert response.json()["result"] == "key_missing"
         assert fake["made"] == []
@@ -231,15 +234,15 @@ class TestEndpoint:
     async def test_stale_page_and_bad_index_are_refused(self, app, fake):
         rev = await _save(app, [{**_TYPED, "api_key": _KEY}])
         stale = await _call(
-            app, "post", "/api/settings/models/test-fallback", {"index": 0, "rev": rev + "x"}
+            app, "post", "/api/settings/models/test-fallback", {"index": 0, "token": rev + "x"}
         )
         assert stale.status_code == 409
         missing = await _call(
-            app, "post", "/api/settings/models/test-fallback", {"index": 3, "rev": rev}
+            app, "post", "/api/settings/models/test-fallback", {"index": 3, "token": rev}
         )
         assert missing.status_code == 404
         negative = await _call(
-            app, "post", "/api/settings/models/test-fallback", {"index": -1, "rev": rev}
+            app, "post", "/api/settings/models/test-fallback", {"index": -1, "token": rev}
         )
         assert negative.status_code == 404
         assert fake["made"] == []
@@ -249,8 +252,43 @@ class TestEndpoint:
         rev = await _save(app, [{**_TYPED, "api_key": _KEY}])
         app.state.admin = False
         response = await _call(
-            app, "post", "/api/settings/models/test-fallback", {"index": 0, "rev": rev}
+            app, "post", "/api/settings/models/test-fallback", {"index": 0, "token": rev}
         )
         assert response.status_code == 403
         assert fake["made"] == []
         assert "api_key" not in json.dumps(response.json())
+
+
+class TestProbeToken:
+    def test_order_source_and_revision_change_the_token(self):
+        from mira.config import FallbackModelConfig
+        from mira.dashboard.backup_probe import probe_token
+
+        a = FallbackModelConfig.model_validate(_ENV_ROW)
+        b = FallbackModelConfig.model_validate({**_ENV_ROW, "model": "claude-y"})
+        base = probe_token("config", [a, b], "0")
+        assert probe_token("config", [a, b], "0") == base
+        assert probe_token("config", [b, a], "0") != base
+        assert probe_token("dashboard", [a, b], "0") != base
+        assert probe_token("config", [a, b], "1") != base
+
+    @pytest.mark.asyncio
+    async def test_reordered_config_list_refuses_an_old_token(self, app, fake, monkeypatch):
+        from mira.config import MiraConfig
+
+        rows = [_ENV_ROW, {**_ENV_ROW, "model": "claude-y"}]
+        monkeypatch.setenv("MIRA_FALLBACK_1_KEY", "k")
+        monkeypatch.setattr(
+            "mira.config.load_config",
+            lambda *a, **kw: MiraConfig.model_validate({"llm": {"fallbacks": rows}}),
+        )
+        token = (await _call(app, "get", "/api/settings/models")).json()["fallbacks_probe_token"]
+        monkeypatch.setattr(
+            "mira.config.load_config",
+            lambda *a, **kw: MiraConfig.model_validate({"llm": {"fallbacks": rows[::-1]}}),
+        )
+        response = await _call(
+            app, "post", "/api/settings/models/test-fallback", {"index": 0, "token": token}
+        )
+        assert response.status_code == 409
+        assert fake["made"] == []

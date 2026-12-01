@@ -83,6 +83,7 @@ export const settingsApi = {
       approved_fallback_endpoints?: ApprovedEndpoint[]
       fallbacks_rev?: string
       fallback_keys_unreadable?: boolean
+      fallbacks_probe_token?: string
     }>("/api/settings/models"),
 
   saveModels: (
@@ -108,12 +109,12 @@ export const settingsApi = {
       ...(fallbacks === undefined ? {} : { fallbacks, fallbacks_rev }),
     }),
 
-  // Send a tiny prompt to one SAVED backup model; `rev` is the list revision
-  // the page loaded (a stale one is refused, 409).
-  testFallback: (index: number, rev: string) =>
+  // Send a tiny prompt to one SAVED backup model; `token` names the list the
+  // page shows (fallbacks_probe_token; a stale one is refused, 409).
+  testFallback: (index: number, token: string) =>
     postJson<BackupTestResult>("/api/settings/models/test-fallback", {
       index,
-      rev,
+      token,
     }),
 
   getCostEstimate: () =>
