@@ -18,6 +18,7 @@ import {
 import { describeApiError } from "@/lib/api/http"
 import type {
   ApprovedEndpoint,
+  BackupModelList,
   BackupTestResult,
   FallbackModelView,
 } from "@/lib/api/settings"
@@ -83,7 +84,17 @@ type Props = {
   // The saved list revision the tests run against.
   testKey: string
   onTest: (index: number) => Promise<BackupTestResult>
+  // Ask the endpoint which models it offers, with the key on the page.
+  onListModels: (row: BackupRow) => Promise<BackupModelList>
 }
+
+type ListState =
+  { busy: true } | { busy: false; models: string[]; text: string; ok: boolean }
+
+// A list belongs to the endpoint it was read from: a new base URL or API
+// style needs a new list.
+const listKey = (i: number, r: BackupRow) =>
+  `${i}|${r.api_style}|${r.base_url.trim()}`
 
 type TestState = { busy: true } | { busy: false; ok: boolean; text: string }
 
@@ -110,7 +121,35 @@ export function BackupModelsEditor({
   canTest,
   testKey,
   onTest,
+  onListModels,
 }: Props) {
+  const [lists, setLists] = useState<Record<string, ListState>>({})
+  // Rows whose model is typed although a list was read ("Type the name").
+  const [typing, setTyping] = useState<Record<string, boolean>>({})
+  const runList = async (i: number, row: BackupRow) => {
+    const id = listKey(i, row)
+    setLists((l) => ({ ...l, [id]: { busy: true } }))
+    let next: ListState
+    try {
+      const r = await onListModels(row)
+      const status = r.http_status
+        ? ` (HTTP ${r.http_status}${r.detail ? `, ${r.detail}` : ""})`
+        : ""
+      next = {
+        busy: false,
+        ok: r.ok,
+        models: r.models,
+        text: r.ok
+          ? `${r.models.length} models found. Choose one.`
+          : `${r.message}${status}`,
+      }
+      if (r.ok) setTyping((t) => ({ ...t, [id]: false }))
+    } catch (err) {
+      next = { busy: false, ok: false, models: [], text: describeApiError(err) }
+    }
+    setLists((l) => ({ ...l, [id]: next }))
+  }
+
   // Results are kept per saved list revision: an old result is not shown
   // for a list saved since.
   const [results, setResults] = useState<Record<string, TestState>>({})
@@ -206,6 +245,10 @@ export function BackupModelsEditor({
         const envMode = usesServerVariable(f)
         const recovery = editable ? recoveryOf(f) : null
         const test = testState(i)
+        const lkey = listKey(i, f)
+        const list = editable ? lists[lkey] : undefined
+        const picker =
+          list && !list.busy && list.ok && !typing[lkey] ? list.models : null
         return (
           <div key={i} className="space-y-2 rounded-md border p-3 text-sm">
             <div className="flex items-center justify-between">
@@ -253,13 +296,73 @@ export function BackupModelsEditor({
                 })
               }
             />
-            <Input
-              aria-label={`Backup ${i + 1} model`}
-              placeholder="Model, e.g. claude-sonnet-5-5"
-              value={f.model}
-              disabled={!editable}
-              onChange={(e) => update(i, { model: e.target.value })}
-            />
+            {picker ? (
+              <Select
+                value={f.model}
+                onValueChange={(v) => update(i, { model: v })}
+              >
+                <SelectTrigger aria-label={`Backup ${i + 1} model`}>
+                  <SelectValue placeholder="Choose a model" />
+                </SelectTrigger>
+                <SelectContent className="max-h-80">
+                  {f.model && !picker.includes(f.model) && (
+                    <SelectItem value={f.model}>
+                      {f.model} (not in the list)
+                    </SelectItem>
+                  )}
+                  {picker.map((m) => (
+                    <SelectItem key={m} value={m}>
+                      {m}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <Input
+                aria-label={`Backup ${i + 1} model`}
+                placeholder="Model, e.g. claude-sonnet-5-5"
+                value={f.model}
+                disabled={!editable}
+                onChange={(e) => update(i, { model: e.target.value })}
+              />
+            )}
+            {editable && (
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!f.base_url.trim() || list?.busy === true}
+                  onClick={() => runList(i, f)}
+                >
+                  {list?.busy
+                    ? "Reading…"
+                    : picker
+                      ? "Read the list again"
+                      : "List models"}
+                </Button>
+                {list && !list.busy && list.ok && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      setTyping((t) => ({ ...t, [lkey]: !t[lkey] }))
+                    }
+                  >
+                    {picker ? "Type the name" : "Choose from the list"}
+                  </Button>
+                )}
+                <p
+                  role="status"
+                  className={
+                    list && !list.busy && !list.ok
+                      ? "text-xs text-destructive"
+                      : "text-xs text-muted-foreground"
+                  }
+                >
+                  {list && !list.busy ? list.text : ""}
+                </p>
+              </div>
+            )}
             {editable && !envMode && (
               <Input
                 type="password"

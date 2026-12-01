@@ -11,6 +11,16 @@ export type BackupTestResult = {
   detail?: string | null
 }
 
+/** What "List models" reports for one backup endpoint. */
+export type BackupModelList = {
+  ok: boolean
+  result: string
+  message: string
+  http_status: number | null
+  detail?: string | null
+  models: string[]
+}
+
 export type IndexingTemperature = number | "omit"
 
 export type FallbackModel = {
@@ -118,6 +128,17 @@ export const settingsApi = {
       index,
       token,
     }),
+
+  // Model ids a backup endpoint offers. The key is the one typed on the page,
+  // else the key saved for this base URL (never sent to another URL).
+  listFallbackModels: (req: {
+    api_style: string
+    base_url: string
+    api_key?: string
+    api_key_env?: string
+    use_saved_key?: boolean
+  }) =>
+    postJson<BackupModelList>("/api/settings/models/list-fallback-models", req),
 
   getCostEstimate: () =>
     fetchJson<{
