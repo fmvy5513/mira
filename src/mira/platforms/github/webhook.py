@@ -568,7 +568,14 @@ async def dispatch_github_event(
         except review_jobs.JobPersistError:
             # Not acknowledged: a 2xx for a job that was never saved would be
             # lost by a restart before the background task runs.
-            logger.warning("PR %s/%s#%s not accepted — review job not saved", owner, repo, number)
+            logger.error(
+                "PR %s/%s#%s not accepted — review job not saved. GitHub does not "
+                "redeliver on its own: redeliver this event from the App's Recent "
+                "Deliveries once the database is reachable.",
+                owner,
+                repo,
+                number,
+            )
             return "unavailable"
         if retargeted:
             # The head may be unchanged, so the review must not narrow itself
@@ -721,7 +728,10 @@ async def handle_pull_request(
                 return False
             # Automatic-review eligibility may have changed during the backoff.
             cfg = load_config()
-            if author_is_filtered(sender, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
+            # A recovered or swept job may not know its sender: with filters
+            # set, an unknown sender is not authorized.
+            filters = (cfg.filter.allowed_authors, cfg.filter.blocked_authors)
+            if any(filters) and (not sender or author_is_filtered(sender, *filters)):
                 return False
             if base_branch_is_filtered_for_repo(
                 owner, repo, info.base_branch, cfg, platform="github"

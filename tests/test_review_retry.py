@@ -871,3 +871,46 @@ class TestFollowups2:
         ):
             await handle_pull_request(_payload(), app_auth, "mira", job_id=5)
         review.assert_not_awaited()
+
+
+class TestReviewRound3:
+    @pytest.mark.asyncio
+    async def test_recheck_runs_when_nothing_was_verified(self) -> None:
+        from mira.core import threads as threads_mod
+        from mira.models import UnresolvedThread
+
+        prov = AsyncMock()
+        prov.get_unresolved_bot_threads.return_value = [
+            UnresolvedThread(thread_id="T1", path="a.py", line=1, body="b")
+        ]
+        prov.get_file_content.return_value = "x"
+        info = PRInfo("t", "", "main", "feat", "u", 1, "o", "r", head_sha="abc")
+        check = AsyncMock(side_effect=RuntimeError("moved"))
+        with (
+            patch.object(threads_mod, "verify_fixes", AsyncMock(return_value=[])),
+            pytest.raises(RuntimeError),
+        ):
+            await threads_mod.resolve_verified_threads(
+                prov, MagicMock(), info, "mira", False, before_resolve=check
+            )
+        check.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unknown_sender_cannot_authorize_a_retry(self, app_auth: AsyncMock) -> None:
+        review = AsyncMock(side_effect=TimeoutError())
+        gh = AsyncMock()
+        gh.get_pr_info.return_value = PRInfo(
+            "t", "", "main", "f", "u", 42, "o", "r", head_sha="sha-1"
+        )
+        cfg = _fast_config()
+        cfg.filter.allowed_authors = ["dev"]
+        payload = _payload()
+        payload["sender"] = {"login": ""}
+        with (
+            patch("mira.platforms.github.webhook.run_pr_review", review),
+            patch("mira.platforms.github.webhook.create_provider", return_value=gh),
+            patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            await handle_pull_request(payload, app_auth, "mira")
+        assert review.await_count == 1

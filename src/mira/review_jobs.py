@@ -201,35 +201,50 @@ def record_job(
     apply to. ``strict`` raises :class:`JobPersistError` instead of returning
     ``None`` when the database write fails.
 
-    Older queued/running jobs for the same PR with a different head SHA are
-    marked ``superseded``. An already-active job for the same SHA is reused
-    (a webhook redelivery or a sweep must not stack a second row).
+    An already-active job for the same SHA is reused (a webhook redelivery or
+    a sweep must not stack a second row), with two exceptions:
+
+    * a retarget never reuses a plain review's row. That row's handler may
+      already have fetched the old-base diff and could finish the row before
+      the retarget handler claims it, so the retarget gets its own row and
+      the plain one is marked ``superseded``;
+    * an event reusing a sweep row takes it over (source and sender), so the
+      row records that an event accepted this head.
+
+    Jobs for other head SHAs are left alone: deliveries can arrive out of
+    order, and a delayed delivery for an older head must not close the
+    current head's job. Each handler checks the PR's head itself.
     """
     if not head_sha:
         return None
     try:
         now = time.time()
-        existing = _run(
-            db,
-            f"SELECT {_COLS} FROM review_jobs WHERE platform=? AND owner=? AND repo=? "
-            "AND pr_number=? AND status IN ('queued','running') ORDER BY id",
-            (platform, owner, repo, pr_number),
-            fetch=True,
-        )
-        reuse: int | None = None
-        for row in existing:
-            job = ReviewJob(row)
-            if job.head_sha == head_sha:
-                reuse = job.id
-            else:
+        existing = [
+            ReviewJob(row)
+            for row in _run(
+                db,
+                f"SELECT {_COLS} FROM review_jobs WHERE platform=? AND owner=? AND repo=? "
+                "AND pr_number=? AND head_sha=? AND status IN ('queued','running') ORDER BY id",
+                (platform, owner, repo, pr_number, head_sha),
+                fetch=True,
+            )
+        ]
+        sender = (sender or "")[:100]
+        retarget = source == RETARGET_SOURCE
+        replaced: list[int] = []
+        for job in existing:
+            if retarget and job.source != RETARGET_SOURCE:
+                replaced.append(job.id)
+                continue
+            if job.source == SWEEP_SOURCE and source != SWEEP_SOURCE:
                 _run(
                     db,
-                    "UPDATE review_jobs SET status=?, finished_at=?, updated_at=? WHERE id=?",
-                    (SUPERSEDED, now, now, job.id),
+                    "UPDATE review_jobs SET source=?, sender=?, updated_at=? WHERE id=?",
+                    (source, sender, now, job.id),
                 )
-        if reuse is not None:
-            return reuse
-        return _insert(
+            return job.id
+        # Insert first: if the write fails, nothing has been superseded.
+        job_id = _insert(
             db,
             (
                 platform,
@@ -243,9 +258,17 @@ def record_job(
                 QUEUED,
                 now,
                 now,
-                (sender or "")[:100],
+                sender,
             ),
         )
+        for old in replaced:
+            _run(
+                db,
+                "UPDATE review_jobs SET status=?, finished_at=?, updated_at=? "
+                "WHERE id=? AND status IN ('queued','running')",
+                (SUPERSEDED, now, now, old),
+            )
+        return job_id
     except Exception as exc:  # noqa: BLE001 - bookkeeping must never break a review
         logger.warning("review job record failed: %s", error_code(exc))
         if strict:
@@ -294,30 +317,41 @@ def set_status(db: Any, job_id: int, status: str, code: str = "") -> None:
     )
 
 
-def requeue(db: Any, job_id: int, source: str) -> bool:
+def requeue(db: Any, job_id: int, source: str, started_before: float | None = None) -> bool:
     """Put a still-active job back in the queue. False when another event
-    closed or superseded it in the meantime (the caller must not run it)."""
+    closed or superseded it in the meantime (the caller must not run it).
+
+    ``started_before``: a ``running`` row is reset only when it was claimed
+    before that time (by the process that died). A row a live handler
+    claimed since is left to that handler.
+    """
+    now = time.time()
+    if started_before is None:
+        count = _update(
+            db,
+            "UPDATE review_jobs SET status=?, source=?, updated_at=? "
+            "WHERE id=? AND status IN ('queued','running')",
+            (QUEUED, source, now, job_id),
+        )
+    else:
+        count = _update(
+            db,
+            "UPDATE review_jobs SET status=?, source=?, updated_at=? "
+            "WHERE id=? AND (status='queued' OR (status='running' AND started_at<=?))",
+            (QUEUED, source, now, job_id, started_before),
+        )
+    return bool(count)
+
+
+def abandon_if_active(db: Any, job_id: int, code: str) -> None:
+    """Mark a job abandoned unless a handler already closed it."""
     now = time.time()
     _run(
         db,
-        "UPDATE review_jobs SET status=?, source=?, updated_at=? "
+        "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? "
         "WHERE id=? AND status IN ('queued','running')",
-        (QUEUED, source, now, job_id),
+        (ABANDONED, code[:64], now, now, job_id),
     )
-    job = get_job(db, job_id)
-    return job is not None and job.status == QUEUED and job.source == source
-
-
-def abandon_active_before(db: Any, before: float, code: str) -> int:
-    """Mark every queued/running job created before ``before`` abandoned.
-
-    Used when startup recovery is switched off: rows a dead process left
-    active would otherwise block the sweep from ever retrying their head.
-    """
-    jobs = [j for j in list_active(db) if j.created_at <= before]
-    for job in jobs:
-        set_status(db, job.id, ABANDONED, code)
-    return len(jobs)
 
 
 def list_active(db: Any, platform: str = "github") -> list[ReviewJob]:
@@ -413,6 +447,9 @@ def purge_old(db: Any, max_age_seconds: float) -> None:
 # A job for a PR whose base branch changed: its review covers the whole diff
 # against the new base, even though the head may already be reviewed.
 RETARGET_SOURCE = "retarget"
+# A job the periodic sweep enqueued: it is not evidence that an event
+# accepted the head (see has_accepted_job_for_head).
+SWEEP_SOURCE = "sweep"
 
 
 def _record_from_payload(
@@ -438,13 +475,6 @@ def _record_from_payload(
         sender=(payload.get("sender") or {}).get("login", "") or "",
         strict=strict,
     )
-    if full_diff and job_id is not None:
-        # An active job reused for this head keeps its old source: mark it.
-        _run(
-            db,
-            "UPDATE review_jobs SET source=? WHERE id=?",
-            (RETARGET_SOURCE, job_id),
-        )
     return db, job_id
 
 

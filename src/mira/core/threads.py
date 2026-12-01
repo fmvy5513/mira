@@ -161,6 +161,10 @@ async def resolve_verified_threads(
 
     verified_ids = await verify_fixes(llm, file_groups)
     verified_set = set(verified_ids)
+    if before_resolve is not None and not dry_run:
+        # Re-check the head even when nothing was verified: a push during
+        # verification means the caller's diff is stale too.
+        await before_resolve()
 
     decisions = [
         ThreadDecision(
@@ -179,8 +183,6 @@ async def resolve_verified_threads(
             resolved = len(verified_ids)
             logger.info("Dry run: would resolve %d thread(s): %s", resolved, verified_ids)
         else:
-            if before_resolve is not None:
-                await before_resolve()
             resolved = await provider.resolve_threads(pr_info, verified_ids)
             if resolved < len(verified_ids):
                 logger.error(
