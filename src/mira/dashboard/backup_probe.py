@@ -164,5 +164,20 @@ async def probe_backup(base: LLMConfig, backup: FallbackModelConfig) -> ProbeRes
             timeout=PROBE_DEADLINE_SECONDS,
         )
     except Exception as exc:
-        return done(*classify(exc), detail=api_detail(exc))
+        return done(*classify(exc), detail=_without_key(api_detail(exc), backup))
     return done("ok")
+
+
+def _without_key(detail: str | None, backup: FallbackModelConfig) -> str | None:
+    """Drop a detail that repeats any part of the key the probe sent."""
+    key = (
+        backup.api_key.get_secret_value()
+        if backup.api_key is not None
+        else (os.environ.get(backup.api_key_env) if backup.api_key_env else None)
+    )
+    if not detail or not key:
+        return detail
+    value = detail.split(": ", 1)[-1]
+    if key in detail or (len(value) >= 8 and value in key):
+        return None
+    return detail

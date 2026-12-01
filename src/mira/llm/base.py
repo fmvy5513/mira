@@ -486,7 +486,8 @@ class OpenAICompatibleProvider:
             body.pop("temperature", None)
             resp = await client.post(url, **kwargs)
             raise_if_http_refusal(resp)
-            if resp.status_code < 400:
+            # The provider's own success rule: a redirect is not a success.
+            if resp.status_code == 200:
                 no_temperature.add(model)
         return resp
 

@@ -280,6 +280,23 @@ class TestRetryNotRemembered:
         assert "m" not in provider._no_temperature
 
 
+class TestRedirectNotRemembered:
+    @pytest.mark.asyncio
+    async def test_redirect_after_retry_is_not_remembered(self, monkeypatch):
+        def respond(request):
+            if "temperature" in json.loads(request.content):
+                return httpx.Response(400, json=_REFUSED_TEMPERATURE)
+            return httpx.Response(302, headers={"location": "https://elsewhere.test/"})
+
+        _patch_client(monkeypatch, respond)
+        provider = LLMProvider(
+            LLMConfig(model="m", base_url="https://api.openai.com/v1", api_key="k", max_retries=1)
+        )
+        with pytest.raises(Exception):  # noqa: B017
+            await provider.complete(_MSGS, json_mode=False)
+        assert "m" not in provider._no_temperature
+
+
 class TestChatToolRequest:
     @pytest.mark.asyncio
     async def test_first_tool_request_resends_without_temperature(self, monkeypatch):
@@ -355,6 +372,20 @@ class TestAnthropicTools:
         assert "calling the submit tool" in sent[0]["system"]
 
     @pytest.mark.asyncio
+    async def test_older_model_on_auto_keeps_its_text_fallback(self, monkeypatch):
+        sent: list[dict] = []
+
+        def respond(request):
+            sent.append(json.loads(request.content))
+            return _anthropic_reply([{"type": "text", "text": '{"ok": true}'}])
+
+        _patch_client(monkeypatch, respond)
+        provider = _anthropic("claude-opus-4-6", effort="high")
+        assert await provider.complete_with_tools(_MSGS, tools=[_TOOL]) == '{"ok": true}'
+        assert sent[0]["tool_choice"] == {"type": "auto"}
+        assert "calling the submit tool" not in (sent[0].get("system") or "")
+
+    @pytest.mark.asyncio
     async def test_thinking_is_sent_back_with_the_tool_result(self, monkeypatch):
         thinking = {"type": "thinking", "thinking": "plan", "signature": "sig"}
         sent: list[dict] = []
@@ -407,3 +438,19 @@ class TestApiDetailSafety:
         assert NonRetriableLLMError("api_error", status=400, body=body).api_detail == (
             "param: messages.0.content"
         )
+
+
+class TestProbeDropsEchoedKey:
+    @pytest.mark.parametrize("field", ["code", "type", "param"])
+    def test_lowercase_key_in_a_detail_field(self, field):
+        from pydantic import SecretStr
+
+        from mira.config import FallbackModelConfig
+        from mira.dashboard.backup_probe import _without_key
+
+        backup = FallbackModelConfig.model_validate(
+            {"model": "m", "api_style": "chat", "base_url": "https://x.test/v1"}
+        )
+        backup.api_key = SecretStr("lowercasekeyvalue")
+        assert _without_key(f"{field}: lowercasekeyvalue", backup) is None
+        assert _without_key("code: invalid_api_key", backup) == "code: invalid_api_key"

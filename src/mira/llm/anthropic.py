@@ -431,7 +431,11 @@ class AnthropicProvider:
             force_tool=name,
         )
         forced = body.get("tool_choice", {}).get("type") == "tool"
-        if not forced:
+        # Only an adaptive-thinking model on auto is asked in words, and held
+        # to it. An older model on auto (a thinking budget) keeps its text
+        # fallback.
+        strict = not forced and claude_rules(body["model"])["adaptive"]
+        if strict:
             # The model may not be made to call the tool: ask in words.
             ask = f"Answer only by calling the {name} tool."
             body["system"] = "\n\n".join(p for p in (body.get("system"), ask) if p)
@@ -441,7 +445,7 @@ class AnthropicProvider:
         if chosen is not None and (not force_tool or chosen.get("name") == force_tool):
             return json.dumps(chosen.get("input") or {})
         text = _response_text(data)
-        if force_tool or not forced:
+        if force_tool or strict:
             # Prose where a submission tool was required is a failed
             # completion, so the chain tries the next provider.
             raise StructuredOutputError(
