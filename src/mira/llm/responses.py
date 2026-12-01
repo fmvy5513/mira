@@ -232,7 +232,8 @@ class ResponsesProvider(OpenAICompatibleProvider):
             body.pop("temperature", None)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+            resp = await self._checked_post(
+                client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -296,7 +297,8 @@ class ResponsesProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body, protocol="responses")
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+            resp = await self._checked_post(
+                client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -309,7 +311,9 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 logger.info("Model %s rejected forced tool_choice; retrying with auto", api_model)
                 self._no_forced_tool_choice.add(api_model)
                 body["tool_choice"] = "auto"
-                resp = await client.post(self._url, headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._url, headers=self._build_headers(), json=body
+                )
             if (
                 resp.status_code == 400
                 and self._has_reasoning(body)
@@ -319,7 +323,9 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 body["temperature"] = (
                     temperature if temperature is not None else self.config.temperature
                 )
-                resp = await client.post(self._url, headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._url, headers=self._build_headers(), json=body
+                )
             self._handle_error(resp)
             data = resp.json()
 
@@ -395,7 +401,8 @@ class ResponsesProvider(OpenAICompatibleProvider):
         self._apply_reasoning(body, protocol="responses")
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-            resp = await client.post(
+            resp = await self._checked_post(
+                client,
                 self._url,
                 headers=self._build_headers(),
                 json=body,
@@ -410,7 +417,9 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 body["temperature"] = (
                     temperature if temperature is not None else self.config.temperature
                 )
-                resp = await client.post(self._url, headers=self._build_headers(), json=body)
+                resp = await self._checked_post(
+                    client, self._url, headers=self._build_headers(), json=body
+                )
             self._handle_error(resp)
             data = resp.json()
 

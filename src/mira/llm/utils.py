@@ -13,9 +13,20 @@ _THINK_RE = re.compile(r"<think>.*?</think(?:ing)?>", re.DOTALL)
 _LEADING_THINK_RE = re.compile(r"\A(?:\s*<think>.*?</think(?:ing)?>)+", re.DOTALL)
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def strict_loads(text: str, *, strict: bool = True) -> Any:
+    """``json.loads`` without Python's NaN/Infinity extension: standard
+    JSON consumers reject those constants, so a reply holding one is not
+    JSON."""
+    return json.loads(text, strict=strict, parse_constant=_reject_constant)
+
+
 def _is_strict_json(text: str) -> bool:
     try:
-        json.loads(text)
+        strict_loads(text)
     except (ValueError, RecursionError):
         return False
     return True
@@ -138,22 +149,23 @@ def strip_code_fences(text: str | None) -> str:
     # Prefer an explicitly-tagged ```json block, so we skip unrelated code
     # blocks (```python, etc.) in LLM analysis. Only real fence openers
     # count: a marker inside an open block (a JSON string that quotes a
-    # fence) is never taken for one. Linear in the text.
+    # fence) is never taken for one. Each block is read only up to its own
+    # closing fence, so the scan stays linear even for many malformed blocks.
     openers = _fence_openers(text)
-    for at, label in openers:
+    for at, label, end, closed in openers:
         if label == "json":
-            body = _fenced_body(text, at)
+            body = _fenced_body(text, at, end, closed)
             if body is not None:
                 return body
     # Then the first untagged block, after any prose, when it holds JSON.
-    bare = next((at for at, label in openers if not label), None)
+    bare = next((o for o in openers if not o[1]), None)
     if bare is not None:
-        body = _fenced_body(text, bare)
+        body = _fenced_body(text, bare[0], bare[2], bare[3])
         if body is not None and _is_strict_json(body):
             return body
     # Fall back to a generic code fence at the start of the response
     if text.startswith("```"):
-        body = _fenced_body(text, 3)
+        body = _fenced_body(text, 3, openers[0][2], openers[0][3])
         if body is not None:
             return body
     return text
@@ -162,72 +174,72 @@ def strip_code_fences(text: str | None) -> str:
 _FENCE_LABEL_RE = re.compile(r"[A-Za-z0-9_+.-]*")
 
 
-def _fence_openers(text: str) -> list[tuple[int, str]]:
-    """Each fence that opens a block, as (index after its label, label).
+def _fence_openers(text: str) -> list[tuple[int, str, int, bool]]:
+    """Each block, as (index after its label, label, end, closed).
 
-    Lines are read in order. Outside a block, the first fence on a line
-    opens one (a one-line block closes on the same line). Inside a block,
-    only a line that ends with a fence outside JSON strings closes it, so
-    markers inside the block's text never open another.
+    ``end`` is the index of the closing fence, or the end of the text when
+    the block never closes. Lines are read in order. Outside a block, the
+    first fence on a line opens one (a one-line block closes on the same
+    line). Inside a block, only a line that ends with a fence outside JSON
+    strings closes it, so markers inside the block's text never open
+    another. Blocks never overlap.
     """
-    openers: list[tuple[int, str]] = []
-    in_block = False
+    openers: list[tuple[int, str, int, bool]] = []
+    current: tuple[int, str] | None = None
     pos = 0
     for line in text.split("\n"):
-        if in_block:
-            if line.rstrip().endswith("```") and _last_fence_outside_strings(line) != -1:
-                in_block = False
+        if current is not None:
+            close = _last_fence_outside_strings(line)
+            if line.rstrip().endswith("```") and close != -1:
+                openers.append((*current, pos + close, True))
+                current = None
         else:
             idx = line.find("```")
             if idx != -1:
                 label = _FENCE_LABEL_RE.match(line, idx + 3).group()
                 after = idx + 3 + len(label)
-                openers.append((pos + after, label.lower()))
                 rest = line[after:]
-                closed = bool(rest.strip()) and _last_fence_outside_strings(rest) != -1
-                in_block = not closed
+                close = _last_fence_outside_strings(rest)
+                if rest.strip() and close != -1:
+                    openers.append((pos + after, label.lower(), pos + after + close, True))
+                else:
+                    current = (pos + after, label.lower())
         pos += len(line) + 1
+    if current is not None:
+        openers.append((*current, len(text), False))
     return openers
 
 
-_DECODER = json.JSONDecoder()
+_DECODER = json.JSONDecoder(parse_constant=_reject_constant)
+_NON_SPACE_RE = re.compile(r"\S")
 _JSON_LINE_START_RE = re.compile(r"^[ \t]*[\[{]", re.MULTILINE)
 
 
-def _fenced_body(text: str, start: int) -> str | None:
-    """The block's content from ``start`` to its closing fence, or None.
+def _fenced_body(text: str, start: int, end: int, closed: bool) -> str | None:
+    """The block's content from ``start`` to its closing fence at ``end``,
+    or None.
 
-    The block never reaches past the first fence on a line of its own (a
-    JSON string cannot hold a raw line break, so that fence is never inside
-    one). Within it, the JSON itself decides where it ends: a value decoded
+    Within the block, the JSON itself decides where it ends: a value decoded
     at the block start, or at the first line that opens an object or array
-    (after a prose preamble), ends the block when a fence or the block end
-    follows it. Undecodable JSON (it may need repair) ends at the last fence
-    on the opening line when content precedes it there, else at that fence
-    line. Linear in the text.
+    (after a prose preamble), when only whitespace follows it. Undecodable
+    JSON (it may need repair) is the whole block, less any prose preamble.
+    An unclosed block yields only a value that decodes. Only this block is
+    read, never a later one.
     """
-    limit = _fence_line_start(text, start)
-    block_end = len(text) if limit is None else limit
-    for begin in _json_starts(text, start, block_end):
+    for begin in _json_starts(text, start, end):
         try:
-            _, end = _DECODER.raw_decode(text, begin)
+            _, length = _DECODER.raw_decode(text[begin:end])
         except (ValueError, RecursionError):
             continue
-        if end > block_end:
-            continue
-        after = text[end:block_end].lstrip(" \t\r\n")
-        if after.startswith("```") or not after:
-            return text[begin:end]
-    # A one-line block (content and a fence on the opening line) ends there,
-    # so a later fenced example is never absorbed into it.
-    eol = text.find("\n", start)
-    first_line = text[start:] if eol == -1 else text[start:eol]
-    inline_close = _last_fence_outside_strings(first_line)
-    if inline_close != -1 and first_line[:inline_close].strip():
-        return first_line[:inline_close].strip()
-    if limit is not None:
-        return _skip_prose_preamble(text[start:limit].strip())
-    return None
+        if not text[begin + length : end].strip():
+            return text[begin : begin + length]
+    if not closed:
+        return None
+    content = text[start:end].strip()
+    if "\n" not in text[start:end]:
+        # A one-line block: content and fence on the opening line.
+        return content or None
+    return _skip_prose_preamble(content)
 
 
 def _last_fence_outside_strings(line: str) -> int:
@@ -256,26 +268,13 @@ def _last_fence_outside_strings(line: str) -> int:
 
 def _json_starts(text: str, start: int, end: int) -> list[int]:
     starts = []
-    first = len(text) - len(text[start:].lstrip())
-    if first < end:
-        starts.append(first)
+    first = _NON_SPACE_RE.search(text, start, end)
+    if first:
+        starts.append(first.start())
     match = _JSON_LINE_START_RE.search(text, start, end)
     if match and match.end() - 1 not in starts:
         starts.append(match.end() - 1)
     return starts
-
-
-def _fence_line_start(text: str, start: int) -> int | None:
-    """Start of the first line after the opening one that is only a fence."""
-    line_start = text.find("\n", start)
-    while line_start != -1:
-        line_start += 1
-        line_end = text.find("\n", line_start)
-        line = text[line_start:] if line_end == -1 else text[line_start:line_end]
-        if line.strip() == "```":
-            return line_start
-        line_start = line_end
-    return None
 
 
 def _skip_prose_preamble(body: str | None) -> str | None:

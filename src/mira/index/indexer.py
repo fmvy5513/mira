@@ -32,6 +32,7 @@ from mira.llm.utils import (
     _escape_lone_backslashes,
     reply_json_body,
     strict_json_payload,
+    strict_loads,
     strip_code_fences,
     strip_think_blocks,
 )
@@ -217,7 +218,7 @@ def _load_reply_json(raw: str) -> Any:
         return _strict_reply_json(raw)
     except (ValueError, TypeError):
         try:
-            return json.loads(strip_think_blocks(reply_json_body(raw, _strip_code_fences)))
+            return strict_loads(strip_think_blocks(reply_json_body(raw, _strip_code_fences)))
         except RecursionError as exc:
             raise ValueError("reply JSON is nested too deeply") from exc
 
@@ -239,9 +240,9 @@ def _parse_summarize_response(raw: str) -> list[dict[str, Any]]:
         for text in dict.fromkeys((body, strip_think_blocks(body))):
             for candidate in (text, _escape_lone_backslashes(text)):
                 try:
-                    data = json.loads(candidate, strict=False)
+                    data = strict_loads(candidate, strict=False)
                     break
-                except (json.JSONDecodeError, TypeError, RecursionError):
+                except (ValueError, TypeError, RecursionError):
                     continue
             if data is not None:
                 break

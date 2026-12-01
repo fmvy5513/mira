@@ -719,6 +719,46 @@ async def test_anthropic_json_mode_skips_an_inline_example_in_a_preamble(anthrop
     assert out["files"][0]["summary"] == "Real."
 
 
+def test_strict_json_rejects_nan_and_infinity():
+    from mira.index.indexer import _parse_summarize_response
+    from mira.llm.anthropic import _usable_json
+    from mira.llm.utils import strict_json_payload, strip_code_fences
+
+    nl = chr(10)
+    for constant in ("NaN", "Infinity", "-Infinity"):
+        body = '{"files": [{"path": "a.py", "score": ' + constant + "}]}"
+        assert strict_json_payload(body) is None
+        assert _usable_json(body) is None
+        assert _parse_summarize_response(body) == []
+        fenced = "```json" + nl + body + nl + "```"
+        assert strict_json_payload(fenced) is None
+        assert strip_code_fences(fenced) == body
+
+
+def test_many_malformed_blocks_parse_in_linear_time():
+    import time
+
+    from mira.llm.utils import strip_code_fences
+
+    nl = chr(10)
+    block = "```json" + nl + "not json at all" + nl + "still not```" + nl
+    text = block * 4000
+    started = time.perf_counter()
+    strip_code_fences(text)
+    assert time.perf_counter() - started < 1
+
+
+def test_a_later_block_never_replaces_a_one_line_block():
+    from mira.llm.utils import strip_code_fences
+
+    bs = chr(92)
+    nl = chr(10)
+    answer = '{"files": [{"path": "m.php", "summary": "Uses ' + bs + 'App."}]}'
+    example = '{"files": [{"path": "example.py", "summary": "Example."}]}'
+    text = "```json " + answer + "```" + nl + "Example:" + nl + "```" + nl + example + nl + "```"
+    assert strip_code_fences(text) == answer
+
+
 def test_fence_cases_that_must_not_cut_the_answer():
     import json
 
@@ -885,3 +925,12 @@ class TestEndpointUrl:
         with pytest.raises(ValidationError) as err:
             FallbackModelConfig(model="m", base_url="https://u:topsecret@x.example.com")
         assert "topsecret" not in str(err.value)
+
+
+def test_json_repair_never_writes_infinity():
+    from mira.llm.anthropic import _usable_json
+
+    nl = chr(10)
+    body = '{"score": 1e400, "summary": "line one' + nl + 'line two"}'
+    result = _usable_json(body)
+    assert result is None or "Infinity" not in result
