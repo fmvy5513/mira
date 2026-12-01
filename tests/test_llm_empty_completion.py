@@ -284,3 +284,52 @@ async def test_nonblank_text_preserves_existing_metadata_policy(completion, prot
 
     assert await provider.complete([{"role": "user", "content": "Synthetic task"}]) == _GOOD
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+@pytest.mark.parametrize("cue", ["refusal", "filter"])
+@pytest.mark.parametrize("path", ["review", "agentic"])
+async def test_tool_path_refusal_is_terminal_and_reaches_no_backup(completion, protocol, cue, path):
+    from mira.config import FallbackModelConfig
+    from mira.llm.fallback_chain import FallbackChainProvider
+
+    payload = _reply(protocol, "")
+    if protocol == "chat":
+        choice = payload["choices"][0]
+        if cue == "refusal":
+            choice["message"]["refusal"] = "SYNTHETIC_REFUSAL"
+        else:
+            choice["finish_reason"] = "content_filter"
+    elif cue == "filter":
+        payload["status"] = "incomplete"
+        payload["incomplete_details"] = {"reason": "content_filter"}
+    else:
+        payload["output"][-1]["content"] = [{"type": "refusal", "refusal": "SYNTHETIC_REFUSAL"}]
+    provider, _ = completion(protocol, lambda body, number: payload)
+
+    class Backup:
+        calls = 0
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        config = LLMConfig(model="b")
+
+        async def complete_with_tools(self, *args, **kwargs):
+            Backup.calls += 1
+            return "{}"
+
+        async def complete_agentic(self, *args, **kwargs):
+            Backup.calls += 1
+            return {"role": "assistant", "content": "x"}
+
+    backup = FallbackModelConfig(model="b", base_url="https://b.example.com", api_key_env="")
+    chain = FallbackChainProvider(provider, [(backup, Backup())])
+    messages = [{"role": "user", "content": "Synthetic task"}]
+    with pytest.raises(NonRetriableLLMError) as error:
+        if path == "review":
+            await chain.review(messages)
+        else:
+            tool = {"type": "function", "function": {"name": "t", "parameters": {}}}
+            await chain.complete_agentic(messages, [tool])
+    assert error.value.code == "completion_blocked"
+    assert Backup.calls == 0

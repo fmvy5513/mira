@@ -243,21 +243,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
         self._account_usage(data)
         text = _output_text(data) or ""
         if not text.strip():
-            refused = any(
-                item.get("type") == "message"
-                and item.get("role") == "assistant"
-                and isinstance(item.get("content"), list)
-                and any(
-                    isinstance(part, dict) and part.get("type") == "refusal"
-                    for part in item["content"]
-                )
-                for item in data.get("output") or []
-            )
-            filtered = (
-                data.get("status") == "incomplete"
-                and (data.get("incomplete_details") or {}).get("reason") == "content_filter"
-            )
-            if refused or filtered:
+            if _responses_refused(data):
                 raise NonRetriableLLMError("completion_blocked", protocol="responses")
             response_status = data.get("status")
             if response_status not in (
@@ -339,6 +325,11 @@ class ResponsesProvider(OpenAICompatibleProvider):
 
         # Check for tool calls in the response
         output = data.get("output", [])
+        # A refusal is not a missing tool call: it must not reach a backup.
+        if not any(item.get("type") == "function_call" for item in output) and (
+            _responses_refused(data)
+        ):
+            raise NonRetriableLLMError("completion_blocked", protocol="responses")
         if force_tool:
             for item in output:
                 if item.get("type") == "function_call" and item.get("name") == force_tool:
@@ -422,4 +413,26 @@ class ResponsesProvider(OpenAICompatibleProvider):
             data = resp.json()
 
         self._account_usage(data)
+        no_call = not any(item.get("type") == "function_call" for item in data.get("output") or [])
+        if no_call and not (_output_text(data) or "").strip() and _responses_refused(data):
+            raise NonRetriableLLMError("completion_blocked", protocol="responses")
         return _response_message(data)
+
+
+def _responses_refused(data: dict) -> bool:
+    """True when a Responses reply is an explicit refusal or was stopped by
+    the content filter."""
+    refused = any(
+        item.get("type") == "message"
+        and item.get("role") == "assistant"
+        and isinstance(item.get("content"), list)
+        and any(
+            isinstance(part, dict) and part.get("type") == "refusal" for part in item["content"]
+        )
+        for item in data.get("output") or []
+    )
+    filtered = (
+        data.get("status") == "incomplete"
+        and (data.get("incomplete_details") or {}).get("reason") == "content_filter"
+    )
+    return refused or filtered

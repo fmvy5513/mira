@@ -135,20 +135,21 @@ def strip_code_fences(text: str | None) -> str:
     if not text:
         return ""
     text = text.strip()
-    # Prefer an explicitly-tagged ```json block anywhere in the response,
-    # so we skip unrelated code blocks (```python, etc.) in LLM analysis.
-    # A plain delimiter scan: linear even for malformed or adversarial text.
-    # A valid JSON answer in a leading generic fence wins first, so a
-    # "```json" marker quoted inside one of its strings is not taken for a
-    # tagged block.
-    if text.startswith("```") and not text.startswith("```json"):
-        body = _fenced_body(text, 3)
+    # Prefer an explicitly-tagged ```json block, so we skip unrelated code
+    # blocks (```python, etc.) in LLM analysis. Only real fence openers
+    # count: a marker inside an open block (a JSON string that quotes a
+    # fence) is never taken for one. Linear in the text.
+    openers = _fence_openers(text)
+    for at, label in openers:
+        if label == "json":
+            body = _fenced_body(text, at)
+            if body is not None:
+                return body
+    # Then the first untagged block, after any prose, when it holds JSON.
+    bare = next((at for at, label in openers if not label), None)
+    if bare is not None:
+        body = _fenced_body(text, bare)
         if body is not None and _is_strict_json(body):
-            return body
-    start = text.find("```json")
-    if start != -1:
-        body = _fenced_body(text, start + len("```json"))
-        if body is not None:
             return body
     # Fall back to a generic code fence at the start of the response
     if text.startswith("```"):
@@ -156,6 +157,37 @@ def strip_code_fences(text: str | None) -> str:
         if body is not None:
             return body
     return text
+
+
+_FENCE_LABEL_RE = re.compile(r"[A-Za-z0-9_+.-]*")
+
+
+def _fence_openers(text: str) -> list[tuple[int, str]]:
+    """Each fence that opens a block, as (index after its label, label).
+
+    Lines are read in order. Outside a block, the first fence on a line
+    opens one (a one-line block closes on the same line). Inside a block,
+    only a line that ends with a fence outside JSON strings closes it, so
+    markers inside the block's text never open another.
+    """
+    openers: list[tuple[int, str]] = []
+    in_block = False
+    pos = 0
+    for line in text.split("\n"):
+        if in_block:
+            if line.rstrip().endswith("```") and _last_fence_outside_strings(line) != -1:
+                in_block = False
+        else:
+            idx = line.find("```")
+            if idx != -1:
+                label = _FENCE_LABEL_RE.match(line, idx + 3).group()
+                after = idx + 3 + len(label)
+                openers.append((pos + after, label.lower()))
+                rest = line[after:]
+                closed = rest.strip() and _last_fence_outside_strings(rest) not in (-1, 0)
+                in_block = not closed
+        pos += len(line) + 1
+    return openers
 
 
 _DECODER = json.JSONDecoder()

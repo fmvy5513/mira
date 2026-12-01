@@ -631,6 +631,16 @@ def test_fence_marker_in_a_string_and_unicode_repair():
     )
     text = "```" + nl + body + nl + "```"
     assert strip_code_fences(text) == body
+    # Prose before the bare fence does not let the quoted marker win.
+    assert strip_code_fences("Here is the result:" + nl + text) == body
+    # A JSON-like Python example does not hide the later tagged result.
+    real = '{"files": [{"path": "b.py", "summary": "Real."}]}'
+    draft = (
+        "```python" + nl + '{"files": []}' + nl + "```" + nl + "```json" + nl + real + nl + "```"
+    )
+    assert strip_code_fences(draft) == real
+    untagged = "```" + nl + '{"files": []}' + nl + "```" + nl + "```json" + nl + real + nl + "```"
+    assert strip_code_fences(untagged) == real
     assert _parse_summarize_response(text)[0]["summary"].startswith("Open a block")
     path = (
         '{"files": [{"path": "w.py", "summary": "Reads C:'
