@@ -523,6 +523,9 @@ class ReviewResult:
     # (round 2+ with nothing new since it); lets the check run and a manual
     # ``review`` reply say so instead of staying silent.
     already_reviewed_sha: str = ""
+    # Set when the PR head moved after the attempt was queued: nothing was
+    # reviewed because the newer head has its own review.
+    superseded: bool = False
 
 
 @dataclass

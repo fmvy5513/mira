@@ -13,6 +13,7 @@ from mira.core.engine import ReviewEngine
 from mira.core.review_retry import (
     RetryAttempt,
     RetryPolicy,
+    RetryState,
     is_transient_error,
     retryable_paths,
     run_with_retry,
@@ -21,9 +22,14 @@ from mira.core.review_retry import (
 from mira.exceptions import LLMError, NonRetriableLLMError, ProviderError
 from mira.models import ChunkFailure, PRInfo, ReviewResult
 from mira.platforms.github.webhook import handle_pull_request
-from mira.platforms.handlers import _manual_review_reply, run_pr_command
+from mira.platforms.handlers import (
+    _manual_failure_reply,
+    _manual_review_reply,
+    run_pr_command,
+    run_pr_review,
+)
 
-SECRET = "sk-live-SUPERSECRET-token-123"
+SECRET = "FAKE-TEST-VALUE-not-a-real-credential"
 
 
 def _policy(max_attempts: int = 3) -> RetryPolicy:
@@ -281,7 +287,7 @@ class TestVisibleCheckRun:
         conclusion, title, summary = _finish_args(provider)
         assert conclusion == "failure"
         assert SECRET not in summary and SECRET not in title
-        assert "review-rest" in summary
+        assert "`@miracodeai review`" in summary  # no saved progress: full review
         assert provider.finish_check_run.await_args.kwargs["details"] == ""
 
     @pytest.mark.asyncio
@@ -295,11 +301,13 @@ class TestVisibleCheckRun:
         with pytest.raises(LLMError):
             await engine.review_pr("https://github.com/o/r/pull/1")
 
-        conclusion, title, summary = _finish_args(provider)
-        assert conclusion == "neutral"
+        # The run stays in progress: it is updated, never completed.
+        provider.finish_check_run.assert_not_awaited()
+        call = provider.update_check_run.await_args
+        title, summary = call.kwargs["title"], call.kwargs["summary"]
         assert "attempt 2 of 3" in title
         assert "1 minute" in summary
-        assert "review-rest" in summary
+        assert "`@miracodeai review`" in summary
         assert SECRET not in summary
         assert "attempt 1 of 3" in provider.start_check_run.await_args.kwargs["title"]
 
@@ -314,7 +322,7 @@ class TestVisibleCheckRun:
 
         conclusion, _title, summary = _finish_args(provider)
         assert conclusion == "failure"
-        assert "review-rest" in summary and "3 attempts" in summary
+        assert "`@miracodeai review`" in summary and "3 attempts" in summary
         assert SECRET not in summary
 
     @pytest.mark.asyncio
@@ -334,8 +342,10 @@ class TestVisibleCheckRun:
         engine = _engine(provider, RetryAttempt(number=1, max_attempts=3, next_delay=300.0))
         engine._review_pr = AsyncMock(return_value=_incomplete(["a.py"]))  # type: ignore[method-assign]
         await engine.review_pr("https://github.com/o/r/pull/1")
-        _conclusion, title, summary = _finish_args(provider)
-        assert "attempt 2 of 3" in title and "5 minutes" in summary
+        provider.finish_check_run.assert_not_awaited()
+        call = provider.update_check_run.await_args
+        assert "attempt 2 of 3" in call.kwargs["title"]
+        assert "5 minutes" in call.kwargs["summary"]
 
 
 # -- manual command replies ----------------------------------------------------
@@ -404,7 +414,7 @@ class TestManualReviewReply:
                 "mira",
             )
         body = provider.post_comment.await_args.args[1]
-        assert "failed" in body and "review-rest" in body and SECRET not in body
+        assert "failed" in body and "`@mira review`" in body and SECRET not in body
 
 
 # -- webhook wiring ------------------------------------------------------------
@@ -429,6 +439,7 @@ def _fast_config() -> MiraConfig:
 def app_auth() -> AsyncMock:
     auth = AsyncMock()
     auth.get_installation_token = AsyncMock(return_value="t")
+    auth.get_bot_identity = AsyncMock(return_value=None)
     return auth
 
 
@@ -496,6 +507,221 @@ class TestWebhookRetry:
             patch("mira.platforms.github.webhook.run_pr_review", review),
             patch("mira.platforms.github.webhook.create_provider", return_value=gh),
             patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            await handle_pull_request(_payload(), app_auth, "mira")
+        assert review.await_count == 1
+
+
+# -- review follow-ups -----------------------------------------------------------
+
+
+def _budget_failure(path: str) -> ChunkFailure:
+    return ChunkFailure(1, [path], "Review chunk budget exceeded; this fragment ...")
+
+
+class TestRetryFollowups:
+    @pytest.mark.asyncio
+    async def test_retrying_keeps_check_run_in_progress_and_reuses_it(
+        self, provider: AsyncMock
+    ) -> None:
+        state = RetryState()
+        first = _engine(provider, RetryAttempt(1, 3, next_delay=60.0, state=state))
+        first._review_pr = AsyncMock(side_effect=TimeoutError())  # type: ignore[method-assign]
+        with pytest.raises(TimeoutError):
+            await first.review_pr("https://github.com/o/r/pull/1")
+        provider.finish_check_run.assert_not_awaited()
+        assert state.check_run_id == 7
+
+        second = _engine(provider, RetryAttempt(2, 3, next_delay=None, state=state))
+        second._review_pr = AsyncMock(return_value=ReviewResult(walkthrough=MagicMock()))  # type: ignore[method-assign]
+        await second.review_pr("https://github.com/o/r/pull/1")
+        assert provider.start_check_run.await_count == 1  # reused, not recreated
+        assert provider.finish_check_run.await_args.args[1] == 7
+
+    @pytest.mark.asyncio
+    async def test_non_retryable_failures_are_carried_to_final_outcome(
+        self, provider: AsyncMock
+    ) -> None:
+        mixed = ReviewResult(
+            failed_chunks=[
+                ChunkFailure(0, ["a.py"], "structured output failed"),
+                _budget_failure("big.py"),
+            ],
+            failed_paths=["a.py", "big.py"],
+            total_chunks=2,
+        )
+
+        async def attempt(info: RetryAttempt) -> ReviewResult:
+            if info.number == 1:
+                return mixed
+            engine = _engine(provider, info)
+            engine._review_pr = AsyncMock(return_value=ReviewResult(total_chunks=1))  # type: ignore[method-assign]
+            return await engine.review_pr("https://github.com/o/r/pull/1")
+
+        result = await run_with_retry(
+            attempt, policy=_policy(), still_current=_always_current, sleep=_no_sleep
+        )
+        assert result is not None
+        assert result.failed_paths == ["big.py"]
+        assert [f.reason for f in result.failed_chunks] == [_budget_failure("x").reason]
+        assert _finish_args(provider)[1] == "Code Review Incomplete"
+
+    @pytest.mark.asyncio
+    async def test_abandoned_retry_runs_cleanup_callback(self) -> None:
+        closed: list[int | None] = []
+
+        async def attempt(info: RetryAttempt) -> ReviewResult:
+            info.state.check_run_id = 9
+            raise TimeoutError
+
+        async def stale() -> bool:
+            return False
+
+        async def abandon(state: RetryState) -> None:
+            closed.append(state.check_run_id)
+
+        result = await run_with_retry(
+            attempt, policy=_policy(), still_current=stale, sleep=_no_sleep, on_abandon=abandon
+        )
+        assert result is None and closed == [9]
+
+    @pytest.mark.asyncio
+    async def test_attempt_for_a_superseded_head_reviews_nothing(self, provider: AsyncMock) -> None:
+        engine = _engine(provider)
+        engine.expected_head_sha = "oldsha"
+        engine._review_pr = AsyncMock()  # type: ignore[method-assign]
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        engine._review_pr.assert_not_awaited()
+        provider.start_check_run.assert_not_awaited()
+
+    def test_failure_reply_recommends_review_unless_progress_is_saved(self) -> None:
+        exc = RuntimeError("x")
+        assert "`@mira review`" in _manual_failure_reply("a", "@mira", exc)
+        assert "review-rest" in _manual_failure_reply("a", "@mira", exc, has_progress=True)
+
+    @pytest.mark.asyncio
+    async def test_review_rest_with_no_recorded_progress_runs_a_full_review(self) -> None:
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = MagicMock()
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        db = MagicMock()
+        db.get_pr_review_progress.return_value = None
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+            patch("mira.dashboard.api._app_db", db),
+        ):
+            await run_pr_command(
+                provider,
+                "o",
+                "r",
+                993,
+                "https://github.com/o/r/pull/993",
+                "review-rest",
+                "a",
+                "mira",
+            )
+        engine.review_pr.assert_awaited_once()
+        assert "every file" not in provider.post_comment.await_args.args[1]
+
+    @pytest.mark.asyncio
+    async def test_partial_attempt_to_be_retried_sends_no_completed_event(self) -> None:
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine") as eng,
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+            patch("mira.dashboard.api._app_db", MagicMock()),
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock) as dispatch,
+        ):
+            eng.return_value.review_pr = AsyncMock(return_value=_incomplete(["a.py"]))
+            await run_pr_review(
+                AsyncMock(),
+                "o",
+                "r",
+                994,
+                "u",
+                False,
+                "mira",
+                retry=RetryAttempt(1, 3, next_delay=1.0),
+            )
+            dispatch.assert_not_awaited()
+            eng.return_value.review_pr = AsyncMock(return_value=ReviewResult())
+            await run_pr_review(AsyncMock(), "o", "r", 995, "u", False, "mira")
+            dispatch.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_setup_failure_releases_the_pr_slot(self) -> None:
+        from mira.platforms.handlers import review_tracker
+
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.create_llm", side_effect=RuntimeError("boom")),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+            patch.object(review_tracker, "try_start", return_value=True),
+            patch.object(review_tracker, "fail") as fail,
+            pytest.raises(RuntimeError),
+        ):
+            await run_pr_review(AsyncMock(), "o", "r", 996, "u", False, "mira")
+        fail.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_retries_do_not_replay_visibility_and_are_bound_to_head(
+        self, app_auth: AsyncMock
+    ) -> None:
+        review = AsyncMock(side_effect=[TimeoutError(), ReviewResult(summary="ok")])
+        gh = AsyncMock()
+        gh.get_pr_info.return_value = PRInfo(
+            "t", "", "main", "f", "u", 42, "o", "r", head_sha="sha-1"
+        )
+        with (
+            patch("mira.platforms.github.webhook.run_pr_review", review),
+            patch("mira.platforms.github.webhook.create_provider", return_value=gh),
+            patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            await handle_pull_request(_payload(), app_auth, "mira")
+        calls = review.await_args_list
+        assert calls[0].args[5] is False and calls[1].args[5] is None
+        assert all(c.kwargs["expected_head_sha"] == "sha-1" for c in calls)
+
+    @pytest.mark.asyncio
+    async def test_failed_pr_refresh_drops_the_retry(self, app_auth: AsyncMock) -> None:
+        review = AsyncMock(side_effect=TimeoutError())
+        gh = AsyncMock()
+        gh.get_pr_info.side_effect = ProviderError(SECRET)
+        with (
+            patch("mira.platforms.github.webhook.run_pr_review", review),
+            patch("mira.platforms.github.webhook.create_provider", return_value=gh),
+            patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            await handle_pull_request(_payload(), app_auth, "mira")
+        assert review.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_retry_dropped_when_base_branch_no_longer_eligible(
+        self, app_auth: AsyncMock
+    ) -> None:
+        review = AsyncMock(side_effect=TimeoutError())
+        gh = AsyncMock()
+        gh.get_pr_info.return_value = PRInfo(
+            "t", "", "main", "f", "u", 42, "o", "r", head_sha="sha-1"
+        )
+        with (
+            patch("mira.platforms.github.webhook.run_pr_review", review),
+            patch("mira.platforms.github.webhook.create_provider", return_value=gh),
+            patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+            patch(
+                "mira.platforms.github.webhook.base_branch_is_filtered_for_repo",
+                return_value=True,
+            ),
             patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
         ):
             await handle_pull_request(_payload(), app_auth, "mira")
