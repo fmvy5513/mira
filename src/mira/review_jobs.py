@@ -62,8 +62,9 @@ _ADD_CHECK_OPEN = (
 # Moves an earlier build's 0/1 marker into the cutoff column, once: the old
 # marker is cleared so a later cleanup is not undone on the next startup.
 _COPY_OLD_CHECK_OPEN = (
-    "UPDATE review_jobs SET check_open_before=updated_at, check_open=0 "
-    "WHERE check_open=1 AND check_open_before=0"
+    "UPDATE review_jobs SET check_open=0, check_open_before=CASE "
+    "WHEN check_open_before=0 THEN updated_at ELSE check_open_before END "
+    "WHERE check_open=1"
 )
 # When this process started: a ``running`` row claimed before it was left by
 # a dead process, and a live redelivery may take it over (claim_job).
@@ -369,7 +370,20 @@ def set_status(db: Any, job_id: int, status: str, code: str = "") -> None:
 
 # A row the dead process left: active, and not touched (reused, claimed,
 # re-sourced) by a live event since startup. Recovery only acts on these.
-_LEFT_BEFORE = "status IN ('queued','running') AND updated_at<=?"
+# A ``running`` row claimed before this process started is left too, even
+# if a redelivery touched it since: that delivery could not take it over.
+_LEFT_BEFORE = (
+    "status IN ('queued','running') AND (updated_at<=? OR (status='running' AND started_at<?))"
+)
+
+
+def is_left(job: ReviewJob, left_before: float) -> bool:
+    """Python form of the rule :func:`requeue` and :func:`close_if_left` apply."""
+    if job.status not in (QUEUED, RUNNING):
+        return False
+    return job.updated_at <= left_before or (
+        job.status == RUNNING and job.started_at < PROCESS_STARTED
+    )
 
 
 def requeue(db: Any, job_id: int, source: str, left_before: float | None = None) -> bool:
@@ -386,7 +400,7 @@ def requeue(db: Any, job_id: int, source: str, left_before: float | None = None)
     )
     params: tuple[Any, ...] = (QUEUED, source, now, job_id)
     if left_before is not None:
-        params += (left_before,)
+        params += (left_before, PROCESS_STARTED)
     count = _update(
         db,
         "UPDATE review_jobs SET status=?, "
@@ -419,7 +433,17 @@ def close_if_left(
             "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=?, "
             "check_open_before=CASE WHEN check_open_before>? THEN check_open_before ELSE ? END "
             f"WHERE id=? AND {_LEFT_BEFORE}",
-            (status, code[:64], now, now, check_open_before, check_open_before, job_id, left_before),
+            (
+                status,
+                code[:64],
+                now,
+                now,
+                check_open_before,
+                check_open_before,
+                job_id,
+                left_before,
+                PROCESS_STARTED,
+            ),
         )
     )
 

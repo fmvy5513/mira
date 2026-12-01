@@ -1081,3 +1081,69 @@ class TestReviewRound7:
         )
         assert provider.finished == []  # not cancelled: it may be live
         assert review_jobs.get_job(db, jid).check_open_before > 0  # but not forgotten
+
+
+def test_a_legacy_marker_already_copied_is_cleared_too(tmp_path):
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / "y.db")
+    conn.executescript(review_jobs._SQLITE_DDL)
+    conn.execute("ALTER TABLE review_jobs ADD COLUMN check_open INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "INSERT INTO review_jobs (owner, repo, pr_number, head_sha, status, updated_at, "
+        "check_open, check_open_before) VALUES ('o','r',1,'a','abandoned',999.0,1,50.0)"
+    )
+    conn.commit()
+
+    class Db:
+        _sqlite_conn = conn
+
+    review_jobs._ensure(Db())
+    assert conn.execute("SELECT check_open_before, check_open FROM review_jobs").fetchone() == (
+        50.0,
+        0,
+    )
+    review_jobs.mark_check_open(Db(), 1, 0.0)
+    review_jobs._ensure(Db())
+    assert conn.execute("SELECT check_open_before FROM review_jobs").fetchone()[0] == 0
+
+
+class TestReviewRound8:
+    async def test_redelivery_during_the_grace_does_not_strand_an_orphan(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        monkeypatch.setattr(review_jobs, "PROCESS_STARTED", time.time() + 0.01)
+        monkeypatch.setattr(review_jobs, "TAKEOVER_GRACE_SECONDS", 30)
+
+        async def fake_sleep(_seconds):
+            # A redelivery reuses the row but cannot take it over yet.
+            time.sleep(0.02)
+            assert _job(db) == jid
+            assert review_jobs.claim_job(db, jid) == review_jobs.SHARED
+
+        monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_awaited_once()  # recovery resumes the orphan
+
+    async def test_a_check_finishing_between_reads_does_not_hide_another(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+
+        class Shifting(FakeProvider):
+            async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
+                self.cutoffs.append(started_before)
+                return [101] if len(self.cutoffs) == 1 else [102]
+
+        provider = Shifting(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert review_jobs.get_job(db, jid).check_open_before > 0

@@ -117,7 +117,8 @@ async def _close_checks(
         same_second = await provider.list_in_progress_check_runs(
             job.owner, job.repo, job.head_sha, started_before + 1
         )
-        ambiguous = len(same_second) > len(run_ids)
+        # Compare ids: one finishing between the two reads must not hide another.
+        ambiguous = bool(set(same_second) - set(run_ids))
     except Exception as exc:  # noqa: BLE001 - best effort
         logger.warning(
             "Could not list check runs for %s/%s#%s: %s",
@@ -210,7 +211,7 @@ async def recover_interrupted_jobs(
             jobs = [
                 j
                 for j in review_jobs.list_active(db)
-                if j.created_at <= started and j.updated_at <= started
+                if j.created_at <= started and review_jobs.is_left(j, started)
             ]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
@@ -293,7 +294,7 @@ async def recover_interrupted_jobs(
             ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
             # The row as it is now: a webhook may have taken it over meanwhile.
             current = review_jobs.get_job(db, job.id)
-            if current is None or current.updated_at > started:
+            if current is None or not review_jobs.is_left(current, started):
                 continue  # a live event's handler owns it
             outcome = _resume_outcome(current, ref, db, load_config(), names, bot_name)
             if outcome == review_jobs.DONE:
