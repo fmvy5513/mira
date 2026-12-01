@@ -94,6 +94,7 @@ EXPECTED_ROUTES = {
     ("/api/rules/global/{rule_id}/toggle", "PATCH"),
     ("/api/settings/models", "GET"),
     ("/api/settings/models", "PUT"),
+    ("/api/settings/models/list-fallback-models", "POST"),
     ("/api/settings/models/test-fallback", "POST"),
     ("/api/setup/complete", "POST"),
     ("/api/setup/status", "GET"),
