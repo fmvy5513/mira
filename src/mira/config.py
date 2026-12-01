@@ -374,6 +374,12 @@ class ReviewConfig(BaseModel):
     # into more chunks, only the top-priority N are reviewed; the rest are
     # listed as skipped.
     max_chunks_per_review: int = Field(default=5, ge=1, le=20)
+    # Automatic retry of a review that failed for a transient reason (model
+    # timeout, 5xx, rate limit). Total attempts including the first; 1 turns
+    # retries off. The delay list is the wait after each failed attempt (the
+    # last value repeats if there are more retries than delays).
+    retry_max_attempts: int = Field(default=3, ge=1, le=6)
+    retry_delays_seconds: list[float] = Field(default_factory=lambda: [60.0, 300.0])
     include_summary: bool = True
     # List findings the self-critique graded "plausible" but did not post in a
     # collapsed "Worth a look (not verified)" walkthrough section (max 5).

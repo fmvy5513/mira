@@ -14,6 +14,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
+from mira.core.review_retry import RetryAttempt, result_needs_retry, safe_failure_reason
 from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
 from mira.index.store import IndexStore
@@ -21,6 +22,7 @@ from mira.llm import create_llm
 from mira.llm.prompts.review import build_conversation_prompt
 from mira.llm.tool_schemas import SUBMIT_THREAD_REPLY_TOOL
 from mira.llm.utils import strip_code_fences, strip_think_blocks
+from mira.models import ReviewResult
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.mentions import strip_mentions
 
@@ -106,12 +108,20 @@ async def run_pr_review(
     bot_name: str,
     platform: str = "github",
     pr_title: str = "",
-) -> None:
+    retry: RetryAttempt | None = None,
+) -> ReviewResult | None:
     """Platform-neutral review core: review a PR/MR and post the result.
 
     Shared by the GitHub and GitLab webhook handlers — everything here goes
     through the ``provider`` abstraction and the engine, so it's the same for
     every platform.
+
+    ``retry`` is set by the automatic retry loop: it lets the engine word the
+    check run ("retrying, attempt 2 of 3") and, after a partly failed review,
+    resumes only the failed paths exactly like ``review-rest``.
+
+    Returns the review result, or ``None`` when another review already holds
+    the PR's slot.
     """
     repo_full = f"{owner}/{repo}"
 
@@ -119,7 +129,7 @@ async def run_pr_review(
     # two concurrent webhooks arrive. Returns False if already reviewing.
     if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
         logger.info("Review already in progress for %s, skipping", pr_url)
-        return
+        return None
 
     config = load_config()
     from mira.dashboard.models_config import llm_config_for
@@ -135,6 +145,10 @@ async def run_pr_review(
         indexing_llm=indexing_llm,
         security_llm=security_llm,
     )
+    if retry is not None:
+        engine.retry_info = retry
+        if retry.resume_paths:
+            engine._review_only_paths = set(retry.resume_paths)  # type: ignore[attr-defined]
 
     from mira.dashboard.api import _app_db
 
@@ -151,7 +165,11 @@ async def run_pr_review(
     logger.info("Reviewing %s (indexed=%s)", pr_url, is_indexed)
     try:
         result = await engine.review_pr(pr_url)
-        review_tracker.complete(repo_full, number)
+        # A partly failed review that will be retried is not "completed".
+        if retry is not None and retry.will_retry and result_needs_retry(result):
+            review_tracker.fail(repo_full, number, "incomplete; retrying")
+        else:
+            review_tracker.complete(repo_full, number)
     except Exception as exc:
         review_tracker.fail(repo_full, number, str(exc))
         raise
@@ -181,6 +199,58 @@ async def run_pr_review(
     await dispatch_event(REVIEW_COMPLETED, event_data)
     if any(sev >= Severity.WARNING for sev in stats):
         await dispatch_event(REVIEW_HIGH_SEVERITY, event_data)
+    return result
+
+
+def _manual_review_reply(result: Any, actor: str, mention: str) -> str:
+    """Short reply to a manual ``review`` / ``review-rest`` command.
+
+    The check run is the passive signal, but someone who typed the command
+    expects an answer in the thread even when the run changed nothing.
+    """
+    if result is None:
+        return f"> @{actor}: a review is already running on this PR. It will report when done."
+    if getattr(result, "already_reviewed_sha", ""):
+        sha = result.already_reviewed_sha[:7]
+        return (
+            f"> @{actor}: nothing new to review. Commit `{sha}` was already reviewed and "
+            "nothing has changed since. Push a new commit to get a new review."
+        )
+    failed = len(getattr(result, "failed_chunks", []) or [])
+    if failed:
+        return (
+            f"> @{actor}: the review is incomplete: {failed} part(s) could not be reviewed. "
+            f"Comment `{mention} review-rest` to retry the failed files."
+        )
+    if getattr(result, "skipped_reason", None):
+        reason = str(result.skipped_reason).rstrip(".")
+        return f"> @{actor}: no review was needed. {reason}."
+    files = getattr(result, "reviewed_files", 0) or 0
+    count = len(getattr(result, "comments", []) or [])
+    what = f"{files} file{'s' if files != 1 else ''}" if files else "the diff"
+    if count:
+        return (
+            f"> @{actor}: review done. Reviewed {what} and posted "
+            f"{count} comment{'s' if count != 1 else ''}."
+        )
+    return f"> @{actor}: review done. Reviewed {what} and found no issues."
+
+
+def _manual_failure_reply(actor: str, mention: str, exc: BaseException) -> str:
+    """Reply for a manual review that raised. Safe reason only, never ``str(exc)``."""
+    return (
+        f"> @{actor}: the review failed. {safe_failure_reason(exc)} "
+        f"Comment `{mention} review-rest` to retry."
+    )
+
+
+async def _reply_to_command(provider: Any, pr_url: str, text: str) -> None:
+    """Best-effort reply on the PR; a failure to reply never fails the command."""
+    try:
+        pr_info = await provider.get_pr_info(pr_url)
+        await provider.post_comment(pr_info, text)
+    except Exception as exc:
+        logger.warning("Could not post command reply on %s: %s", pr_url, type(exc).__name__)
 
 
 async def run_pr_command(
@@ -261,16 +331,23 @@ async def run_pr_command(
         engine._review_only_paths = set(progress.skipped_paths)  # type: ignore[attr-defined]
         if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
             logger.info("Review already in progress for %s, skipping", pr_url)
+            await _reply_to_command(provider, pr_url, _manual_review_reply(None, actor, ""))
             return
         logger.info(
             "review-rest on %s by @%s — %d file(s)", pr_url, actor, len(progress.skipped_paths)
         )
         try:
-            await engine.review_pr(pr_url)
+            result = await engine.review_pr(pr_url)
             review_tracker.complete(repo_full, number)
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
+            await _reply_to_command(
+                provider, pr_url, _manual_failure_reply(actor, f"@{bot_name}", exc)
+            )
             raise
+        await _reply_to_command(
+            provider, pr_url, _manual_review_reply(result, actor, f"@{bot_name}")
+        )
     elif is_review:
         engine = ReviewEngine(
             config=config,
@@ -282,14 +359,21 @@ async def run_pr_command(
         )
         if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
             logger.info("Review already in progress for %s, skipping", pr_url)
+            await _reply_to_command(provider, pr_url, _manual_review_reply(None, actor, ""))
             return
         logger.info("Re-review triggered for %s by @%s", pr_url, actor)
         try:
-            await engine.review_pr(pr_url)
+            result = await engine.review_pr(pr_url)
             review_tracker.complete(repo_full, number)
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
+            await _reply_to_command(
+                provider, pr_url, _manual_failure_reply(actor, f"@{bot_name}", exc)
+            )
             raise
+        await _reply_to_command(
+            provider, pr_url, _manual_review_reply(result, actor, f"@{bot_name}")
+        )
     else:
         pr_info = await provider.get_pr_info(pr_url)
         diff_text = await provider.get_pr_diff(pr_info)
