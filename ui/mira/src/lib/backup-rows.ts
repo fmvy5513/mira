@@ -32,14 +32,20 @@ export function withSavedUrl(rows: FallbackModelView[]): BackupRow[] {
  * read is its own key.
  */
 export function endpointKey(url: string): string {
-  const raw = url.trim()
+  // urlsplit drops tab, CR and LF anywhere in the URL.
+  const raw = url.trim().replace(/[\t\r\n]/g, "")
   const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)$/i.exec(raw)
   if (!m) return raw
   const scheme = m[1].toLowerCase()
   const authority = m[2].slice(m[2].lastIndexOf("@") + 1)
   const hp = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(authority)
   if (!hp || !hp[1]) return raw
-  const host = hp[1].toLowerCase()
+  // urlsplit lower-cases the host but keeps an IPv6 zone id (after "%").
+  const zone = hp[1].indexOf("%")
+  const host =
+    zone < 0
+      ? hp[1].toLowerCase()
+      : hp[1].slice(0, zone).toLowerCase() + hp[1].slice(zone)
   const port = hp[2] ? Number(hp[2]) : null
   const fallback = scheme === "https" ? 443 : 80
   const origin =
