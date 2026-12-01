@@ -14,6 +14,7 @@ from datetime import datetime
 from functools import partial
 from typing import Any, Protocol
 
+from mira import review_jobs
 from mira.config import load_config
 from mira.core.review_retry import RetryAttempt, RetryPolicy, RetryState, run_with_retry
 from mira.index.indexer import _should_index
@@ -618,6 +619,7 @@ async def handle_pull_request(
     installation_id: int = payload.get("installation", {}).get("id", 0)
     pr_url = ""
     repo_full = ""
+    job_id = review_jobs.begin_from_payload(payload)  # durable job row (best-effort)
     try:
         pr = payload["pull_request"]
         owner = payload["repository"]["owner"]["login"]
@@ -714,7 +716,9 @@ async def handle_pull_request(
             label=pr_url,
             on_abandon=_abandon,
         )
+        review_jobs.complete_job(job_id)
     except Exception as exc:
+        review_jobs.complete_job(job_id, exc)
         logger.exception("Error handling pull_request event")
         if pr_url:
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event

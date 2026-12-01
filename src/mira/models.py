@@ -571,6 +571,9 @@ class OpenPRRef:
     base_ref: str = ""
     head_ref: str = ""
     url: str = ""
+    labels: list[str] = field(default_factory=list)
+    # Epoch seconds of the PR's last update (0 = unknown).
+    updated_at: float = 0.0
 
 
 @dataclass

@@ -514,6 +514,32 @@ class IndexConfig(BaseModel):
     max_file_size: int = Field(default=1024 * 1024, ge=0)
 
 
+class JobsConfig(BaseModel):
+    """Durable review jobs: restart recovery and the periodic catch-up sweep.
+
+    The sweep runs inside the server process and assumes ONE Mira instance
+    (the shipped single-container deployment). Run several instances and
+    each would sweep, so set ``sweep_enabled: false`` on all but one.
+    """
+
+    # On startup, resume reviews a restart interrupted and close their stale
+    # "in progress" check runs.
+    resume_on_startup: bool = True
+    # Interrupted jobs older than this are not resumed (the check run is still closed).
+    resume_max_age_hours: float = Field(default=24.0, gt=0)
+    # Periodically review open PRs whose current head has no review (missed webhooks).
+    sweep_enabled: bool = True
+    sweep_interval_minutes: float = Field(default=10.0, ge=1)
+    # Hard cap on reviews started by one sweep.
+    sweep_max_prs: int = Field(default=5, ge=1, le=100)
+    # Only PRs updated within this window are considered.
+    sweep_max_age_hours: float = Field(default=48.0, gt=0)
+    # Open PRs fetched per repository per sweep (most recently updated first).
+    sweep_prs_per_repo: int = Field(default=30, ge=1, le=100)
+    # Stop retrying one head SHA after this many failed/abandoned jobs.
+    sweep_max_failures: int = Field(default=3, ge=1)
+
+
 class ProviderConfig(BaseModel):
     type: str = "github"
 
@@ -533,6 +559,7 @@ class MiraConfig(BaseModel):
     index: IndexConfig = Field(default_factory=IndexConfig)
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    jobs: JobsConfig = Field(default_factory=JobsConfig)
 
 
 def find_config_file(start_dir: Path | None = None) -> Path | None:
