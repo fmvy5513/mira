@@ -246,6 +246,11 @@ class OpenAICompatibleProvider:
         choice = (data.get("choices") or [{}])[0]
         if choice.get("finish_reason") != "length":
             return None
+        refusal = (choice.get("message") or {}).get("refusal")
+        if isinstance(refusal, str) and refusal:
+            # A refusal cut off at the budget is still a refusal: a retry
+            # must not overwrite it with an answer.
+            return None
         model = str(body.get("model"))
         field = self._max_tokens_field()
         current = int(body.get(field) or self.config.max_tokens)
@@ -504,6 +509,7 @@ class OpenAICompatibleProvider:
                         omit_temperature=omit_temperature,
                     )
                 except Exception as fallback_err:
+                    _reraise_if_blocked(fallback_err)
                     raise LLMError(
                         "both_models_failed",
                         primary_model=self.config.model,
@@ -555,6 +561,7 @@ class OpenAICompatibleProvider:
                         force_tool=force_tool,
                     )
                 except Exception as fallback_err:
+                    _reraise_if_blocked(fallback_err)
                     if isinstance(primary_err, StructuredOutputError) or isinstance(
                         fallback_err, StructuredOutputError
                     ):
@@ -602,6 +609,7 @@ class OpenAICompatibleProvider:
                         self.config.fallback_model, messages, tools, temperature=temperature
                     )
                 except Exception as fallback_err:
+                    _reraise_if_blocked(fallback_err)
                     raise LLMError(
                         "both_models_failed",
                         primary_model=self.config.model,
@@ -633,3 +641,16 @@ class OpenAICompatibleProvider:
             "completion_tokens": self.total_completion_tokens,
             "total_tokens": self.total_prompt_tokens + self.total_completion_tokens,
         }
+
+
+def is_blocked(exc: BaseException) -> bool:
+    """True when ``exc`` is a content-policy refusal (``completion_blocked``).
+
+    A refusal is an answer, not an outage: no other model or endpoint is
+    asked, and no forced or one-shot retry follows it."""
+    return getattr(exc, "code", None) == "completion_blocked"
+
+
+def _reraise_if_blocked(exc: BaseException) -> None:
+    if is_blocked(exc):
+        raise exc

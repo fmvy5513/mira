@@ -7,12 +7,21 @@ model there; this file picks it up automatically.
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Literal
+import os
+from typing import Literal, NamedTuple
+from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 
-from mira.config import IndexingTemperature, LLMConfig
+from mira.config import (
+    _ENV_NAME_RE,
+    FallbackModelConfig,
+    IndexingTemperature,
+    LLMConfig,
+    deployment_llm_config,
+)
 from mira.llm import registry
 
 logger = logging.getLogger(__name__)
@@ -61,6 +70,154 @@ API_STYLES: list[dict[str, str]] = [
     {"value": "responses", "label": "Responses API"},
 ]
 API_STYLE_VALUES = {m["value"] for m in API_STYLES}
+
+
+# Backup-model protocols offered on the Models page.
+FALLBACK_API_STYLES: list[dict[str, str]] = [
+    {"value": "chat", "label": "OpenAI-compatible (Chat Completions)"},
+    {"value": "responses", "label": "OpenAI-compatible (Responses API)"},
+    {"value": "anthropic", "label": "Claude-compatible (Anthropic Messages API)"},
+]
+_FALLBACKS: TypeAdapter[list[FallbackModelConfig]] = TypeAdapter(list[FallbackModelConfig])
+# Environment variable listing extra endpoints the dashboard may use as
+# backups: entries separated by commas or whitespace, each
+# `https://host[:port][/path]=KEY_VARIABLE` (no `=KEY` for a keyless one).
+# A bare origin approves every path on that host; a URL with a path approves
+# only that base URL.
+FALLBACK_ENDPOINTS_ENV = "MIRA_FALLBACK_ENDPOINTS"
+
+
+class ApprovedEndpoint(NamedTuple):
+    """One endpoint the deployment approved for backups.
+
+    ``url`` is a normalized base URL. With ``any_path`` it is an origin and
+    covers every path on it (an explicit opt-in in MIRA_FALLBACK_ENDPOINTS);
+    otherwise only that exact base URL is covered.
+    """
+
+    url: str
+    api_key_env: str
+    any_path: bool = False
+
+
+def _split_endpoint(url: str) -> tuple[str, str] | None:
+    """(origin, path) of a usable endpoint URL, or None."""
+    try:
+        parsed = urlsplit(url.strip())
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment or "?" in url or "#" in url:
+        return None
+    # Path parameters can select a different upstream on some gateways.
+    if ";" in parsed.path:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    default = 443 if parsed.scheme == "https" else 80
+    origin = f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")
+    return origin, parsed.path.rstrip("/")
+
+
+def endpoint_origin(url: str) -> str | None:
+    """``scheme://host[:port]``, lower-cased, default port dropped; None if unusable."""
+    split = _split_endpoint(url)
+    return split[0] if split else None
+
+
+def normalize_endpoint(url: str) -> str | None:
+    """Origin plus path without a trailing slash; None if unusable."""
+    split = _split_endpoint(url)
+    return split[0] + split[1] if split else None
+
+
+# Primary providers that do not send requests to `base_url`.
+_NON_HTTP_PROVIDERS = frozenset({"bedrock", "codex-cli", "codex_cli", "codex"})
+
+
+def approved_fallback_endpoints(config: LLMConfig | None = None) -> list[ApprovedEndpoint]:
+    """Endpoints the deployment approved for backups, each with its key variable.
+
+    The dashboard is a web form, so it must not be able to aim a server-side
+    request (with a server-held key) at a host of its choosing: an internal
+    service, a cloud metadata address, or a host that would receive a key
+    meant for another provider. Only endpoints the deployment itself names are
+    allowed: the primary endpoint (when the primary provider uses it), the
+    `llm.fallbacks` in mira.yaml, and the entries of ``MIRA_FALLBACK_ENDPOINTS``.
+
+    ``config`` defaults to the deployment's own LLM settings, never a
+    repository overlay, so a repository can neither grant nor withdraw an
+    approval.
+    """
+    if config is None:
+        config = deployment_llm_config()
+    pairs: list[ApprovedEndpoint] = []
+    configured = [(b.base_url, b.api_key_env) for b in config.fallbacks]
+    if config.provider not in _NON_HTTP_PROVIDERS:
+        configured.insert(0, (config.base_url, config.api_key_env))
+    for url, key in configured:
+        normalized = normalize_endpoint(url)
+        if normalized:
+            pairs.append(ApprovedEndpoint(normalized, key))
+    raw = os.environ.get(FALLBACK_ENDPOINTS_ENV, "")
+    for entry in raw.replace(",", " ").split():
+        url, _, key = entry.partition("=")
+        split = _split_endpoint(url)
+        key = key.strip()
+        if split is None or (key and not _ENV_NAME_RE.match(key)):
+            logger.warning("Ignoring a malformed %s entry.", FALLBACK_ENDPOINTS_ENV)
+            continue
+        origin, path = split
+        # A bare origin approves every path on it; a URL with a path, only that one.
+        pairs.append(ApprovedEndpoint(origin + path, key, any_path=not path))
+    return list(dict.fromkeys(pairs))
+
+
+def fallback_approved(backup: FallbackModelConfig, approved: list[ApprovedEndpoint]) -> bool:
+    split = _split_endpoint(backup.base_url)
+    if split is None:
+        return False
+    origin, path = split
+    return any(
+        a.api_key_env == backup.api_key_env
+        and (a.url == origin + path or (a.any_path and a.url == origin))
+        for a in approved
+    )
+
+
+def resolve_fallbacks(
+    config: LLMConfig, db_value: str | None = None
+) -> tuple[list[FallbackModelConfig], Literal["dashboard", "config"]]:
+    """Resolve the backup endpoints: DB → mira.yaml → none.
+
+    A stored list (also an empty one, which turns backups off) is the admin's
+    override; "" means "use mira.yaml". A stored value that no longer
+    validates falls back to the config and says so in the log.
+    """
+    if db_value:
+        try:
+            stored = _FALLBACKS.validate_json(db_value)
+            approved = approved_fallback_endpoints()
+            if all(fallback_approved(b, approved) for b in stored):
+                return stored, "dashboard"
+            logger.warning(
+                "Saved backup models name an endpoint the deployment has not approved. "
+                "Using deployment config."
+            )
+        except ValidationError:
+            logger.warning(
+                "Invalid saved backup models. Using deployment config. "
+                "Save the backup list again in Models settings."
+            )
+    return list(config.fallbacks), "config"
+
+
+def dump_fallbacks(fallbacks: list[FallbackModelConfig]) -> str:
+    return json.dumps([b.model_dump() for b in fallbacks])
 
 
 def resolve_api_style(config: LLMConfig, db_value: str | None = None) -> str:
@@ -175,6 +332,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
     db_review: str | None = None
     db_style: str | None = None
     db_temperature: str | None = None
+    db_fallbacks: str | None = None
     if use_dashboard:
         try:
             from mira.dashboard.api import _app_db
@@ -191,12 +349,14 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
                     db_thinking = _app_db.get_setting("review_thinking_mode")
                     db_review = _app_db.get_setting("review_model")
                 db_style = _app_db.get_setting("api_style")
+                db_fallbacks = _app_db.get_setting("fallback_models")
         except Exception:
             pass  # DB not available — resolve from config fields alone
 
     # Thinking mode only applies to reviews; other purposes leave it off.
     thinking_mode: str | None = None
     resolved_style = resolve_api_style(base, db_style)
+    fallbacks = resolve_fallbacks(base, db_fallbacks)[0]
     if purpose == "indexing":
         resolved = get_indexing_model(base, db_model)
         config_model = base.indexing_model
@@ -209,7 +369,13 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
         config_model = base.review_model
         thinking_mode = get_review_thinking_mode(base, db_thinking)
     else:
-        return base.model_copy(update={"reasoning_effort": None, "api_style": resolved_style})
+        return base.model_copy(
+            update={
+                "reasoning_effort": None,
+                "api_style": resolved_style,
+                "fallbacks": fallbacks,
+            }
+        )
 
     source = "dashboard setting" if db_model else ("mira.yaml" if config_model else "default")
     logger.info("%s model: %s (source: %s)", purpose.capitalize(), resolved, source)
@@ -218,6 +384,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
             "model": resolved,
             "reasoning_effort": thinking_mode,
             "api_style": resolved_style,
+            "fallbacks": fallbacks,
             "indexing_temperature": (
                 resolve_indexing_temperature(base, db_temperature)[0]
                 if purpose == "indexing"

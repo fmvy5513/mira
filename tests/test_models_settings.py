@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from mira.config import LLMConfig
+from mira.config import FallbackModelConfig, LLMConfig
 from mira.dashboard.api import ModelsUpdate
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.models_config import llm_config_for
@@ -282,3 +284,276 @@ class TestGetModelsSource:
         assert resp.indexing_source == "config"
         assert resp.review_model == resp.config_review_model
         assert resp.backend == "openrouter"
+
+
+class TestFallbackSettings:
+    _ONE = {
+        "model": "claude-x",
+        "api_style": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "api_key_env": "MIRA_FALLBACK_1_KEY",
+    }
+
+    @pytest.fixture(autouse=True)
+    def _approved(self, monkeypatch):
+        monkeypatch.setenv(
+            "MIRA_FALLBACK_ENDPOINTS",
+            "https://api.anthropic.com=MIRA_FALLBACK_1_KEY, http://llm-gateway:4000",
+        )
+
+    async def _put(self, app, payload):
+        import httpx
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test.invalid",
+        ) as client:
+            response = await client.put(
+                "/api/settings/models",
+                json={"indexing_model": "", "review_model": "", **payload},
+            )
+            current = (await client.get("/api/settings/models")).json()
+        return response, current
+
+    @pytest.mark.asyncio
+    async def test_save_and_read_back_without_key_value(
+        self, in_memory_db, no_catalog_fetch, models_http_app, monkeypatch
+    ):
+        monkeypatch.setenv("MIRA_FALLBACK_1_KEY", "secret-value")
+        response, current = await self._put(models_http_app, {"fallbacks": [self._ONE]})
+        assert response.status_code == 200
+        assert current["fallbacks_source"] == "dashboard"
+        assert current["fallbacks"] == [{**self._ONE, "key_set": True}]
+        assert "secret-value" not in json.dumps(current)
+        assert current["max_fallbacks"] == 3
+        resolved = llm_config_for("review", LLMConfig())
+        assert [b.model for b in resolved.fallbacks] == ["claude-x"]
+
+    @pytest.mark.asyncio
+    async def test_omitted_leaves_unchanged_null_clears(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        await self._put(models_http_app, {"fallbacks": [self._ONE]})
+        _, current = await self._put(models_http_app, {})
+        assert current["fallbacks_source"] == "dashboard"
+        _, current = await self._put(models_http_app, {"fallbacks": None})
+        assert current["fallbacks_source"] == "config"
+        assert current["fallbacks"] == []
+
+    @pytest.mark.asyncio
+    async def test_empty_list_turns_backups_off(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        _, current = await self._put(models_http_app, {"fallbacks": []})
+        assert current["fallbacks_source"] == "dashboard"
+        assert llm_config_for("review", LLMConfig()).fallbacks == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "patch",
+        [
+            # A key approved for one host must not go to another.
+            {"api_key_env": "DATABASE_URL"},
+            {"api_key_env": "OPENROUTER_API_KEY"},
+            {"base_url": "https://evil.example.com"},
+            # Internal destinations the deployment did not approve.
+            {"base_url": "http://169.254.169.254/latest", "api_key_env": ""},
+            {"base_url": "http://10.0.0.5:8000/v1", "api_key_env": ""},
+            {"base_url": "http://localhost:6379", "api_key_env": ""},
+            # The approved gateway, but with a key it was not approved with.
+            {"base_url": "http://llm-gateway:4000", "api_key_env": "MIRA_FALLBACK_1_KEY"},
+        ],
+    )
+    async def test_refuses_unapproved_endpoints_without_writes(
+        self, in_memory_db, no_catalog_fetch, models_http_app, patch
+    ):
+        in_memory_db.set_setting("review_model", "original")
+        response, _ = await self._put(
+            models_http_app,
+            {"review_model": "changed", "fallbacks": [{**self._ONE, **patch}]},
+        )
+        assert response.status_code == 400
+        assert "MIRA_FALLBACK_ENDPOINTS" in response.text
+        assert in_memory_db.get_setting("review_model") == "original"
+        assert not in_memory_db.get_setting("fallback_models")
+
+    @pytest.mark.asyncio
+    async def test_accepts_approved_internal_gateway(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        gateway = {"model": "local", "base_url": "http://llm-gateway:4000/v1", "api_key_env": ""}
+        response, current = await self._put(models_http_app, {"fallbacks": [gateway]})
+        assert response.status_code == 200
+        assert current["fallbacks"][0]["base_url"] == "http://llm-gateway:4000/v1"
+
+    @pytest.mark.asyncio
+    async def test_userinfo_url_refused_without_echo(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        url = "https://user:s3cr3t@api.anthropic.com"
+        response, _ = await self._put(
+            models_http_app, {"fallbacks": [{**self._ONE, "base_url": url}]}
+        )
+        assert response.status_code in (400, 422)
+        assert "s3cr3t" not in response.text
+        assert not in_memory_db.get_setting("fallback_models")
+
+    def test_stored_unapproved_endpoint_falls_back_to_config(self, caplog):
+        from mira.dashboard.models_config import resolve_fallbacks
+
+        stored = json.dumps([{**self._ONE, "base_url": "http://169.254.169.254"}])
+        with caplog.at_level(logging.WARNING):
+            fallbacks, source = resolve_fallbacks(LLMConfig(), stored)
+        assert (fallbacks, source) == ([], "config")
+        assert "169.254" not in caplog.text
+
+    def test_mira_yaml_endpoints_are_approved(self, monkeypatch):
+        from mira.dashboard.models_config import approved_fallback_endpoints
+
+        monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS")
+        config = LLMConfig(
+            base_url="https://openrouter.ai/api/v1",
+            fallbacks=[
+                {"model": "m", "base_url": "https://GW.example.com:443/v1", "api_key_env": "K"}
+            ],
+        )
+        assert approved_fallback_endpoints(config) == [
+            ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", False),
+            ("https://gw.example.com/v1", "K", False),
+        ]
+
+    @pytest.mark.parametrize("provider", ["bedrock", "codex-cli"])
+    def test_non_http_primary_is_not_approved(self, monkeypatch, provider):
+        from mira.dashboard.models_config import approved_fallback_endpoints
+
+        monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS")
+        assert approved_fallback_endpoints(LLMConfig(provider=provider)) == []
+
+    def test_approval_binds_the_path_unless_origin_wide(self, monkeypatch):
+        from mira.config import FallbackModelConfig
+        from mira.dashboard.models_config import approved_fallback_endpoints, fallback_approved
+
+        monkeypatch.setenv(
+            "MIRA_FALLBACK_ENDPOINTS", "https://gw.example.com/tenant-a=K https://any.example.com=K"
+        )
+        approved = approved_fallback_endpoints(LLMConfig(provider="bedrock"))
+
+        def ok(url):
+            return fallback_approved(
+                FallbackModelConfig(model="m", base_url=url, api_key_env="K"), approved
+            )
+
+        assert ok("https://gw.example.com/tenant-a/")
+        assert not ok("https://gw.example.com/tenant-b")
+        assert ok("https://any.example.com/whatever/v1")
+
+    def test_repo_overlay_neither_grants_nor_withdraws_approval(self, tmp_path, monkeypatch):
+        import mira.config as mira_config
+        from mira.config import load_config
+        from mira.dashboard.models_config import approved_fallback_endpoints
+
+        monkeypatch.delenv("MIRA_FALLBACK_ENDPOINTS")
+        monkeypatch.setattr(
+            mira_config,
+            "_global_defaults",
+            {"llm": {"base_url": "https://gw.example.com/v1", "api_key_env": "GW_KEY"}},
+        )
+        overlay = tmp_path / ".mira.yaml"
+        overlay.write_text(
+            "llm:\n  base_url: https://evil.example.com\n  api_key_env: DATABASE_URL\n",
+            encoding="utf-8",
+        )
+        effective = load_config(overlay, use_dashboard=False).llm
+        # The overlay cannot move the primary either.
+        assert (effective.base_url, effective.api_key_env) == (
+            "https://gw.example.com/v1",
+            "GW_KEY",
+        )
+        assert approved_fallback_endpoints() == [("https://gw.example.com/v1", "GW_KEY", False)]
+
+    def test_path_parameters_are_not_the_approved_path(self, monkeypatch):
+        from mira.dashboard.models_config import approved_fallback_endpoints, fallback_approved
+
+        monkeypatch.setenv("MIRA_FALLBACK_ENDPOINTS", "https://gw.example.com/v1=K")
+        approved = approved_fallback_endpoints(LLMConfig())
+        good = FallbackModelConfig(model="m", base_url="https://gw.example.com/v1", api_key_env="K")
+        assert fallback_approved(good, approved)
+        with pytest.raises(ValidationError):
+            FallbackModelConfig(
+                model="m", base_url="https://gw.example.com/v1;tenant=b", api_key_env="K"
+            )
+        bad = FallbackModelConfig.model_construct(
+            model="m",
+            api_style="chat",
+            base_url="https://gw.example.com/v1;tenant=b",
+            api_key_env="K",
+        )
+        assert not fallback_approved(bad, approved)
+
+    @pytest.mark.asyncio
+    async def test_bad_key_variable_is_not_echoed(
+        self, in_memory_db, no_catalog_fetch, models_http_app
+    ):
+        secret = "sk-live-AbC.123"
+        response, _ = await self._put(
+            models_http_app, {"fallbacks": [{**self._ONE, "api_key_env": secret}]}
+        )
+        assert response.status_code in (400, 422)
+        assert secret not in response.text
+        assert "api_key_env" in response.text
+        assert not in_memory_db.get_setting("fallback_models")
+
+    def test_set_settings_survives_concurrent_saves(self, in_memory_db):
+        import threading
+
+        keys = [f"k{i}" for i in range(8)]
+        payloads = [dict.fromkeys(keys, "A"), dict.fromkeys(keys, "B")]
+        errors: list[BaseException] = []
+
+        def save(payload):
+            try:
+                in_memory_db.set_settings(payload)
+            except BaseException as exc:  # noqa: BLE001 — reported below
+                errors.append(exc)
+
+        for _ in range(50):
+            threads = [threading.Thread(target=save, args=(p,)) for p in payloads]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert errors == []
+            assert len({in_memory_db.get_setting(k) for k in keys}) == 1
+
+    def test_set_settings_is_all_or_nothing(self, in_memory_db):
+        in_memory_db.set_setting("review_model", "original")
+        with pytest.raises(sqlite3.Error):
+            in_memory_db.set_settings({"review_model": "changed", "api_style": None})
+        assert in_memory_db.get_setting("review_model") == "original"
+        # The failed write left no transaction holding the write lock.
+        other = sqlite3.connect(in_memory_db._sqlite_path, timeout=0)
+        try:
+            other.execute("INSERT INTO settings (key, value) VALUES ('probe', 'x')")
+            other.commit()
+        finally:
+            other.close()
+
+    @pytest.mark.asyncio
+    async def test_refuses_more_than_three(self, in_memory_db, no_catalog_fetch, models_http_app):
+        response, _ = await self._put(models_http_app, {"fallbacks": [self._ONE] * 4})
+        assert response.status_code == 400
+        assert not in_memory_db.get_setting("fallback_models")
+
+    def test_stored_disallowed_key_falls_back_to_config(self, caplog):
+        from mira.dashboard.models_config import resolve_fallbacks
+
+        stored = json.dumps([{**self._ONE, "api_key_env": "DATABASE_URL"}])
+        with caplog.at_level(logging.WARNING):
+            fallbacks, source = resolve_fallbacks(LLMConfig(), stored)
+        assert (fallbacks, source) == ([], "config")
+        assert "DATABASE_URL" not in caplog.text
+
+    def test_stored_invalid_json_falls_back(self):
+        from mira.dashboard.models_config import resolve_fallbacks
+
+        assert resolve_fallbacks(LLMConfig(), "not json") == ([], "config")

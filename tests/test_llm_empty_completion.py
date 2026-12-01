@@ -268,7 +268,7 @@ async def test_blank_token_limit_response_retries_without_raising_budget(complet
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ["chat", "responses"])
 @pytest.mark.parametrize("cue", ["refusal", "filter"])
-async def test_nonblank_text_preserves_existing_metadata_policy(completion, protocol, cue):
+async def test_nonblank_text_with_a_refusal_cue_is_blocked(completion, protocol, cue):
     payload = _reply(protocol, _GOOD)
     if protocol == "chat":
         if cue == "refusal":
@@ -282,5 +282,118 @@ async def test_nonblank_text_preserves_existing_metadata_policy(completion, prot
         payload["incomplete_details"] = {"reason": "content_filter"}
     provider, requests = completion(protocol, lambda body, number: payload, fallback="fallback")
 
-    assert await provider.complete([{"role": "user", "content": "Synthetic task"}]) == _GOOD
+    # Partial text cut off by the filter is not an answer, and the
+    # fallback model is not asked.
+    with pytest.raises(NonRetriableLLMError) as error:
+        await provider.complete([{"role": "user", "content": "Synthetic task"}])
+    assert error.value.code == "completion_blocked"
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+@pytest.mark.parametrize("cue", ["refusal", "filter"])
+@pytest.mark.parametrize("path", ["review", "agentic"])
+@pytest.mark.parametrize("shape", ["plain", "partial_call", "fallback_model"])
+async def test_tool_path_refusal_is_terminal_and_reaches_no_backup(
+    completion, protocol, cue, path, shape
+):
+    from mira.config import FallbackModelConfig
+    from mira.llm.fallback_chain import FallbackChainProvider
+
+    payload = _reply(protocol, "partial text" if shape == "partial_call" else "")
+    if shape == "partial_call":
+        # A filtered stop cut the reply mid tool call: still a refusal.
+        if protocol == "chat":
+            payload["choices"][0]["message"]["tool_calls"] = [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "other_tool", "arguments": '{"summ'},
+                }
+            ]
+        else:
+            payload["output"].append(
+                {
+                    "type": "function_call",
+                    "name": "other_tool",
+                    "call_id": "c1",
+                    "arguments": '{"summ',
+                }
+            )
+    if protocol == "chat":
+        choice = payload["choices"][0]
+        if cue == "refusal":
+            choice["message"]["refusal"] = "SYNTHETIC_REFUSAL"
+        else:
+            choice["finish_reason"] = "content_filter"
+    elif cue == "filter":
+        payload["status"] = "incomplete"
+        payload["incomplete_details"] = {"reason": "content_filter"}
+    else:
+        message = next(item for item in payload["output"] if item["type"] == "message")
+        message["content"] = [{"type": "refusal", "refusal": "SYNTHETIC_REFUSAL"}]
+
+    def reply(body, number):
+        # With a same-endpoint fallback model, the primary is down and the
+        # fallback model is the one that refuses.
+        if shape == "fallback_model" and body["model"] == "primary":
+            raise httpx.ConnectError("synthetic outage")
+        return payload
+
+    fallback = "fallback" if shape == "fallback_model" else None
+    provider, _ = completion(protocol, reply, fallback=fallback)
+
+    class Backup:
+        calls = 0
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        config = LLMConfig(model="b")
+
+        async def complete_with_tools(self, *args, **kwargs):
+            Backup.calls += 1
+            return "{}"
+
+        async def complete_agentic(self, *args, **kwargs):
+            Backup.calls += 1
+            return {"role": "assistant", "content": "x"}
+
+    backup = FallbackModelConfig(model="b", base_url="https://b.example.com", api_key_env="")
+    chain = FallbackChainProvider(provider, [(backup, Backup())])
+    messages = [{"role": "user", "content": "Synthetic task"}]
+    with pytest.raises(NonRetriableLLMError) as error:
+        if path == "review":
+            await chain.review(messages)
+        else:
+            tool = {"type": "function", "function": {"name": "t", "parameters": {}}}
+            await chain.complete_agentic(messages, [tool])
+    assert error.value.code == "completion_blocked"
+    assert Backup.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["complete", "review", "agentic"])
+async def test_truncated_refusal_is_not_overwritten_by_the_budget_retry(completion, path):
+    payload = _reply("chat", "")
+    choice = payload["choices"][0]
+    choice["finish_reason"] = "length"
+    choice["message"]["refusal"] = "SYNTHETIC_REFUS"
+    payload["usage"] = {"prompt_tokens": 2, "completion_tokens": 3}
+
+    def reply(body, number):
+        return payload if number == 1 else _reply("chat", _GOOD)
+
+    provider, requests = completion("chat", reply)
+    # A budget below the retry budget, so a cut-off reply would be retried.
+    provider.config.max_tokens = 1024
+    messages = [{"role": "user", "content": "Synthetic task"}]
+    with pytest.raises(NonRetriableLLMError) as error:
+        if path == "complete":
+            await provider.complete(messages)
+        elif path == "review":
+            await provider.review(messages)
+        else:
+            tool = {"type": "function", "function": {"name": "t", "parameters": {}}}
+            await provider.complete_agentic(messages, [tool])
+    assert error.value.code == "completion_blocked"
     assert len(requests) == 1

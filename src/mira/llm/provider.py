@@ -122,12 +122,11 @@ class LLMProvider(OpenAICompatibleProvider):
         choice = data["choices"][0]
         message = choice["message"]
         content = message.get("content") or ""
+        # A filtered stop is checked before the text: partial text cut off
+        # by the filter is not an answer.
+        if _chat_refused(choice):
+            raise NonRetriableLLMError("completion_blocked", protocol="chat")
         if not content.strip():
-            refusal = message.get("refusal")
-            if (isinstance(refusal, str) and refusal) or choice.get(
-                "finish_reason"
-            ) == "content_filter":
-                raise NonRetriableLLMError("completion_blocked", protocol="chat")
             finish_reason = choice.get("finish_reason")
             if finish_reason not in (
                 "stop",
@@ -245,6 +244,11 @@ class LLMProvider(OpenAICompatibleProvider):
         choice = data["choices"][0]
         message = choice["message"]
         tool_calls = message.get("tool_calls") or []
+        # A refusal or a filtered stop is checked before any tool call: a
+        # partial call cut off by the filter must not pass for an answer,
+        # and a refusal must not reach a backup.
+        if _chat_refused(choice):
+            raise NonRetriableLLMError("completion_blocked", protocol="chat")
 
         if force_tool:
             matching = [
@@ -350,6 +354,17 @@ class LLMProvider(OpenAICompatibleProvider):
         self._account_usage(data)
         choice = data["choices"][0]
         message = dict(choice["message"])
+        if _chat_refused(choice):
+            raise NonRetriableLLMError("completion_blocked", protocol="chat")
         if choice.get("finish_reason"):
             message["finish_reason"] = choice["finish_reason"]
         return message
+
+
+def _chat_refused(choice: dict) -> bool:
+    """True when a Chat Completions choice is an explicit refusal or was
+    stopped by the content filter."""
+    refusal = (choice.get("message") or {}).get("refusal")
+    return (isinstance(refusal, str) and bool(refusal)) or choice.get(
+        "finish_reason"
+    ) == "content_filter"

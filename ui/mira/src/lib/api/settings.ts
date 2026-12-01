@@ -2,6 +2,20 @@ import { fetchJson, putJson } from "./http"
 
 export type IndexingTemperature = number | "omit"
 
+export type FallbackModel = {
+  model: string
+  api_style: "chat" | "responses" | "anthropic"
+  base_url: string
+  api_key_env: string
+}
+
+export type FallbackModelView = FallbackModel & { key_set: boolean }
+export type ApprovedEndpoint = {
+  url: string
+  api_key_env: string
+  any_path?: boolean
+}
+
 // Model selection, cost estimate, and admin review-config overrides.
 export const settingsApi = {
   getModels: () =>
@@ -42,6 +56,12 @@ export const settingsApi = {
         label: string
         recommended?: boolean
       }[]
+      fallbacks?: FallbackModelView[]
+      fallbacks_source?: "dashboard" | "config"
+      config_fallbacks?: FallbackModelView[]
+      fallback_api_style_options?: { value: string; label: string }[]
+      max_fallbacks?: number
+      approved_fallback_endpoints?: ApprovedEndpoint[]
     }>("/api/settings/models"),
 
   saveModels: (
@@ -50,7 +70,9 @@ export const settingsApi = {
     security_model: string,
     review_thinking_mode: string = "off",
     api_style: string = "chat",
-    indexing_temperature?: IndexingTemperature | null
+    indexing_temperature?: IndexingTemperature | null,
+    // undefined = leave unchanged, null = use mira.yaml, [] = no backups.
+    fallbacks?: FallbackModel[] | null
   ) =>
     putJson<{ ok: boolean }>("/api/settings/models", {
       indexing_model,
@@ -59,6 +81,7 @@ export const settingsApi = {
       review_thinking_mode,
       api_style,
       indexing_temperature,
+      ...(fallbacks === undefined ? {} : { fallbacks }),
     }),
 
   getCostEstimate: () =>
@@ -80,6 +103,9 @@ export const settingsApi = {
     }>("/api/admin/settings"),
 
   saveGlobalSettings: (
-    overrides: Record<string, Record<string, number | boolean | string | string[]>>
+    overrides: Record<
+      string,
+      Record<string, number | boolean | string | string[]>
+    >
   ) => putJson<{ ok: boolean }>("/api/admin/settings", { overrides }),
 }

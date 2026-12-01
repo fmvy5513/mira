@@ -75,6 +75,18 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         full="Both primary ({primary_model}) and fallback ({fallback_model}) models failed: {error}",
         safe="Both primary and fallback models failed",
     ),
+    "all_models_failed": ErrorMessage(
+        full="The primary model ({primary_model}) and all {count} backup model(s) failed. Last error: {error}",
+        safe="The primary model and all backup models failed",
+    ),
+    "fallback_key_missing": ErrorMessage(
+        full="Backup model {model} skipped: environment variable {api_key_env} is not set",
+        safe="A backup model has no API key set",
+    ),
+    "anthropic_no_tool_call": ErrorMessage(
+        full="Anthropic-compatible model {model} returned neither a tool call nor text",
+        safe="The model returned neither a tool call nor text",
+    ),
     # Bedrock-specific errors
     "bedrock_no_boto3": ErrorMessage(
         full="boto3 is required for the Bedrock provider. Install with: pip install mira-reviewer[bedrock]",

@@ -10,10 +10,13 @@ from contextlib import nullcontext
 from fastapi import HTTPException, Request
 from pydantic import BaseModel
 
+from mira.config import FallbackModelConfig
 from mira.dashboard import api as _api
 from mira.dashboard.api import (
     _ALLOWED_OVERRIDE_SECTIONS,
+    ApprovedEndpointView,
     BitbucketRepoRegister,
+    FallbackModelView,
     ForgejoRepoRegister,
     GitLabRepoRegister,
     GlobalSettingsResponse,
@@ -206,16 +209,19 @@ async def register_bitbucket_repo(body: BitbucketRepoRegister, request: Request)
 
 @router.get("/api/settings/models", response_model=ModelsResponse)
 async def get_models() -> ModelsResponse:
-    from mira.config import load_config
+    from mira.config import MAX_LLM_FALLBACKS, load_config
     from mira.dashboard.model_catalog import active_backend, build_options, fetch_catalog
     from mira.dashboard.models_config import (
         API_STYLES,
+        FALLBACK_API_STYLES,
         THINKING_MODES,
+        approved_fallback_endpoints,
         get_indexing_model,
         get_review_model,
         get_review_thinking_mode,
         get_security_model,
         resolve_api_style,
+        resolve_fallbacks,
         resolve_indexing_temperature,
     )
 
@@ -233,6 +239,9 @@ async def get_models() -> ModelsResponse:
         config.llm, _api._app_db.get_setting("review_thinking_mode")
     )
     api_style = resolve_api_style(config.llm, _api._app_db.get_setting("api_style"))
+    fallbacks, fallbacks_source = resolve_fallbacks(
+        config.llm, _api._app_db.get_setting("fallback_models")
+    )
 
     backend = active_backend(config.llm)
     catalog = await fetch_catalog(config.llm)
@@ -258,6 +267,26 @@ async def get_models() -> ModelsResponse:
         thinking_options=[ModelOption(**m) for m in THINKING_MODES],
         api_style=api_style,
         api_style_options=[ModelOption(**m) for m in API_STYLES],
+        fallbacks=[_fallback_view(b) for b in fallbacks],
+        fallbacks_source=fallbacks_source,
+        config_fallbacks=[_fallback_view(b) for b in config.llm.fallbacks],
+        fallback_api_style_options=[ModelOption(**m) for m in FALLBACK_API_STYLES],
+        max_fallbacks=MAX_LLM_FALLBACKS,
+        approved_fallback_endpoints=[
+            ApprovedEndpointView(url=a.url, api_key_env=a.api_key_env, any_path=a.any_path)
+            for a in approved_fallback_endpoints()
+        ],
+    )
+
+
+def _fallback_view(backup: FallbackModelConfig) -> FallbackModelView:
+    """A backup endpoint for the Models page: whether its key is set, never the key."""
+    return FallbackModelView(
+        model=backup.model,
+        api_style=backup.api_style,
+        base_url=backup.base_url,
+        api_key_env=backup.api_key_env,
+        key_set=not backup.api_key_env or bool(os.environ.get(backup.api_key_env)),
     )
 
 
@@ -336,30 +365,78 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
             status_code=400,
             detail=f"{body.api_style!r} is not a valid API style.",
         )
+    # Backups are checked before anything is written, so a refused list
+    # leaves every other setting as it was.
+    fallbacks_value: str | None = None
+    if "fallbacks" in body.model_fields_set:
+        from mira.config import MAX_LLM_FALLBACKS
+        from mira.dashboard.models_config import (
+            FALLBACK_ENDPOINTS_ENV,
+            approved_fallback_endpoints,
+            dump_fallbacks,
+            fallback_approved,
+        )
+
+        if body.fallbacks is None:
+            fallbacks_value = ""
+        else:
+            if len(body.fallbacks) > MAX_LLM_FALLBACKS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"At most {MAX_LLM_FALLBACKS} backup models are allowed.",
+                )
+            from pydantic import ValidationError
+
+            from mira.config import FallbackModelConfig
+
+            backups: list[FallbackModelConfig] = []
+            for number, row in enumerate(body.fallbacks, start=1):
+                try:
+                    backups.append(FallbackModelConfig.model_validate(row))
+                except ValidationError as exc:
+                    first = exc.errors(include_input=False, include_url=False)[0]
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Backup {number}: {_humanize_pydantic_message(first)}",
+                    ) from None
+            approved = approved_fallback_endpoints()
+            for number, backup in enumerate(backups, start=1):
+                if not fallback_approved(backup, approved):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Backup {number}: this base URL and key variable are not "
+                            "an approved pair. Approve them on the server in "
+                            f"{FALLBACK_ENDPOINTS_ENV} (base_url=KEY_VARIABLE), or in "
+                            "mira.yaml llm.fallbacks."
+                        ),
+                    )
+            fallbacks_value = dump_fallbacks(backups)
     # "" clears the override so mira.yaml is authoritative again. Any other id
     # is stored as-is — the dashboard accepts the same free-form model ids as
     # mira.yaml (the dropdown still guides toward registry models), and the
     # registry falls back gracefully for pricing/limits of unknown ids.
-    _api._app_db.set_setting("indexing_model", body.indexing_model.strip())
-    _api._app_db.set_setting("review_model", body.review_model.strip())
-    _api._app_db.set_setting("security_model", body.security_model.strip())
+    # Written in one statement: a failure leaves every setting as it was.
+    settings: dict[str, str] = {
+        "indexing_model": body.indexing_model.strip(),
+        "review_model": body.review_model.strip(),
+        "security_model": body.security_model.strip(),
+    }
     # Older clients omit this field; null explicitly clears the override.
     if "indexing_temperature" in body.model_fields_set:
-        _api._app_db.set_setting(
-            "indexing_temperature",
-            "" if body.indexing_temperature is None else json.dumps(body.indexing_temperature),
+        settings["indexing_temperature"] = (
+            "" if body.indexing_temperature is None else json.dumps(body.indexing_temperature)
         )
     # Stored as chosen, "off" included: the form shows the resolved mode, so
     # whatever comes back is the admin's decision and must win over the
     # config default ("medium"). "" (not None — the column is NOT NULL) clears
     # the override so the config fallback chain applies again.
-    _api._app_db.set_setting("review_thinking_mode", body.review_thinking_mode or "")
-
+    settings["review_thinking_mode"] = body.review_thinking_mode or ""
+    if fallbacks_value is not None:
+        settings["fallback_models"] = fallbacks_value
     # Clear "chat" (default) to "" so a stored value never shadows mira.yaml config overrides.
-    if body.api_style and body.api_style != "chat":
-        _api._app_db.set_setting("api_style", body.api_style)
-    else:
-        _api._app_db.set_setting("api_style", "")
+    settings["api_style"] = body.api_style if body.api_style != "chat" else ""
+    _api._app_db.set_settings(settings)
 
     _api._app_db.mark_setup_complete()
     return {"ok": True}

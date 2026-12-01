@@ -222,6 +222,55 @@ llm:
   indexing_temperature: omit
 ```
 
+### Backup models
+
+When the primary model fails (an outage, an exhausted quota, a revoked key),
+Mira can try up to three backup endpoints in order. Each backup is a whole
+endpoint of its own: an OpenAI-compatible Chat Completions or Responses API,
+or a Claude-compatible Anthropic Messages API.
+
+```yaml
+llm:
+  fallbacks:
+    - api_style: anthropic          # chat | responses | anthropic
+      base_url: https://api.anthropic.com
+      model: claude-sonnet-5-5
+      api_key_env: MIRA_FALLBACK_1_KEY
+    - api_style: chat
+      base_url: https://openrouter.ai/api/v1
+      model: openai/gpt-5.1
+      api_key_env: MIRA_FALLBACK_2_KEY
+```
+
+- Each backup reads its key from the environment variable it names. A backup
+  whose variable is not set is skipped; Mira never sends it another key.
+- An endpoint that fails is skipped for the rest of that review or indexing
+  run. When every endpoint has failed, the next call tries them all again.
+- The dashboard's **Models → Backup models** setting overrides this list. It
+  never shows or stores a key. It can use only endpoints the deployment
+  approved, each with the one key variable it was approved with: the primary
+  endpoint (unless it is Bedrock or Codex), the entries above, and
+  `MIRA_FALLBACK_ENDPOINTS`, for example
+  `MIRA_FALLBACK_ENDPOINTS=https://api.anthropic.com=MIRA_FALLBACK_1_KEY,http://llm-gateway:4000/v1`
+  (an entry with no `=KEY` is keyless). An approved URL with a path approves
+  that base URL only; a bare origin such as `https://api.anthropic.com`
+  approves every path on that host. Approvals come only from the server's own
+  configuration, never from a repository's `.mira.yaml`. This keeps a
+  dashboard user from pointing a server-side request, or a key, at a host of
+  their choice.
+- A backup base URL may not contain a user name, a password, a query string
+  or a fragment.
+- A repository's `.mira.yaml` cannot set `llm.fallbacks`, `llm.base_url` or
+  `llm.api_key_env` (an empty `api_key_env` counts), nor pick a provider
+  other than `openai`. When the deployment has not set `llm.base_url`, or a
+  provider that routes itself (Bedrock, Codex), a review whose config sets
+  one of these stops with an error instead of falling back to the default
+  endpoint; pass `--config <file> --trust-execution-settings` if you trust
+  that config file.
+- Anthropic-style backups in JSON mode return a strict-JSON reply unchanged,
+  and otherwise the validated JSON body with any preamble or code fence
+  removed.
+
 ## Development
 
 ```bash

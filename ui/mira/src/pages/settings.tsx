@@ -1,6 +1,10 @@
 import { Loader2 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
+import {
+  BackupModelsEditor,
+  type BackupMode,
+} from "@/components/backup-models-editor"
 import { ModelCombobox, type ModelOption } from "@/components/model-combobox"
 import { Button } from "@/components/ui/button"
 import {
@@ -21,7 +25,12 @@ import {
 import { useParams } from "react-router"
 
 import { api } from "@/lib/api"
-import type { IndexingTemperature } from "@/lib/api/settings"
+import type {
+  ApprovedEndpoint,
+  FallbackModel,
+  FallbackModelView,
+  IndexingTemperature,
+} from "@/lib/api/settings"
 import { useAuth } from "@/lib/auth-context"
 import { useDocumentTitle } from "@/lib/hooks"
 
@@ -55,6 +64,23 @@ export function SettingsPage() {
   const [temperatureSource, setTemperatureSource] = useState("config")
   const [temperatureError, setTemperatureError] = useState("")
   const [modelsError, setModelsError] = useState("")
+  // Backup endpoints tried in order when the primary model fails.
+  const [fallbackMode, setFallbackMode] = useState<BackupMode>("config")
+  const [fallbacks, setFallbacks] = useState<FallbackModelView[]>([])
+  const [configFallbacks, setConfigFallbacks] = useState<FallbackModelView[]>(
+    []
+  )
+  const [fallbackStyleOptions, setFallbackStyleOptions] = useState<
+    { value: string; label: string }[]
+  >([])
+  const [maxFallbacks, setMaxFallbacks] = useState(3)
+  const [fallbacksError, setFallbacksError] = useState("")
+  const [approvedEndpoints, setApprovedEndpoints] = useState<
+    ApprovedEndpoint[]
+  >([])
+  // Bumped on every backup edit, so a refresh that returns after an edit
+  // does not overwrite it.
+  const fallbackEdits = useRef(0)
 
   const [effective, setEffective] = useState<{
     filter?: Record<string, number | boolean | string | string[]>
@@ -98,6 +124,14 @@ export function SettingsPage() {
         setThinkingOptions(m.thinking_options)
         setApiStyle(m.api_style ?? "chat")
         setApiStyleOptions(m.api_style_options ?? [])
+        setFallbackMode(
+          m.fallbacks_source === "dashboard" ? "dashboard" : "config"
+        )
+        setFallbacks(m.fallbacks ?? [])
+        setConfigFallbacks(m.config_fallbacks ?? [])
+        setFallbackStyleOptions(m.fallback_api_style_options ?? [])
+        setMaxFallbacks(m.max_fallbacks ?? 3)
+        setApprovedEndpoints(m.approved_fallback_endpoints ?? [])
         const temperature = m.indexing_temperature
         setConfigTemperature(m.config_indexing_temperature)
         setTemperatureSource(m.indexing_temperature_source)
@@ -161,8 +195,26 @@ export function SettingsPage() {
     } else if (temperatureMode === "omit") {
       temperature = "omit"
     }
+    setFallbacksError("")
+    let fallbackPayload: FallbackModel[] | null = null
+    if (fallbackMode === "dashboard") {
+      fallbackPayload = fallbacks.map((f) => ({
+        model: f.model.trim(),
+        api_style: f.api_style,
+        base_url: f.base_url.trim(),
+        api_key_env: f.api_key_env.trim(),
+      }))
+      const bad = fallbackPayload.findIndex((f) => !f.model || !f.base_url)
+      if (bad >= 0) {
+        setFallbacksError(
+          `Backup ${bad + 1}: enter a model and a base URL, or remove it.`
+        )
+        return
+      }
+    }
     setSavingModels(true)
     setModelsSaved(false)
+    const editsAtSave = fallbackEdits.current
     try {
       await api.saveModels(
         indexingModel,
@@ -170,11 +222,32 @@ export function SettingsPage() {
         securityModel,
         thinkingMode,
         apiStyle,
-        httpBackend ? temperature : undefined
+        httpBackend ? temperature : undefined,
+        fallbackPayload
       )
       if (httpBackend) {
         setTemperatureSource(temperature === null ? "config" : "dashboard")
       }
+      // Re-read only "is set on the server" for the saved key variables. A
+      // response that comes back after a later edit or save is dropped.
+      api
+        .getModels()
+        .then((m) => {
+          if (fallbackEdits.current !== editsAtSave) return
+          const keySet = new Map(
+            [...(m.fallbacks ?? []), ...(m.config_fallbacks ?? [])].map(
+              (f) => [f.api_key_env, f.key_set] as const
+            )
+          )
+          const withKeySet = (rows: FallbackModelView[]) =>
+            rows.map((r) => ({
+              ...r,
+              key_set: keySet.get(r.api_key_env) ?? r.key_set,
+            }))
+          setFallbacks(withKeySet)
+          setConfigFallbacks(withKeySet)
+        })
+        .catch(() => {})
       setModelsSaved(true)
       setTimeout(() => setModelsSaved(false), 2000)
     } catch (err) {
@@ -262,9 +335,7 @@ export function SettingsPage() {
     max?: number
   ) => {
     const fieldKey = `${section}.${key}`
-    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[
-      key
-    ]
+    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[key]
     const override = overrides[section][key]
     const overridden = override !== undefined
     const committed = typeof override === "number" ? override : eff
@@ -347,9 +418,7 @@ export function SettingsPage() {
     label: string,
     description: string
   ) => {
-    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[
-      key
-    ]
+    const eff = (effective?.[section] as Record<string, unknown> | undefined)?.[key]
     const override = overrides[section][key]
     const overridden = override !== undefined
     const checked = typeof override === "boolean" ? override : Boolean(eff)
@@ -686,6 +755,23 @@ export function SettingsPage() {
                 </p>
               </div>
             )}
+            <BackupModelsEditor
+              mode={fallbackMode}
+              onModeChange={(m) => {
+                fallbackEdits.current += 1
+                setFallbackMode(m)
+              }}
+              rows={fallbacks}
+              onRowsChange={(rows) => {
+                fallbackEdits.current += 1
+                setFallbacks(rows)
+              }}
+              configRows={configFallbacks}
+              styleOptions={fallbackStyleOptions}
+              max={maxFallbacks}
+              approved={approvedEndpoints}
+              error={fallbacksError}
+            />
             {!modelsLoaded && !modelsError && (
               <p role="status" className="text-sm text-muted-foreground">
                 Loading model settings…

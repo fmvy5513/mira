@@ -520,6 +520,7 @@ class AppDatabase:
         parent = os.path.dirname(db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        self._sqlite_path = db_path
         self._sqlite_conn = sqlite3.connect(db_path, check_same_thread=False)
         self._sqlite_conn.execute("PRAGMA journal_mode=WAL")
         self._sqlite_conn.execute("PRAGMA foreign_keys=ON")
@@ -1380,6 +1381,57 @@ class AppDatabase:
                 cur.execute(
                     "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
                     (key, value),
+                )
+
+    def set_settings(self, items: dict[str, str]) -> None:
+        """Write several settings at once: all of them or none.
+
+        One multi-row statement on both backends: the database applies a
+        single statement whole or not at all, so two concurrent saves can
+        never mix. On SQLite it runs on its own autocommit connection, so it
+        neither shares a transaction with other handlers on the shared
+        connection nor leaves one open (holding the write lock) on failure;
+        concurrent saves wait for each other through SQLite's busy timeout.
+        """
+        if not items:
+            return
+        pairs = list(items.items())
+        params = [v for pair in pairs for v in pair]
+        if self._backend == "sqlite":
+            rows = ", ".join(["(?, ?)"] * len(pairs))
+            sql = (
+                f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            )
+            if self._sqlite_path == ":memory:":
+                # A private in-memory database exists only on the shared
+                # connection. A savepoint confines a failure to this save:
+                # it never leaves a transaction open, and never discards
+                # another handler's pending write on the same connection.
+                conn = self._sqlite_conn
+                assert conn is not None
+                conn.execute("SAVEPOINT set_settings")
+                try:
+                    conn.execute(sql, params)
+                except BaseException:
+                    conn.execute("ROLLBACK TO SAVEPOINT set_settings")
+                    conn.execute("RELEASE SAVEPOINT set_settings")
+                    raise
+                conn.execute("RELEASE SAVEPOINT set_settings")
+                conn.commit()
+                return
+            conn = sqlite3.connect(self._sqlite_path, timeout=30, isolation_level=None)
+            try:
+                conn.execute(sql, params)
+            finally:
+                conn.close()
+        else:
+            rows = ", ".join(["(%s, %s)"] * len(pairs))
+            with self._pg_cursor() as cur:
+                cur.execute(
+                    f"INSERT INTO settings (key, value) VALUES {rows} "  # noqa: S608 — placeholders only
+                    "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                    params,
                 )
 
     @property

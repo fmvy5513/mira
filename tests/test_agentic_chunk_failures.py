@@ -89,7 +89,10 @@ class _LoopLLM:
 
     async def complete_agentic(self, messages, tools):
         self.agentic_calls.append([dict(m) for m in messages])
-        return self._responses.pop(0)
+        value = self._responses.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
 
     async def complete_with_tools(self, messages, tools, temperature=None, force_tool=None):
         self.forced_calls.append(
@@ -184,6 +187,38 @@ class TestAgenticLoopCap:
         assert result.hit_hop_cap is True
         assert result.error is not None
         assert len(llm.forced_calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_refusal_after_a_tool_call_ends_the_loop_without_forcing(self):
+        from mira.exceptions import NonRetriableLLMError
+
+        blocked = NonRetriableLLMError("completion_blocked", protocol="chat")
+        llm = _LoopLLM([_read("src/a.py"), blocked], ['{"comments": []}'])
+
+        result = await agentic_review_loop(
+            llm, [{"role": "user", "content": "review"}], _RecordingExecutor(), max_hops=6
+        )
+
+        assert result.blocked is True
+        assert result.raw_arguments == ""
+        assert result.error is not None
+        assert len(llm.agentic_calls) == 2
+        assert llm.forced_calls == []
+
+    @pytest.mark.asyncio
+    async def test_refusal_during_forced_submit_is_reported_as_blocked(self):
+        from mira.exceptions import NonRetriableLLMError
+
+        blocked = NonRetriableLLMError("completion_blocked", protocol="chat")
+        llm = _LoopLLM([_read(f"src/a{i}.py", f"c{i}") for i in range(2)], [blocked])
+
+        result = await agentic_review_loop(
+            llm, [{"role": "user", "content": "review"}], _RecordingExecutor(), max_hops=2
+        )
+
+        assert result.blocked is True
+        assert result.raw_arguments == ""
+        assert len(llm.forced_calls) == 1
 
 
 class TestStructuredOutputFallback:
