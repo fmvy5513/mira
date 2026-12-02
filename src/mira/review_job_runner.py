@@ -147,6 +147,11 @@ async def _close_checks(
     complete = not ambiguous
     for run_id in run_ids:
         try:
+            # Read it again just before the write: GitHub has no conditional
+            # update, so this narrows (it cannot close) the window in which a
+            # result that arrived meanwhile would be overwritten.
+            if not await provider.check_run_in_progress(job.owner, job.repo, run_id):
+                continue
             await provider.finish_check_run(
                 pr_info,
                 run_id,
@@ -250,21 +255,25 @@ async def recover_interrupted_jobs(
         status: str,
         code: str = "",
         left_before: float = started,
-        seen: float | None = None,
+        seen: float | None | bool = True,
     ) -> None:
-        with_suppress(
-            partial(
-                review_jobs.close_if_left,
+        """Close ``job`` if still as recovery read it (``seen=True``: the
+        snapshot's version; a number: that version; None: any left row)."""
+        version = job.updated_at if seen is True else seen
+        try:
+            done = review_jobs.close_if_left(
+                db,
+                job.id,
+                status,
+                code,
+                left_before,
                 check_open_before=pending_checks(job),
-                seen_updated_at=seen,
-            ),
-            db,
-            job.id,
-            status,
-            code,
-            left_before,
-        )
-        if status == review_jobs.ABANDONED:
+                seen_updated_at=version,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("suppressed: %s", review_jobs.error_code(exc))
+            return
+        if done and status == review_jobs.ABANDONED:
             stats["abandoned"] += 1
 
     if not cfg.resume_on_startup:
@@ -298,6 +307,7 @@ async def recover_interrupted_jobs(
     for job in to_resume:
         handed_over = False
         requeued_at = 0.0
+        requeued_seen: float | None = None
         try:
             provider = providers.get(job.id) or _provider(app_auth, job.installation_id)
             # Read the PR and the policy now, not before the earlier resumed
@@ -312,15 +322,10 @@ async def recover_interrupted_jobs(
             # Writes are bound to the row this decision read.
             seen = current.updated_at
             if outcome == review_jobs.DONE:
-                close(current, review_jobs.DONE, seen=seen)
+                close(current, review_jobs.DONE)
                 continue
             if outcome or ref is None:
-                close(
-                    current,
-                    review_jobs.ABANDONED,
-                    outcome or "NOT_RESUMED_PR_CHANGED",
-                    seen=seen,
-                )
+                close(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
                 continue
             if pending_checks(current):
                 # Resuming closes the row through the handler, which knows
@@ -332,6 +337,7 @@ async def recover_interrupted_jobs(
                 continue
             requeued_at = time.time()
             requeued = review_jobs.get_job(db, job.id) or current
+            requeued_seen = requeued.updated_at if requeued is not current else None
             retarget = requeued.source == review_jobs.RETARGET_SOURCE
             payload = build_payload(
                 ref,
@@ -360,6 +366,9 @@ async def recover_interrupted_jobs(
                     review_jobs.ABANDONED,
                     "RECOVERY_ERROR",
                     left_before=requeued_at or started,
+                    # Before the requeue: the snapshot recovery decided on.
+                    # After it: the requeued row, if it was read back.
+                    seen=requeued_seen if requeued_at else True,
                 )
     logger.info("Review job recovery: %s", stats)
     return stats

@@ -209,6 +209,10 @@ def _normalize_permission(permission: str | None) -> str | None:
     return None
 
 
+# Pages of in-progress check runs read before the list counts as incomplete.
+_CHECK_RUN_PAGES = 10
+
+
 def _epoch(value: Any) -> float:
     """Epoch seconds of an ISO-8601 timestamp; ``inf`` when unknown."""
     if not isinstance(value, str) or not value:
@@ -694,21 +698,51 @@ class GitHubProvider(BaseProvider):
             return []
         token = await self._resolve_token()
         url = f"{_GITHUB_API_URL}/repos/{owner}/{repo}/commits/{sha}/check-runs"
+        runs: list[dict[str, Any]] = []
+        # Every run, not only the latest per name ("filter=all"), on every
+        # page: a newer run must not hide an older one still in progress.
+        for page in range(1, _CHECK_RUN_PAGES + 1):
+            try:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    resp = await client.get(
+                        url,
+                        params={
+                            "check_name": CHECK_RUN_NAME,
+                            "status": "in_progress",
+                            "filter": "all",
+                            "per_page": 100,
+                            "page": page,
+                        },
+                        headers=self._check_run_headers(token),
+                    )
+            except (ConnectionError, TimeoutError, httpx.TransportError) as e:
+                raise ProviderError(f"GitHub GET {url} failed: {e}") from e
+            if resp.status_code != 200:
+                raise ProviderError(f"GitHub GET {url} -> {resp.status_code}")
+            body = resp.json()
+            batch = body.get("check_runs", [])
+            runs += [r for r in batch if "id" in r]
+            if len(batch) < 100:
+                break
+        else:
+            # More than we read: the caller must not treat the list as whole.
+            raise ProviderError(f"GitHub GET {url}: too many check runs")
+        if started_before is not None:
+            runs = [r for r in runs if _epoch(r.get("started_at")) + 1 <= started_before]
+        return [int(r["id"]) for r in runs]
+
+    async def check_run_in_progress(self, owner: str, repo: str, run_id: int) -> bool:
+        """Whether a check run is still in progress right now."""
+        token = await self._resolve_token()
+        url = f"{_GITHUB_API_URL}/repos/{owner}/{repo}/check-runs/{run_id}"
         try:
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(
-                    url,
-                    params={"check_name": CHECK_RUN_NAME, "status": "in_progress"},
-                    headers=self._check_run_headers(token),
-                )
+                resp = await client.get(url, headers=self._check_run_headers(token))
         except (ConnectionError, TimeoutError, httpx.TransportError) as e:
             raise ProviderError(f"GitHub GET {url} failed: {e}") from e
         if resp.status_code != 200:
             raise ProviderError(f"GitHub GET {url} -> {resp.status_code}")
-        runs = [r for r in resp.json().get("check_runs", []) if "id" in r]
-        if started_before is not None:
-            runs = [r for r in runs if _epoch(r.get("started_at")) + 1 <= started_before]
-        return [int(r["id"]) for r in runs]
+        return resp.json().get("status") != "completed"
 
     async def start_check_run(
         self,

@@ -161,6 +161,7 @@ class FakeProvider:
         self.finished: list[tuple[int, str, str]] = []
         self.listed: list[OpenPRRef] = []
         self.cutoffs: list[float | None] = []
+        self.completed: set[int] = set()
 
     async def get_open_pr(self, owner, repo, number):
         return self.open_pr
@@ -171,6 +172,9 @@ class FakeProvider:
 
     async def finish_check_run(self, pr_info, run_id, conclusion, *, title="", summary="", **_):
         self.finished.append((run_id, conclusion, summary))
+
+    async def check_run_in_progress(self, owner, repo, run_id):
+        return run_id not in self.completed
 
     async def list_open_prs(self, owner, repo, limit=20):
         return self.listed
@@ -1184,3 +1188,41 @@ class TestReviewRound9:
         assert review_jobs.close_if_left(
             db, jid, review_jobs.ABANDONED, "X", started, seen_updated_at=now_seen
         )
+
+
+class TestReviewRound10:
+    async def test_a_check_completed_before_the_write_is_left_alone(
+        self, db, app_auth, monkeypatch
+    ):
+        _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        provider.completed.add(101)
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert provider.finished == []
+
+    async def test_retirement_does_not_close_a_row_a_webhook_reused(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+
+        class Touching(FakeProvider):
+            async def list_in_progress_check_runs(self, *a, **k):
+                # A redelivery reuses the row while recovery awaits GitHub.
+                row = review_jobs.get_job(db, jid)
+                review_jobs._run(
+                    db,
+                    "UPDATE review_jobs SET updated_at=? WHERE id=?",
+                    (row.updated_at - 0.5, jid),
+                )
+                return []
+
+        provider = Touching(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert _status(db, jid) == "queued"
+        assert stats["abandoned"] == 0
