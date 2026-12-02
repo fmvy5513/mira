@@ -320,6 +320,9 @@ class TestRecovery:
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_on_startup=False))
+        )
         handler = AsyncMock()
         await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=handler
@@ -1257,8 +1260,8 @@ class TestReviewRound11:
 
         def get_job(d, job_id):
             calls.append(job_id)
-            # The read before the decision works; the one after the requeue fails.
-            if len(calls) > 1:
+            # The reads before the decision work; the one after the requeue fails.
+            if len(calls) > 2:
                 return failing_get(d, job_id)
             return real_get(d, job_id)
 
@@ -1651,7 +1654,7 @@ class TestPolicyOutage:
 
         def get_job(d, job_id):
             state["reads"] += 1
-            if state["reads"] == 2 and state["fail"]:  # the read after requeue
+            if state["reads"] == 3 and state["fail"]:  # the read after requeue
                 raise RuntimeError("db read failed")
             return real_get(d, job_id)
 
@@ -1699,6 +1702,37 @@ class TestPolicyOutage:
         handler.assert_awaited_once()
         assert jid
 
+    async def test_resume_turned_on_meanwhile_is_honoured(self, db, app_auth, monkeypatch):
+        _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_on_startup=True))
+        )
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=handler
+        )
+        handler.assert_awaited_once()
+
+    async def test_an_expired_job_is_retired_without_github_calls(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(side_effect=AssertionError("GitHub called"))
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_time = time.time
+        monkeypatch.setattr(runner.time, "time", lambda: real_time() + 2 * 3600)
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_max_age_hours=1))
+        )
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        provider.get_open_pr.assert_not_awaited()
+        assert _status(db, jid) == "abandoned"
+
     async def test_resume_turned_off_meanwhile_is_honoured(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
@@ -1717,6 +1751,9 @@ class TestPolicyOutage:
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_on_startup=False))
+        )
 
         def broken(*a, **k):
             raise RuntimeError("db write failed")

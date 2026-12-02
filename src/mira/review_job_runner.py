@@ -302,12 +302,8 @@ async def recover_interrupted_jobs(
         stats["deferred"] = len(jobs)
         return stats
 
-    if not cfg.resume_on_startup:
-        # Not resumed, but not left "active" either: that would block the
-        # sweep from ever retrying these heads.
-        for job in jobs:
-            close(job, review_jobs.ABANDONED, "RESUME_OFF")
-        return stats
+    # The resume switch and the age limit are judged per job below, on the
+    # policy as it is when that job's turn comes, never on the startup copy.
 
     handler = handler or await _default_handler()
     try:
@@ -329,11 +325,43 @@ async def recover_interrupted_jobs(
             )
             close(job, review_jobs.ABANDONED, "RECOVERY_ERROR")
 
+    def retired_without_lookup(job: review_jobs.ReviewJob) -> bool | None:
+        """Close a job the current policy will not resume, before any GitHub
+        call. True: closed or no longer ours; None: policy unreadable."""
+        current = review_jobs.get_job(db, job.id)
+        if current is None or not review_jobs.is_left(current, started):
+            return True
+        try:
+            policy = load_config(require_dashboard=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Policy unreadable, job %s deferred: %s", job.id, review_jobs.error_code(exc)
+            )
+            return None
+        if _already_reviewed(current, db):
+            close(current, review_jobs.DONE)
+            return True
+        if not policy.jobs.resume_on_startup:
+            # Not resumed, but not left "active" either: that would block the
+            # sweep from ever retrying this head.
+            close(current, review_jobs.ABANDONED, "RESUME_OFF")
+            return True
+        if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
+            close(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
+            return True
+        return False
+
     for job in to_resume:
         handed_over = False
         requeued_at = 0.0
         requeued_seen: float | None = None
         try:
+            retired = retired_without_lookup(job)
+            if retired is None:
+                stats["deferred"] += 1
+                continue
+            if retired:
+                continue
             provider = providers.get(job.id) or _provider(app_auth, job.installation_id)
             # Read the PR and the policy now, not before the earlier resumed
             # reviews ran: a pause label, an ignore marker or a push may have
