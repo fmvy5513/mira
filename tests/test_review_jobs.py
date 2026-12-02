@@ -1367,3 +1367,29 @@ class TestReviewRound12:
         auth._resolved_app_id = None
         monkeypatch.setattr(auth, "_generate_jwt", lambda: "jwt", raising=False)
         assert await auth.get_app_id() == 4242
+
+
+async def test_app_id_falls_back_to_a_numeric_configured_value(monkeypatch):
+    from mira.platforms.github import auth as gh_auth
+
+    class Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **k):
+            raise gh_auth.httpx.ConnectError("down")
+
+    monkeypatch.setattr(gh_auth.httpx, "AsyncClient", Client)
+    auth = gh_auth.GitHubAppAuth.__new__(gh_auth.GitHubAppAuth)
+    auth._resolved_app_id = None
+    monkeypatch.setattr(auth, "_generate_jwt", lambda: "jwt", raising=False)
+    auth._app_id = "12345"
+    assert await auth.get_app_id() == 12345
+    auth._app_id = "Iv1.abc"  # a client id: still unknown, cleanup fails closed
+    assert await auth.get_app_id() is None

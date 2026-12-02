@@ -69,7 +69,12 @@ class GitHubAppAuth:
             value = None
         if isinstance(value, int) and not isinstance(value, bool):
             self._resolved_app_id = value
-        return self._resolved_app_id
+            return value
+        # GitHub unreachable: a numeric configured value is the App id itself
+        # (a client id is not, and stays unknown). Not cached, so a later
+        # call still asks GitHub.
+        raw = str(self._app_id).strip()
+        return int(raw) if raw.isdigit() else None
 
     async def get_token(self, scope: str | int | None = None) -> str:
         """PlatformAuth interface — GitHub mints a per-installation token."""
