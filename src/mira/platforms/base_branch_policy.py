@@ -146,6 +146,17 @@ def _repo_policy_json(owner: str, repo: str, platform: str) -> str | None:
         return None
 
 
+def repo_policy_json_strict(owner: str, repo: str, platform: str) -> str | None:
+    """The per-repo policy column; raises when it cannot be read (no DB
+    attached reads as no policy, as for :func:`_repo_policy_json`)."""
+    from mira.dashboard.api import _app_db
+
+    if _app_db is None:
+        return None
+    record = _app_db.get_repo(owner, repo, platform=platform)
+    return record.base_branch_policy if record else None
+
+
 def base_branch_is_filtered_for_repo(
     owner: str,
     repo: str,

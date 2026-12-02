@@ -854,9 +854,7 @@ class TestReviewRound3:
         job = review_jobs.get_job(db, jid)
         assert (job.status, job.error_code) == ("abandoned", "NOT_RESUMED_SYNCHRONIZE_OFF")
 
-    async def test_a_sweep_job_for_an_accepted_head_still_resumes(
-        self, db, app_auth, monkeypatch
-    ):
+    async def test_a_sweep_job_for_an_accepted_head_still_resumes(self, db, app_auth, monkeypatch):
         accepted = _job(db)  # an event accepted this head
         review_jobs.set_status(db, accepted, review_jobs.FAILED)
         _job(db, source=review_jobs.SWEEP_SOURCE)
@@ -961,9 +959,7 @@ class TestRecordedChecks:
         b = _job(db, number=2)
         for jid, run in ((a, 7), (b, 8)):
             review_jobs.mark_running(db, jid)
-            db._sqlite_conn.execute(
-                "UPDATE review_jobs SET check_run_id=? WHERE id=?", (run, jid)
-            )
+            db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=? WHERE id=?", (run, jid))
         db._sqlite_conn.commit()
         later = review_jobs.PROCESS_STARTED + 2
 
@@ -1449,9 +1445,7 @@ class TestReviewRound9:
         assert not review_jobs.close_if_left(
             db, jid, review_jobs.ABANDONED, "X", started, seen_updated_at=seen
         )
-        assert not review_jobs.requeue(
-            db, jid, "resume", left_before=started, seen_updated_at=seen
-        )
+        assert not review_jobs.requeue(db, jid, "resume", left_before=started, seen_updated_at=seen)
         now_seen = review_jobs.get_job(db, jid).updated_at
         assert review_jobs.close_if_left(
             db, jid, review_jobs.ABANDONED, "X", started, seen_updated_at=now_seen
@@ -1566,9 +1560,7 @@ class TestReviewRound10:
         )
         assert _status(db, jid) == "abandoned"
 
-    async def test_a_failed_reviewed_sha_read_defers_a_webhook_job(
-        self, db, app_auth, monkeypatch
-    ):
+    async def test_a_failed_reviewed_sha_read_defers_a_webhook_job(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
@@ -1634,7 +1626,8 @@ class TestReviewRound11:
             version = real_requeue(d, job_id, source, left_before, **kw)
             # A webhook in another process claims it at once.
             review_jobs._run(
-                d, "UPDATE review_jobs SET status='running', updated_at=? WHERE id=?",
+                d,
+                "UPDATE review_jobs SET status='running', updated_at=? WHERE id=?",
                 (version - 0.25, job_id),
             )
             return version
@@ -1670,8 +1663,12 @@ async def test_check_run_listing_is_whole_scoped_and_stable(monkeypatch):
 
     pages = {
         1: [
-            {"id": i, "status": "in_progress", "started_at": "2026-12-01T00:00:00Z",
-             "app": {"id": 7}}
+            {
+                "id": i,
+                "status": "in_progress",
+                "started_at": "2026-12-01T00:00:00Z",
+                "app": {"id": 7},
+            }
             for i in range(100)
         ],
         2: [
@@ -2105,9 +2102,7 @@ class TestPolicyOutage:
         )
         handler.assert_awaited_once()
 
-    async def test_an_expired_job_is_retired_without_github_calls(
-        self, db, app_auth, monkeypatch
-    ):
+    async def test_an_expired_job_is_retired_without_github_calls(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = MagicMock()
         provider.get_open_pr = AsyncMock(side_effect=AssertionError("GitHub called"))
@@ -2155,15 +2150,14 @@ class TestPolicyOutage:
         assert stats.get("incomplete") == 1
         assert _status(db, jid) == "queued"
 
-    async def test_a_job_that_aged_while_waiting_is_not_resumed(
-        self, db, app_auth, monkeypatch
-    ):
+    async def test_a_job_that_aged_while_waiting_is_not_resumed(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
         real_time = time.time
         state = {"later": 0.0}
         monkeypatch.setattr(runner.time, "time", lambda: real_time() + state["later"])
+
         def policy(**kw):
             state["later"] = 2 * 3600  # an earlier resumed review ran long
             return MiraConfig(jobs=JobsConfig(resume_max_age_hours=1))
@@ -2190,9 +2184,7 @@ class TestPolicyOutage:
         assert stats["deferred"] == 1
         assert _status(db, jid) == "queued"
 
-    async def test_a_job_whose_policy_cannot_be_read_is_deferred(
-        self, db, app_auth, monkeypatch
-    ):
+    async def test_a_job_whose_policy_cannot_be_read_is_deferred(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
@@ -2219,3 +2211,76 @@ class TestPolicyOutage:
         assert app_db.get_global_review_overrides() == {}
         with pytest.raises(ValueError):
             app_db.get_global_review_overrides(strict=True)
+
+
+def test_a_pending_cleanup_keeps_its_recorded_check_through_the_upgrade(tmp_path):
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / "pre.db")
+    conn.execute(
+        "CREATE TABLE review_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL "
+        "DEFAULT 'github', owner TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL DEFAULT 0, pr_title TEXT NOT "
+        "NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'webhook', sender TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, error_code "
+        "TEXT NOT NULL DEFAULT '', created_at DOUBLE PRECISION NOT NULL DEFAULT 0, started_at "
+        "DOUBLE PRECISION NOT NULL DEFAULT 0, finished_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
+        "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0, check_open_before DOUBLE PRECISION NOT "
+        "NULL DEFAULT 0, check_run_id BIGINT NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "INSERT INTO review_jobs (owner, repo, pr_number, head_sha, status, check_open_before, "
+        "check_run_id) VALUES ('o','r',1,'a','abandoned',100.0,7)"
+    )
+    conn.execute(
+        "INSERT INTO review_jobs (owner, repo, pr_number, head_sha, status, check_run_id) "
+        "VALUES ('o','r',2,'b','running',8)"
+    )
+    conn.commit()
+
+    class Db:
+        _sqlite_conn = conn
+
+    review_jobs._ensure(Db())
+    rows = conn.execute("SELECT open_check_runs FROM review_jobs ORDER BY id").fetchall()
+    # Only the pending cleanup keeps its id; a live attempt's check is not copied.
+    assert rows == [("7",), ("",)]
+
+
+class TestRequeueRecordsCleanup:
+    def test_a_lost_requeue_records_no_pending_check(self, db):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        seen = review_jobs.get_job(db, jid).updated_at
+        # Another worker takes over and records its own check meanwhile.
+        db._sqlite_conn.execute(
+            "UPDATE review_jobs SET check_run_id=9, updated_at=updated_at+1 WHERE id=?", (jid,)
+        )
+        db._sqlite_conn.commit()
+        assert not review_jobs.requeue(
+            db,
+            jid,
+            "resume",
+            left_before=time.time(),
+            seen_updated_at=seen,
+            check_open_before=50.0,
+        )
+        job = review_jobs.get_job(db, jid)
+        assert job.check_open_before == 0 and review_jobs.open_check_ids(job) == set()
+
+    def test_a_requeue_records_the_interrupted_check(self, db):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        seen = review_jobs.get_job(db, jid).updated_at
+        assert review_jobs.requeue(
+            db,
+            jid,
+            "resume",
+            left_before=time.time(),
+            seen_updated_at=seen,
+            check_open_before=50.0,
+        )
+        job = review_jobs.get_job(db, jid)
+        assert job.check_open_before == 50.0 and review_jobs.open_check_ids(job) == {7}

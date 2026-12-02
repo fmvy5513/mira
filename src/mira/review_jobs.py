@@ -70,6 +70,13 @@ _ADD_CHECK_RUN = "ALTER TABLE review_jobs ADD COLUMN check_run_id BIGINT NOT NUL
 # apart from check_run_id, which a resumed attempt overwrites; cleared only
 # once a cleanup completes.
 _ADD_OPEN_RUNS = "ALTER TABLE review_jobs ADD COLUMN open_check_runs TEXT NOT NULL DEFAULT ''"
+# Run once, when the column is introduced: a row whose cleanup was pending
+# keeps the check id it recorded (later, check_run_id may be a resumed
+# attempt's live check and must not be copied).
+_BACKFILL_OPEN_RUNS = (
+    "UPDATE review_jobs SET open_check_runs=CAST(check_run_id AS TEXT) "
+    "WHERE check_open_before>0 AND check_run_id>0"
+)
 # Moves an earlier build's 0/1 marker into the cutoff column, once: the old
 # marker is cleared so a later cleanup is not undone on the next startup.
 _COPY_OLD_CHECK_OPEN = (
@@ -173,6 +180,7 @@ def _ensure(db: Any) -> None:
             db._sqlite_conn.execute(_ADD_CHECK_RUN)
         if "open_check_runs" not in cols:
             db._sqlite_conn.execute(_ADD_OPEN_RUNS)
+            db._sqlite_conn.execute(_BACKFILL_OPEN_RUNS)
         if "check_open" in cols:
             db._sqlite_conn.execute(_COPY_OLD_CHECK_OPEN)
         db._sqlite_conn.commit()
@@ -184,7 +192,13 @@ def _ensure(db: Any) -> None:
             cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_RUN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
-            cur.execute(_ADD_OPEN_RUNS.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
+            cur.execute(
+                "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
+                "AND attname='open_check_runs' AND NOT attisdropped"
+            )
+            if not cur.fetchone():
+                cur.execute(_ADD_OPEN_RUNS)
+                cur.execute(_BACKFILL_OPEN_RUNS)
             # The table the unqualified name resolves to, not any schema's.
             cur.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
@@ -426,6 +440,7 @@ def requeue(
     left_before: float | None = None,
     *,
     seen_updated_at: float | None = None,
+    check_open_before: float = 0.0,
 ) -> float:
     """Put a still-active job back in the queue. Returns the ``updated_at`` it
     wrote, or 0.0 when another event closed, superseded or took it in the
@@ -436,12 +451,24 @@ def requeue(
     source is kept as it is now in the row, not as the caller last read it.
     ``seen_updated_at``: the row version the caller decided on; any later
     change (a webhook re-sourcing it, say) invalidates that decision.
+    ``check_open_before`` > 0: checks the interrupted attempt left could not
+    be cancelled; recorded (with its check id) in the same guarded write, so
+    a lost race records nothing.
     """
     now = time.time()
     where = f"id=? AND {_LEFT_BEFORE}" if left_before is not None else (
         "id=? AND status IN ('queued','running')"
     )
-    params: tuple[Any, ...] = (QUEUED, source, now, job_id)
+    pending = check_open_before > 0
+    params: tuple[Any, ...] = (
+        QUEUED,
+        source,
+        now,
+        pending,
+        check_open_before,
+        pending,
+        job_id,
+    )
     if left_before is not None:
         params += (left_before, PROCESS_STARTED)
     if seen_updated_at is not None:
@@ -451,7 +478,9 @@ def requeue(
         db,
         "UPDATE review_jobs SET status=?, "
         "source=CASE WHEN source IN ('retarget','sweep') THEN source ELSE ? END, "
-        f"updated_at=? WHERE {where}",
+        "updated_at=?, "
+        "check_open_before=CASE WHEN ? THEN ? ELSE check_open_before END, "
+        f"{_KEEP_OPEN_RUN} WHERE {where}",
         params,
     )
     return now if count else 0.0

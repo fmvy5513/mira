@@ -449,12 +449,16 @@ async def recover_interrupted_jobs(
             if outcome or ref is None:
                 retire(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
                 continue
-            if pending_checks(current):
-                # Resuming closes the row through the handler, which knows
-                # nothing of the old check: remember it for a later startup.
-                review_jobs.mark_check_open(db, job.id, pending_checks(current))
+            # Resuming closes the row through the handler, which knows nothing
+            # of an old check still open: the requeue remembers it for a later
+            # startup, in the same guarded write (a lost race records nothing).
             version = review_jobs.requeue(
-                db, job.id, "resume", left_before=started, seen_updated_at=seen
+                db,
+                job.id,
+                "resume",
+                left_before=started,
+                seen_updated_at=seen,
+                check_open_before=pending_checks(current),
             )
             if not version:
                 # Lost the version check: a handler that claimed the row owns

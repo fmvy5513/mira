@@ -22,7 +22,11 @@ from mira.core.review_status import tracker as review_tracker
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
 from mira.models import PRInfo
-from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
+from mira.platforms.base_branch_policy import (
+    base_branch_is_filtered,
+    base_branch_is_filtered_for_repo,
+    repo_policy_json_strict,
+)
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.fetch import make_fetcher
 from mira.platforms.github.auth import GitHubAppAuth
@@ -827,6 +831,26 @@ async def handle_pull_request(
                 break
             if ref.private is None:
                 # Unknown visibility would leave a stale cached value in use.
+                break
+            # Rerun only under the admin's policy as it is now: an unreadable
+            # dashboard or per-repo branch policy does not review.
+            try:
+                strict = load_config(require_dashboard=True)
+                branch_off = base_branch_is_filtered(
+                    repo_full,
+                    ref.base_ref,
+                    strict,
+                    repo_policy_json_strict(owner, repo, "github"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Policy unreadable after waiting for %s: %s", pr_url, type(exc).__name__
+                )
+                break
+            filters = (strict.filter.allowed_authors, strict.filter.blocked_authors)
+            if branch_off or (
+                any(filters) and (not sender or author_is_filtered(sender, *filters))
+            ):
                 break
             visibility[0] = ref.private
             result = await _run()
