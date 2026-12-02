@@ -279,7 +279,10 @@ async def recover_interrupted_jobs(
                 seen_updated_at=version,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.debug("suppressed: %s", review_jobs.error_code(exc))
+            # The row is still active and would block the sweep: a later
+            # recovery pass must try again.
+            logger.warning("Could not close job %s: %s", job.id, review_jobs.error_code(exc))
+            stats["incomplete"] = 1
             return
         if done and status == review_jobs.ABANDONED:
             stats["abandoned"] += 1
@@ -342,6 +345,10 @@ async def recover_interrupted_jobs(
                     "Policy unreadable, job %s deferred: %s", job.id, review_jobs.error_code(exc)
                 )
                 stats["deferred"] += 1
+                continue
+            if time.time() - current.created_at > max_age:
+                # It aged past the limit while earlier resumed reviews ran.
+                close(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
                 continue
             outcome = _resume_outcome(current, ref, db, policy, names, bot_name)
             # Writes are bound to the row this decision read.
@@ -708,7 +715,8 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
             # Checks a failed cleanup left open are retried while running,
             # not only at the next restart. In the background: a slow backlog
             # must not delay the sweep; one retry pass at a time.
-            if retry_task is None or retry_task.done():
+            # While recovery is pending it runs this same cleanup itself.
+            if not pending and (retry_task is None or retry_task.done()):
                 retry_task = asyncio.create_task(_retry_open_checks_safely(app_auth, bot_name))
             # The sweep runs only on a policy read now, dashboard included: the
             # last good one may say "enabled" after an admin turned it off, a

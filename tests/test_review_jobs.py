@@ -1638,6 +1638,48 @@ async def test_the_sweep_rereads_its_policy_after_recovery(monkeypatch):
 
 
 class TestPolicyOutage:
+    async def test_a_failed_close_keeps_recovery_pending(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+
+        def broken(*a, **k):
+            raise RuntimeError("db write failed")
+
+        monkeypatch.setattr(review_jobs, "close_if_left", broken)
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert stats.get("incomplete") == 1
+        assert _status(db, jid) == "queued"
+
+    async def test_a_job_that_aged_while_waiting_is_not_resumed(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_time = time.time
+        state = {"later": 0.0}
+        monkeypatch.setattr(runner.time, "time", lambda: real_time() + state["later"])
+        real_policy = runner.load_config
+
+        def policy(**kw):
+            state["later"] = 2 * 3600  # an earlier resumed review ran long
+            return real_policy(**kw)
+
+        monkeypatch.setattr(runner, "load_config", policy)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth,
+            "mira",
+            cfg=JobsConfig(resume_max_age_hours=1),
+            db=db,
+            handler=handler,
+        )
+        handler.assert_not_awaited()
+        assert _status(db, jid) == "abandoned"
+
     async def test_deferred_jobs_are_left_untouched(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
