@@ -1669,11 +1669,49 @@ class TestPolicyOutage:
         assert _status(db, jid) == "queued"
         assert jid in runner._owed_closes
         state["fail"] = False
-        await runner.recover_interrupted_jobs(
+        # Not during a policy outage.
+        deferred = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock(), defer_resume=True
+        )
+        assert deferred.get("incomplete") == 1
+        assert _status(db, jid) == "queued"
+        stats = await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
         )
         assert _status(db, jid) == "abandoned"
+        assert stats["abandoned"] == 1
         assert runner._owed_closes == {}
+
+    async def test_age_is_judged_on_the_refreshed_policy(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_time = time.time
+        monkeypatch.setattr(runner.time, "time", lambda: real_time() + 2 * 3600)
+        # The startup limit (1 h) was raised to 24 h before the job's turn.
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_max_age_hours=24))
+        )
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_max_age_hours=1), db=db, handler=handler
+        )
+        handler.assert_awaited_once()
+        assert jid
+
+    async def test_resume_turned_off_meanwhile_is_honoured(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_on_startup=False))
+        )
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert _status(db, jid) == "abandoned"
 
     async def test_a_failed_close_keeps_recovery_pending(self, db, app_auth, monkeypatch):
         jid = _job(db)

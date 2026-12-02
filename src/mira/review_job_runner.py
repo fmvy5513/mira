@@ -217,7 +217,12 @@ async def recover_interrupted_jobs(
     started = cutoff if cutoff is not None else time.time()
     checks_before = min(started, review_jobs.PROCESS_STARTED)
     await _retry_open_checks(app_auth, bot_name, db, stats)
-    _settle_owed_closes(db, stats)
+    if defer_resume:
+        # No job is closed during a policy outage, these included.
+        if _owed_closes:
+            stats["incomplete"] = 1
+    else:
+        _settle_owed_closes(db, stats)
     try:
         jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
         wait = review_jobs.PROCESS_STARTED + review_jobs.TAKEOVER_GRACE_SECONDS - time.time()
@@ -309,15 +314,13 @@ async def recover_interrupted_jobs(
         names = mention_names(bot_name, await app_auth.get_bot_identity())
     except Exception:  # noqa: BLE001
         names = [bot_name]
-    max_age = cfg.resume_max_age_hours * 3600
     to_resume: list[review_jobs.ReviewJob] = []
     for job in jobs:
         try:
+            # Age and the resume switch are judged per job below, on the
+            # policy as it is right before that job resumes.
             if _already_reviewed(job, db):
                 close(job, review_jobs.DONE)
-            # Its age now: a pass deferred by a policy outage runs later.
-            elif time.time() - job.created_at > max_age:
-                close(job, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
             else:
                 to_resume.append(job)
         except Exception as exc:  # noqa: BLE001 - one bad job must not stop the rest
@@ -354,6 +357,9 @@ async def recover_interrupted_jobs(
             # earlier resumed reviews ran; a finished review still wins.
             if _already_reviewed(current, db):
                 close(current, review_jobs.DONE)
+                continue
+            if not policy.jobs.resume_on_startup:
+                close(current, review_jobs.ABANDONED, "RESUME_OFF")
                 continue
             if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
                 close(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
@@ -425,14 +431,15 @@ _owed_closes: dict[int, float] = {}
 def _settle_owed_closes(db: Any, stats: dict[str, int]) -> None:
     for job_id, version in list(_owed_closes.items()):
         try:
-            review_jobs.close_if_left(
+            if review_jobs.close_if_left(
                 db,
                 job_id,
                 review_jobs.ABANDONED,
                 "RECOVERY_ERROR",
                 version,
                 seen_updated_at=version,
-            )
+            ):
+                stats["abandoned"] = stats.get("abandoned", 0) + 1
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not close job %s: %s", job_id, review_jobs.error_code(exc))
             stats["incomplete"] = 1
