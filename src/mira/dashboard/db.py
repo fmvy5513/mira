@@ -1567,8 +1567,8 @@ class AppDatabase:
         reading as "no overrides" (a malformed policy is not an empty one).
         """
         raw = self.get_setting(self._GLOBAL_OVERRIDES_KEY)
-        if not raw:
-            return {}
+        if raw is None or (not raw and not strict):
+            return {}  # strict: an empty stored value is not an empty policy
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:

@@ -1434,7 +1434,7 @@ async def test_open_checks_are_retried_while_running(monkeypatch):
 
     cfg = MiraConfig(jobs=JobsConfig(sweep_enabled=False))
     monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
-    monkeypatch.setattr(runner, "recover_interrupted_jobs", AsyncMock())
+    monkeypatch.setattr(runner, "recover_interrupted_jobs", AsyncMock(return_value={}))
     monkeypatch.setattr(runner, "_db", lambda: object())
     retried = AsyncMock()
     monkeypatch.setattr(runner, "_retry_open_checks", retried)
@@ -1466,7 +1466,7 @@ async def test_a_slow_check_retry_does_not_hold_up_the_sweep(monkeypatch):
         return cfg
 
     monkeypatch.setattr(runner, "load_config", flaky_config)
-    monkeypatch.setattr(runner, "recover_interrupted_jobs", AsyncMock())
+    monkeypatch.setattr(runner, "recover_interrupted_jobs", AsyncMock(return_value={}))
     never = asyncio.Event()
 
     async def slow_retry(*a, **k):
@@ -1528,24 +1528,84 @@ def test_a_malformed_stored_policy_is_not_an_empty_one(monkeypatch):
         mira_config.load_config(require_dashboard=True)
 
 
-async def test_unreadable_policy_resumes_nothing(monkeypatch):
+async def test_a_policy_outage_defers_recovery_until_it_is_readable(monkeypatch):
     import asyncio
 
-    cfg = MiraConfig(jobs=JobsConfig(resume_on_startup=True))
+    cfg = MiraConfig(jobs=JobsConfig(resume_on_startup=True, sweep_enabled=False))
+    state = {"down": True}
 
-    def config(require_dashboard=False, **_):
-        if require_dashboard:
-            raise ValueError("db down")
+    def config(require_dashboard=False, use_dashboard=True, **_):
+        if state["down"]:
+            raise ValueError("db down")  # strict and lenient reads both fail
         return cfg
 
     monkeypatch.setattr(runner, "load_config", config)
-    recover = AsyncMock()
+    calls = []
+
+    async def recover(*a, **kw):
+        calls.append(kw)
+        return {"deferred": 1 if kw["defer_resume"] else 0}
+
     monkeypatch.setattr(runner, "recover_interrupted_jobs", recover)
+    monkeypatch.setattr(runner, "_retry_open_checks", AsyncMock())
+    monkeypatch.setattr(runner, "_db", lambda: object())
+    sleeps = []
+    real_sleep = asyncio.sleep
 
-    async def stop(_):
-        raise asyncio.CancelledError
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        await real_sleep(0)
+        if len(sleeps) == 2:
+            state["down"] = False
+        if len(sleeps) > 3:
+            raise asyncio.CancelledError
 
-    monkeypatch.setattr(runner.asyncio, "sleep", stop)
+    monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
     with pytest.raises(asyncio.CancelledError):
         await runner.run_forever(MagicMock(), "mira")
-    assert recover.await_args.kwargs["cfg"].resume_on_startup is False
+    # The runner kept going; the second pass ran once the policy was back,
+    # with the startup cutoff, and nothing ran after it finished.
+    assert [c["defer_resume"] for c in calls] == [True, False]
+    assert calls[0]["cutoff"] == calls[1]["cutoff"]
+
+
+class TestPolicyOutage:
+    async def test_deferred_jobs_are_left_untouched(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock(), defer_resume=True
+        )
+        assert stats["deferred"] == 1
+        assert _status(db, jid) == "queued"
+
+    async def test_a_job_whose_policy_cannot_be_read_is_deferred(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+
+        def config(require_dashboard=False, **_):
+            if require_dashboard:
+                raise ValueError("db down")
+            return MiraConfig()
+
+        monkeypatch.setattr(runner, "load_config", config)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        assert stats["deferred"] == 1
+        assert _status(db, jid) == "queued"
+        handler.assert_not_awaited()
+
+    def test_an_empty_stored_policy_is_not_an_empty_one(self):
+        from mira.dashboard.db import AppDatabase
+
+        app_db = AppDatabase("sqlite:///:memory:")
+        app_db.set_setting(app_db._GLOBAL_OVERRIDES_KEY, "")
+        assert app_db.get_global_review_overrides() == {}
+        with pytest.raises(ValueError):
+            app_db.get_global_review_overrides(strict=True)

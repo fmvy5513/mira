@@ -193,8 +193,15 @@ async def recover_interrupted_jobs(
     cfg: JobsConfig | None = None,
     db: Any = None,
     handler: PayloadHandler | None = None,
+    cutoff: float | None = None,
+    defer_resume: bool = False,
 ) -> dict[str, int]:
     """Resume or close the jobs a previous process left unfinished.
+
+    ``defer_resume`` (the admin's policy cannot be read): checks are cleaned
+    up but no job is resumed or closed; they are counted as ``deferred`` for
+    a later call with the same ``cutoff`` (the first call's start time, so
+    rows a live webhook queued since are not taken for interrupted ones).
 
     Recovery only acts on rows nothing touched since startup: a live webhook
     that reused, claimed or took over a row owns it (``review_jobs.requeue``,
@@ -206,8 +213,8 @@ async def recover_interrupted_jobs(
     """
     cfg = cfg or load_config().jobs
     db = db or _db()
-    stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0}
-    started = time.time()
+    stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0, "deferred": 0}
+    started = cutoff if cutoff is not None else time.time()
     checks_before = min(started, review_jobs.PROCESS_STARTED)
     await _retry_open_checks(app_auth, bot_name, db, stats)
     try:
@@ -276,6 +283,12 @@ async def recover_interrupted_jobs(
         if done and status == review_jobs.ABANDONED:
             stats["abandoned"] += 1
 
+    if defer_resume:
+        # Neither resumed nor abandoned during a policy outage: an abandoned
+        # retarget review may be one the sweep cannot redo.
+        stats["deferred"] = len(jobs)
+        return stats
+
     if not cfg.resume_on_startup:
         # Not resumed, but not left "active" either: that would block the
         # sweep from ever retrying these heads.
@@ -318,9 +331,16 @@ async def recover_interrupted_jobs(
             current = review_jobs.get_job(db, job.id)
             if current is None or not review_jobs.is_left(current, started):
                 continue  # a live event's handler owns it
-            # The admin's filters decide: unreadable, the job is not resumed
-            # (it is abandoned below, like any failed recovery).
-            policy = load_config(require_dashboard=True)
+            # The admin's filters decide. Unreadable now: the job is left as
+            # it is for a later recovery pass, neither resumed nor abandoned.
+            try:
+                policy = load_config(require_dashboard=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Policy unreadable, job %s deferred: %s", job.id, review_jobs.error_code(exc)
+                )
+                stats["deferred"] += 1
+                continue
             outcome = _resume_outcome(current, ref, db, policy, names, bot_name)
             # Writes are bound to the row this decision read.
             seen = current.updated_at
@@ -612,6 +632,32 @@ async def sweep_once(
     return stats
 
 
+def _fallback_config() -> MiraConfig:
+    """Some config to run on: the lenient read, the deployment's own, or defaults."""
+    for read in (load_config, lambda: load_config(use_dashboard=False)):
+        try:
+            return read()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Config read failed: %s", review_jobs.error_code(exc))
+    return MiraConfig()
+
+
+async def _recover_safely(
+    app_auth: Any, bot_name: str, cfg: MiraConfig, cutoff: float, defer: bool
+) -> bool:
+    """Run recovery; True while jobs are left for a later pass."""
+    try:
+        stats = await recover_interrupted_jobs(
+            app_auth, bot_name, cfg=cfg.jobs, cutoff=cutoff, defer_resume=defer
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Review job recovery crashed: %s", review_jobs.error_code(exc))
+        return False
+    return bool(stats.get("deferred"))
+
+
 def _reload_config(previous: MiraConfig) -> MiraConfig:
     """The current config, or ``previous`` when it cannot be read now."""
     try:
@@ -630,22 +676,17 @@ async def _retry_open_checks_safely(app_auth: Any, bot_name: str) -> None:
 
 async def run_forever(app_auth: Any, bot_name: str) -> None:
     """Startup recovery, then the sweep loop. Never raises."""
+    cutoff = time.time()
+    defer = False
     try:
         cfg = load_config(require_dashboard=True)
     except Exception as exc:  # noqa: BLE001
-        # Without the admin's policy nothing is resumed; checks are still
-        # cleaned up and interrupted jobs closed.
-        logger.warning("Dashboard policy unreadable, not resuming: %s", review_jobs.error_code(exc))
-        cfg = load_config()
-        cfg = cfg.model_copy(
-            update={"jobs": cfg.jobs.model_copy(update={"resume_on_startup": False})}
-        )
-    try:
-        await recover_interrupted_jobs(app_auth, bot_name, cfg=cfg.jobs)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Review job recovery crashed: %s", review_jobs.error_code(exc))
+        # Without the admin's policy no job is resumed or abandoned (checks
+        # are still cleaned up); recovery finishes once it can be read.
+        logger.warning("Policy unreadable, recovery deferred: %s", review_jobs.error_code(exc))
+        defer = True
+        cfg = _fallback_config()
+    pending = await _recover_safely(app_auth, bot_name, cfg, cutoff, defer)
     retry_task: asyncio.Task[None] | None = None
     try:
         while True:
@@ -665,6 +706,8 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Config reload failed, sweep skipped: %s", review_jobs.error_code(exc))
                 continue
+            if pending:
+                pending = await _recover_safely(app_auth, bot_name, cfg, cutoff, False)
             if not cfg.jobs.sweep_enabled:
                 continue
             try:
