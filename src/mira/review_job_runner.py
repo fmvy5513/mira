@@ -17,6 +17,7 @@ The sweep assumes a single Mira instance; see ``JobsConfig``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -643,11 +644,12 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
             # must not delay the sweep; one retry pass at a time.
             if retry_task is None or retry_task.done():
                 retry_task = asyncio.create_task(_retry_open_checks_safely(app_auth, bot_name))
-            # The sweep runs only on a policy read now: the last good one may
-            # say "enabled" after an admin turned it off, and a config the
-            # review handler cannot load would only spend review attempts.
+            # The sweep runs only on a policy read now, dashboard included: the
+            # last good one may say "enabled" after an admin turned it off, a
+            # config without the admin's review and filter settings is not the
+            # policy, and one the handler cannot load only spends attempts.
             try:
-                cfg = load_config()
+                cfg = load_config(require_dashboard=True)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Config reload failed, sweep skipped: %s", review_jobs.error_code(exc))
                 continue
@@ -663,3 +665,7 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
         # The runner stopping stops its cleanup too.
         if retry_task is not None and not retry_task.done():
             retry_task.cancel()
+            # Wait for it: nothing may touch GitHub or the job rows once the
+            # runner has stopped.
+            with contextlib.suppress(asyncio.CancelledError):
+                await retry_task

@@ -726,7 +726,7 @@ class TestRecoveryFollowups:
         cfg = MiraConfig()
         for k, v in kw.items():
             setattr(cfg.filter, k, v)
-        monkeypatch.setattr(runner, "load_config", lambda: cfg)
+        monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
 
     async def test_author_filter_uses_the_stored_sender(self, db, app_auth, monkeypatch):
         # A maintainer on the allow list pushed to someone else's PR.
@@ -1433,7 +1433,7 @@ async def test_open_checks_are_retried_while_running(monkeypatch):
     import asyncio
 
     cfg = MiraConfig(jobs=JobsConfig(sweep_enabled=False))
-    monkeypatch.setattr(runner, "load_config", lambda: cfg)
+    monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
     monkeypatch.setattr(runner, "recover_interrupted_jobs", AsyncMock())
     monkeypatch.setattr(runner, "_db", lambda: object())
     retried = AsyncMock()
@@ -1459,8 +1459,8 @@ async def test_a_slow_check_retry_does_not_hold_up_the_sweep(monkeypatch):
     cfg = MiraConfig(jobs=JobsConfig(sweep_enabled=True))
     calls = []
 
-    def flaky_config():
-        calls.append(1)
+    def flaky_config(**kw):
+        calls.append(kw)
         if len(calls) in (2, 5):  # a reload, then the pre-sweep read
             raise ValueError("bad yaml")
         return cfg
@@ -1492,7 +1492,21 @@ async def test_a_slow_check_retry_does_not_hold_up_the_sweep(monkeypatch):
     # Config read before the 2nd sweep failed: that sweep is skipped, not
     # run on the last good policy; the runner keeps going.
     assert swept.await_count == 1
-    await real_sleep(0)
+    assert calls[2] == {"require_dashboard": True}  # the sweep reads admin policy
     leftover = [t for t in asyncio.all_tasks() - tasks_before if not t.done()]
     assert leftover == []  # the cleanup stopped with the runner
     never.set()
+
+
+def test_a_sweep_config_read_needs_the_dashboard(monkeypatch):
+    from mira import config as mira_config
+    from mira.dashboard import api as dash_api
+
+    class Broken:
+        def get_global_review_overrides(self):
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(dash_api, "_app_db", Broken())
+    mira_config.load_config(use_dashboard=True)  # a review still loads
+    with pytest.raises(mira_config.ConfigError):
+        mira_config.load_config(require_dashboard=True)
