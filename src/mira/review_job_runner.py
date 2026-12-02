@@ -608,6 +608,22 @@ async def sweep_once(
     return stats
 
 
+def _reload_config(previous: MiraConfig) -> MiraConfig:
+    """The current config, or ``previous`` when it cannot be read now."""
+    try:
+        return load_config()
+    except Exception as exc:  # noqa: BLE001 - keep running on the last good one
+        logger.warning("Config reload failed: %s", review_jobs.error_code(exc))
+        return previous
+
+
+async def _retry_open_checks_safely(app_auth: Any, bot_name: str) -> None:
+    try:
+        await _retry_open_checks(app_auth, bot_name, _db(), {"checks_closed": 0})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Open check retry crashed: %s", review_jobs.error_code(exc))
+
+
 async def run_forever(app_auth: Any, bot_name: str) -> None:
     """Startup recovery, then the sweep loop. Never raises."""
     cfg = load_config()
@@ -617,18 +633,16 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
         raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("Review job recovery crashed: %s", review_jobs.error_code(exc))
+    retry_task: asyncio.Task[None] | None = None
     while True:
-        cfg = load_config()
+        cfg = _reload_config(cfg)
         await asyncio.sleep(cfg.jobs.sweep_interval_minutes * 60)
         # Checks a failed cleanup left open are retried while running, not
-        # only at the next restart (e.g. after GitHub was briefly down).
-        try:
-            await _retry_open_checks(app_auth, bot_name, _db(), {"checks_closed": 0})
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Open check retry crashed: %s", review_jobs.error_code(exc))
-        cfg = load_config()
+        # only at the next restart. In the background: a slow backlog must
+        # not delay the sweep; one retry pass at a time.
+        if retry_task is None or retry_task.done():
+            retry_task = asyncio.create_task(_retry_open_checks_safely(app_auth, bot_name))
+        cfg = _reload_config(cfg)
         if not cfg.jobs.sweep_enabled:
             continue
         try:
