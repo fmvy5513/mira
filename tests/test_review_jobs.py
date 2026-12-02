@@ -1261,6 +1261,28 @@ class TestDeferredClaim:
         await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
         assert [f[0] for f in provider.finished] == [7]
 
+    async def test_a_retarget_before_listing_keeps_the_old_check(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert review_jobs.defer_job(jid)
+        # The PR is retargeted before any runner tick lists the deferred row.
+        new = _job(db, source="retarget")
+        assert new != jid and _status(db, jid) == review_jobs.SUPERSEDED
+        old = review_jobs.get_job(db, jid)
+        assert review_jobs.open_check_ids(old) == {7}
+        assert old.check_open_before == review_jobs.ID_ONLY_CLEANUP
+        assert review_jobs.claim_job(db, new) == review_jobs.CLAIMED
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=11 WHERE id=?", (new,))
+        db._sqlite_conn.commit()
+        provider = FakeProvider(runs=(7, 11))
+        provider.start = 900.0
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
+        assert [f[0] for f in provider.finished] == [7]
+
     def test_an_ordinary_queued_claim_records_no_cleanup(self, db):
         jid = _job(db)
         db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
@@ -1615,7 +1637,7 @@ class TestReviewRound4:
                 self.n = 0
 
             def execute(self, sql, *a):
-                if sql.startswith("UPDATE review_jobs SET status=?, finished_at"):
+                if sql == review_jobs._SUPERSEDE_SQL:
                     raise RuntimeError("connection dropped")
                 return real.execute(sql, *a)
 

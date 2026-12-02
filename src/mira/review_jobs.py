@@ -21,6 +21,22 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 QUEUED = "queued"
+
+# A cleanup marker (check_open_before) that cancels by recorded id only: no
+# check starts before this second, so nothing is cancelled by start time.
+ID_ONLY_CLEANUP = 1.0
+# A job put back because the admin's policy could not be read: the live
+# runner retries it each tick (list_deferred), source kept.
+DEFERRED_CODE = "DEFERRED_POLICY"
+# SET clauses: any write closing a deferred row keeps its attempt's check, by id only.
+_DEFERRED_ROW = f"status='queued' AND error_code='{DEFERRED_CODE}' AND check_run_id>0"
+_KEEP_DEFERRED_CHECK = (
+    f"check_open_before=CASE WHEN {_DEFERRED_ROW} AND check_open_before<{ID_ONLY_CLEANUP} "
+    f"THEN {ID_ONLY_CLEANUP} ELSE check_open_before END, "
+    f"open_check_runs=CASE WHEN {_DEFERRED_ROW} AND (',' || open_check_runs || ',') "
+    "NOT LIKE ('%,' || CAST(check_run_id AS TEXT) || ',%') "
+    "THEN open_check_runs || ',' || CAST(check_run_id AS TEXT) ELSE open_check_runs END, "
+)
 RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
@@ -238,7 +254,7 @@ def _run(db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False
 
 
 _SUPERSEDE_SQL = (
-    "UPDATE review_jobs SET status=?, finished_at=?, updated_at=? "
+    f"UPDATE review_jobs SET {_KEEP_DEFERRED_CHECK}status=?, finished_at=?, updated_at=? "
     "WHERE id=? AND status IN ('queued','running')"
 )
 
@@ -268,7 +284,9 @@ def _insert(db: Any, params: tuple[Any, ...], supersede: list[int] | None = None
     # supersession atomic.
     with db._pg_cursor() as cur:
         cur.execute(
-            "WITH sup AS (UPDATE review_jobs SET status=%s, finished_at=%s, updated_at=%s "
+            "WITH sup AS (UPDATE review_jobs SET "
+            + _KEEP_DEFERRED_CHECK.replace("%", "%%")
+            + "status=%s, finished_at=%s, updated_at=%s "
             "WHERE id = ANY(%s) AND status IN ('queued','running')) "
             f"INSERT INTO review_jobs ({cols}) "
             "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s) RETURNING id",
@@ -398,8 +416,8 @@ def finish_job(db: Any, job_id: int | None, exc: BaseException | None = None) ->
         now = time.time()
         _run(
             db,
-            "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? "
-            "WHERE id=? AND status IN ('queued','running')",
+            f"UPDATE review_jobs SET {_KEEP_DEFERRED_CHECK}status=?, error_code=?, "
+            "finished_at=?, updated_at=? WHERE id=? AND status IN ('queued','running')",
             (FAILED if exc is not None else DONE, error_code(exc), now, now, job_id),
         )
     except Exception as err:  # noqa: BLE001
@@ -410,7 +428,8 @@ def set_status(db: Any, job_id: int, status: str, code: str = "") -> None:
     now = time.time()
     _run(
         db,
-        "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? WHERE id=?",
+        f"UPDATE review_jobs SET {_KEEP_DEFERRED_CHECK}status=?, error_code=?, "
+        "finished_at=?, updated_at=? WHERE id=?",
         (status, code[:64], now, now, job_id),
     )
 
@@ -572,14 +591,6 @@ def remember_open_check(db: Any, job_id: int, before: float, run_id: int) -> Non
         (before, before, run_id > 0, rid, rid, job_id),
     )
 
-
-# A cleanup marker (check_open_before) that cancels by recorded id only: no
-# check starts before this second, so nothing is cancelled by start time.
-ID_ONLY_CLEANUP = 1.0
-
-# A job put back because the admin's policy could not be read: the live
-# runner retries it each tick (list_deferred), source kept.
-DEFERRED_CODE = "DEFERRED_POLICY"
 
 # The started_at this handler's claim wrote (per task): a deferral may only
 # return the attempt it claimed, never a later takeover's.
@@ -812,14 +823,13 @@ def claim_job(db: Any, job_id: int) -> str:
     """
     now = time.time()
     orphan_after = PROCESS_STARTED + TAKEOVER_GRACE_SECONDS
-    deferred = "status='queued' AND error_code=? AND check_run_id>0"
     claimed = _update(
         db,
         "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=?, "
         "check_open_before=CASE WHEN status='running' AND check_open_before<? THEN ? "
-        f"WHEN {deferred} AND check_open_before<? THEN ? "
+        f"WHEN {_DEFERRED_ROW} AND check_open_before<{ID_ONLY_CLEANUP} THEN {ID_ONLY_CLEANUP} "
         "ELSE check_open_before END, "
-        f"open_check_runs=CASE WHEN (status='running' OR ({deferred})) AND check_run_id>0 "
+        f"open_check_runs=CASE WHEN (status='running' OR ({_DEFERRED_ROW})) AND check_run_id>0 "
         "AND (',' || open_check_runs || ',') NOT LIKE "
         "('%,' || CAST(check_run_id AS TEXT) || ',%') "
         "THEN open_check_runs || ',' || CAST(check_run_id AS TEXT) ELSE open_check_runs END, "
@@ -831,10 +841,6 @@ def claim_job(db: Any, job_id: int) -> str:
             now,
             PROCESS_STARTED,
             PROCESS_STARTED,
-            DEFERRED_CODE,
-            ID_ONLY_CLEANUP,
-            ID_ONLY_CLEANUP,
-            DEFERRED_CODE,
             job_id,
             PROCESS_STARTED,
             now,
@@ -908,8 +914,8 @@ def _close_unclaimed(db: Any, job_id: int, tried_at: float, status: str, code: s
     now = time.time()
     _run(
         db,
-        "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? "
-        "WHERE id=? AND status='queued' AND updated_at<=?",
+        f"UPDATE review_jobs SET {_KEEP_DEFERRED_CHECK}status=?, error_code=?, "
+        "finished_at=?, updated_at=? WHERE id=? AND status='queued' AND updated_at<=?",
         (status, code[:64], now, now, job_id, tried_at),
     )
 
@@ -973,8 +979,8 @@ def complete_job(
             now = time.time()
             _run(
                 db,
-                "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? "
-                "WHERE id=? AND status IN ('queued','running')",
+                f"UPDATE review_jobs SET {_KEEP_DEFERRED_CHECK}status=?, error_code=?, "
+                "finished_at=?, updated_at=? WHERE id=? AND status IN ('queued','running')",
                 (SUPERSEDED, not_run[:64], now, now, job_id),
             )
             return
