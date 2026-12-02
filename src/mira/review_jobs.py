@@ -560,6 +560,10 @@ def remember_open_check(db: Any, job_id: int, before: float, run_id: int) -> Non
     )
 
 
+# A cleanup marker (check_open_before) that cancels by recorded id only: no
+# check starts before this second, so nothing is cancelled by start time.
+ID_ONLY_CLEANUP = 1.0
+
 # A job put back because the admin's policy could not be read: the live
 # runner retries it each tick (list_deferred), source kept.
 DEFERRED_CODE = "DEFERRED_POLICY"
@@ -569,72 +573,6 @@ DEFERRED_CODE = "DEFERRED_POLICY"
 _claim_started: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "review_claim_started", default=None
 )
-
-
-_DEFER_WHERE = {
-    "owned": "status='running' AND started_at=?",
-    "unclaimed": "status='queued' AND updated_at<=?",
-}
-# Deferrals whose write failed: (job id, guard kind, guard value). Retried
-# by retry_deferrals until written or the guard proves ownership lost.
-_defer_retries: set[tuple[int, str, float]] = set()
-
-
-def _write_defer(db: Any, job_id: int, kind: str, guard: float) -> bool:
-    return bool(
-        _update(
-            db,
-            "UPDATE review_jobs SET status=?, error_code=?, updated_at=? "
-            f"WHERE id=? AND {_DEFER_WHERE[kind]}",
-            (QUEUED, DEFERRED_CODE, time.time(), job_id, guard),
-        )
-    )
-
-
-def defer_job(job_id: int | None, *, unclaimed_since: float | None = None) -> bool:
-    """Put this handler's job back in the queue unreviewed, its source kept,
-    for the live runner to retry. Owned: only the running attempt this
-    handler claimed. ``unclaimed_since``: the claim failed; only a row still
-    queued as it was then. False: not written now (ownership lost, or the
-    write failed and is retried by :func:`retry_deferrals`)."""
-    if job_id is None:
-        return False
-    if unclaimed_since is not None:
-        kind, guard = "unclaimed", unclaimed_since
-    else:
-        claimed_at = _claim_started.get()
-        if claimed_at is None:
-            return False
-        kind, guard = "owned", claimed_at
-    try:
-        from mira.platforms.index_handlers import _get_app_db
-
-        return _write_defer(_get_app_db(), job_id, kind, guard)
-    except Exception as err:  # noqa: BLE001
-        logger.warning("review job defer failed: %s", error_code(err))
-        _defer_retries.add((job_id, kind, guard))
-        return False
-
-
-def retry_deferrals() -> None:
-    """Retry the deferrals :func:`defer_job` could not write. Best-effort; a
-    write that matches no row (ownership lost since) is dropped."""
-    if not _defer_retries:
-        return
-    try:
-        from mira.platforms.index_handlers import _get_app_db
-
-        db = _get_app_db()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("review job defer retry failed: %s", error_code(exc))
-        return
-    for item in list(_defer_retries):
-        try:
-            _write_defer(db, *item)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("review job defer retry failed: %s", error_code(exc))
-            continue
-        _defer_retries.discard(item)
 
 
 def list_deferred(db: Any) -> dict[int, float]:
@@ -1043,3 +981,12 @@ def complete_job(
         finish_job(db, job_id, exc)
     except Exception as err:  # noqa: BLE001
         logger.warning("review job complete failed: %s", error_code(err))
+
+
+# The deferral write and its retries live in their own module; callers keep
+# using them through this one.
+from mira.review_job_deferrals import (  # noqa: E402, F401
+    _defer_retries,
+    defer_job,
+    retry_deferrals,
+)

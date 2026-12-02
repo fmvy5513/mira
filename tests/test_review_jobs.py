@@ -1090,6 +1090,66 @@ class TestDeferredRetryGuards:
         assert set(review_jobs.list_deferred(db)) == {jid}
 
 
+class TestDeferredCleanupAndVisibility:
+    async def test_a_failed_targeted_cleanup_is_retried_by_exact_id(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert review_jobs.defer_job(jid)
+        fail = {"on": True}
+
+        class Flaky(FakeProvider):
+            async def finish_check_run(self, pr_info, run_id, conclusion, **kw):
+                if fail["on"]:
+                    raise RuntimeError("github down")
+                await super().finish_check_run(pr_info, run_id, conclusion, **kw)
+
+        # 9 is another run on the commit, started long ago: not this job's.
+        provider = Flaky(open_pr=None, runs=(7, 9))
+        provider.start = 1000.0
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth,
+            "mira",
+            cfg=JobsConfig(),
+            db=db,
+            handler=handler,
+            cutoff=time.time(),
+            only_ids=review_jobs.list_deferred(db),
+        )
+        handler.assert_not_awaited()
+        job = review_jobs.get_job(db, jid)
+        assert job.status == "abandoned"  # the PR is gone: retired
+        assert job.check_open_before == review_jobs.ID_ONLY_CLEANUP
+        assert review_jobs.open_check_ids(job) == {7}
+        fail["on"] = False
+        await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
+        assert [f[0] for f in provider.finished] == [7]
+        assert review_jobs.get_job(db, jid).check_open_before == 0
+
+    async def test_startup_recovery_keeps_a_deferred_job_on_unknown_visibility(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert review_jobs.defer_job(jid)
+        # Live visibility unknown; the cached flag (no repo row) reads private.
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler, cutoff=time.time()
+        )
+        handler.assert_not_awaited()
+        assert stats["deferred"] == 1
+        assert set(review_jobs.list_deferred(db)) == {jid}
+
+
 class TestDeferredRetry:
     def _defer(self, db, monkeypatch, **kw):
         jid = _job(db, **kw)

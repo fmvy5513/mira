@@ -298,8 +298,14 @@ async def recover_interrupted_jobs(
         check_done[key] = complete
 
     def pending_checks(job: review_jobs.ReviewJob) -> float:
-        done = check_done.get((job.owner, job.repo, job.head_sha), False)
-        return 0.0 if done else checks_before
+        key = (job.owner, job.repo, job.head_sha)
+        if check_done.get(key, False):
+            return 0.0
+        if only_ids is not None:
+            # Targeted: a failed cleanup stays recorded, by its exact check
+            # ids only (no time-based cancellation of a live claim's check).
+            return review_jobs.ID_ONLY_CLEANUP if own_runs.get(key) else 0.0
+        return checks_before
 
     def close(
         job: review_jobs.ReviewJob,
@@ -422,8 +428,13 @@ async def recover_interrupted_jobs(
                 )
                 stats["deferred"] += 1
                 continue
-            if only_ids is not None and ref is not None and ref.private is None:
-                # The live handler would not rerun on cached visibility.
+            if (
+                ref is not None
+                and ref.private is None
+                and (only_ids is not None or job.error_code == review_jobs.DEFERRED_CODE)
+            ):
+                # A deferred job is not rerun on cached visibility, whichever
+                # pass picks it up (the live handler would not either).
                 stats["deferred"] += 1
                 continue
             # The row and the admin's filters as they are now: a webhook may
