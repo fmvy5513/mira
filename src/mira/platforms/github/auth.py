@@ -43,6 +43,12 @@ class GitHubAppAuth:
         self._slug_fetched = False
         self._slug: str | None = None
 
+    @property
+    def app_id(self) -> int | None:
+        """The numeric GitHub App id, or None when it is not a number."""
+        raw = str(self._app_id).strip()
+        return int(raw) if raw.isdigit() else None
+
     async def get_token(self, scope: str | int | None = None) -> str:
         """PlatformAuth interface — GitHub mints a per-installation token."""
         if scope is None:

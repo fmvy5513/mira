@@ -158,6 +158,8 @@ class FakeProvider:
     def __init__(self, open_pr=None, runs=(101,)):
         self.open_pr = open_pr
         self.runs = list(runs)
+        self.start = 0.0  # every run started long ago
+        self.whole = True
         self.finished: list[tuple[int, str, str]] = []
         self.listed: list[OpenPRRef] = []
         self.cutoffs: list[float | None] = []
@@ -166,9 +168,9 @@ class FakeProvider:
     async def get_open_pr(self, owner, repo, number):
         return self.open_pr
 
-    async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
-        self.cutoffs.append(started_before)
-        return self.runs
+    async def list_check_run_starts(self, owner, repo, sha):
+        self.cutoffs.append(None)
+        return [(r, self.start) for r in self.runs], self.whole
 
     async def finish_check_run(self, pr_info, run_id, conclusion, *, title="", summary="", **_):
         self.finished.append((run_id, conclusion, summary))
@@ -938,9 +940,26 @@ class TestReviewRound5:
         await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
         )
-        # Cancelled: runs before the process; looked at: its own second.
-        assert provider.cutoffs[0] <= review_jobs.PROCESS_STARTED
-        assert provider.cutoffs[1] == provider.cutoffs[0] + 1
+        assert [f[0] for f in provider.finished] == [101]
+
+    async def test_startup_leaves_checks_from_the_process_second_and_later(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        now = review_jobs.PROCESS_STARTED
+
+        class Mixed(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                return [(1, now - 120), (2, float(int(now))), (3, now + 60)], True
+
+        provider = Mixed(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert [f[0] for f in provider.finished] == [1]
+        # Run 2 may be stale or live: the cleanup stays open.
+        assert review_jobs.get_job(db, jid).check_open_before > 0
 
     async def test_resumed_job_keeps_its_pending_check_cleanup(self, db, app_auth, monkeypatch):
         jid = _job(db)
@@ -1073,9 +1092,9 @@ class TestReviewRound7:
         jid = _job(db)
 
         class SameSecond(FakeProvider):
-            async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
+            async def list_check_run_starts(self, owner, repo, sha):
                 # Nothing strictly before the cutoff; one run in its second.
-                return [] if started_before == cutoff[0] else [101]
+                return [(101, float(int(cutoff[0])))], True
 
         cutoff = [min(time.time(), review_jobs.PROCESS_STARTED)]
         provider = SameSecond(open_pr=_ref())
@@ -1135,43 +1154,21 @@ class TestReviewRound8:
         )
         handler.assert_awaited_once()  # recovery resumes the orphan
 
-    async def test_a_check_finishing_between_reads_does_not_hide_another(
+    async def test_a_partial_listing_cancels_what_it_read_and_keeps_the_cleanup(
         self, db, app_auth, monkeypatch
     ):
         jid = _job(db)
-
-        class Shifting(FakeProvider):
-            async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
-                self.cutoffs.append(started_before)
-                return [101] if len(self.cutoffs) == 1 else [102]
-
-        provider = Shifting(open_pr=_ref())
+        provider = FakeProvider(open_pr=_ref())
+        provider.whole = False  # past the page budget
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
         await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
         )
+        assert [f[0] for f in provider.finished] == [101]
         assert review_jobs.get_job(db, jid).check_open_before > 0
 
 
 class TestReviewRound9:
-    async def test_a_check_that_finished_between_reads_is_not_cancelled(
-        self, db, app_auth, monkeypatch
-    ):
-        _job(db)
-        calls = []
-
-        class Finishing(FakeProvider):
-            async def list_in_progress_check_runs(self, owner, repo, sha, started_before=None):
-                calls.append(started_before)
-                return [101] if len(calls) == 1 else [102]
-
-        provider = Finishing(open_pr=_ref())
-        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
-        await runner.recover_interrupted_jobs(
-            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
-        )
-        assert provider.finished == []
-
     def test_recovery_writes_are_bound_to_the_row_version(self, db):
         jid = _job(db)
         seen = review_jobs.get_job(db, jid).updated_at
@@ -1209,7 +1206,7 @@ class TestReviewRound10:
         jid = _job(db)
 
         class Touching(FakeProvider):
-            async def list_in_progress_check_runs(self, *a, **k):
+            async def list_check_run_starts(self, *a, **k):
                 # A redelivery reuses the row while recovery awaits GitHub.
                 row = review_jobs.get_job(db, jid)
                 review_jobs._run(
@@ -1217,7 +1214,7 @@ class TestReviewRound10:
                     "UPDATE review_jobs SET updated_at=? WHERE id=?",
                     (row.updated_at - 0.5, jid),
                 )
-                return []
+                return [], True
 
         provider = Touching(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
@@ -1226,3 +1223,98 @@ class TestReviewRound10:
         )
         assert _status(db, jid) == "queued"
         assert stats["abandoned"] == 0
+
+
+class TestReviewRound11:
+    def test_requeue_returns_the_version_it_wrote(self, db):
+        jid = _job(db)
+        version = review_jobs.requeue(db, jid, "resume", left_before=time.time() + 5)
+        assert version and version == review_jobs.get_job(db, jid).updated_at
+
+    async def test_failure_after_requeue_does_not_close_a_row_a_webhook_took(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        real_requeue = review_jobs.requeue
+
+        def taken_requeue(d, job_id, source, left_before=None, **kw):
+            version = real_requeue(d, job_id, source, left_before, **kw)
+            # A webhook in another process claims it at once.
+            review_jobs._run(
+                d, "UPDATE review_jobs SET status='running', updated_at=? WHERE id=?",
+                (version - 0.25, job_id),
+            )
+            return version
+
+        def failing_get(d, job_id):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(review_jobs, "requeue", taken_requeue)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_get = review_jobs.get_job
+        calls = []
+
+        def get_job(d, job_id):
+            calls.append(job_id)
+            # The read before the decision works; the one after the requeue fails.
+            if len(calls) > 1:
+                return failing_get(d, job_id)
+            return real_get(d, job_id)
+
+        monkeypatch.setattr(review_jobs, "get_job", get_job)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        monkeypatch.setattr(review_jobs, "get_job", real_get)
+        assert _status(db, jid) == "running"  # the webhook's, left alone
+
+
+async def test_check_run_listing_is_whole_scoped_and_stable(monkeypatch):
+    from mira.providers import github as gh
+
+    pages = {
+        1: [
+            {"id": i, "status": "in_progress", "started_at": "2026-12-01T00:00:00Z",
+             "app": {"id": 7}}
+            for i in range(100)
+        ],
+        2: [
+            {"id": 500, "status": "completed", "app": {"id": 7}},
+            {"id": 501, "status": "in_progress", "started_at": None, "app": {"id": 7}},
+            {"id": 502, "status": "in_progress", "app": {"id": 9}},  # another app
+        ],
+    }
+    seen_params = []
+
+    class Resp:
+        def __init__(self, body):
+            self.status_code = 200
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None, headers=None):
+            seen_params.append(params)
+            return Resp({"check_runs": pages[params["page"]]})
+
+    monkeypatch.setattr(gh.httpx, "AsyncClient", Client)
+    provider = gh.GitHubProvider("t")
+    provider.app_id = 7
+    runs, whole = await provider.list_check_run_starts("o", "r", "sha")
+    ids = {rid for rid, _ in runs}
+    assert whole and 501 in ids and 500 not in ids and 502 not in ids and len(ids) == 101
+    assert "status" not in seen_params[0] and seen_params[0]["app_id"] == 7

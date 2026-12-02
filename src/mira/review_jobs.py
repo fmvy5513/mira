@@ -393,9 +393,10 @@ def requeue(
     left_before: float | None = None,
     *,
     seen_updated_at: float | None = None,
-) -> bool:
-    """Put a still-active job back in the queue. False when another event
-    closed, superseded or took it in the meantime (the caller must not run it).
+) -> float:
+    """Put a still-active job back in the queue. Returns the ``updated_at`` it
+    wrote, or 0.0 when another event closed, superseded or took it in the
+    meantime (the caller must not run it).
 
     ``left_before`` (startup time): only a row nothing touched since then is
     requeued; a live event's handler owns any other. A retarget or sweep
@@ -420,7 +421,7 @@ def requeue(
         f"updated_at=? WHERE {where}",
         params,
     )
-    return bool(count)
+    return now if count else 0.0
 
 
 def close_if_left(

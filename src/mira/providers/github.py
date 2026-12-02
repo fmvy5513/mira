@@ -263,6 +263,8 @@ class GitHubProvider(BaseProvider):
         if not token:
             raise ProviderError("GitHub token is required")
         self._token_supplier = _async_constant(token) if isinstance(token, str) else token
+        # Set by the caller: only check runs of this GitHub App are Mira's.
+        self.app_id: int | None = None
 
     async def _resolve_token(self) -> str:
         return await self._token_supplier()
@@ -684,52 +686,49 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to fetch PR: {e}") from e
 
-    async def list_in_progress_check_runs(
-        self, owner: str, repo: str, sha: str, started_before: float | None = None
-    ) -> list[int]:
-        """Ids of this app's still ``in_progress`` Mira check runs on a commit.
+    async def list_check_run_starts(
+        self, owner: str, repo: str, sha: str
+    ) -> tuple[list[tuple[int, float]], bool]:
+        """This app's Mira check runs still ``in_progress`` on a commit, as
+        ``(id, start epoch)`` (``inf`` when GitHub gives no start), and
+        whether the list is whole.
 
-        ``started_before`` (epoch seconds): only runs GitHub says started
-        before then. Start times are whole seconds, so a run in the cutoff's
-        own second is left out, as is one whose start is unknown: either may
-        be a live review's.
+        Runs are read without a status filter, so one that finishes while
+        the pages are read does not shift a later run off its page; a run
+        added meanwhile can only appear twice. Past the page budget the list
+        is returned as not whole, with what was read.
         """
         if not sha:
-            return []
+            return [], True
         token = await self._resolve_token()
         url = f"{_GITHUB_API_URL}/repos/{owner}/{repo}/commits/{sha}/check-runs"
-        runs: list[dict[str, Any]] = []
-        # Every run, not only the latest per name ("filter=all"), on every
-        # page: a newer run must not hide an older one still in progress.
+        params: dict[str, Any] = {"check_name": CHECK_RUN_NAME, "filter": "all", "per_page": 100}
+        if self.app_id is not None:
+            params["app_id"] = self.app_id
+        seen: dict[int, float] = {}
+        whole = False
         for page in range(1, _CHECK_RUN_PAGES + 1):
             try:
                 async with httpx.AsyncClient(timeout=10) as client:
                     resp = await client.get(
-                        url,
-                        params={
-                            "check_name": CHECK_RUN_NAME,
-                            "status": "in_progress",
-                            "filter": "all",
-                            "per_page": 100,
-                            "page": page,
-                        },
-                        headers=self._check_run_headers(token),
+                        url, params={**params, "page": page}, headers=self._check_run_headers(token)
                     )
             except (ConnectionError, TimeoutError, httpx.TransportError) as e:
                 raise ProviderError(f"GitHub GET {url} failed: {e}") from e
             if resp.status_code != 200:
                 raise ProviderError(f"GitHub GET {url} -> {resp.status_code}")
-            body = resp.json()
-            batch = body.get("check_runs", [])
-            runs += [r for r in batch if "id" in r]
+            batch = resp.json().get("check_runs", [])
+            for r in batch:
+                if "id" not in r or r.get("status") == "completed":
+                    continue
+                app = (r.get("app") or {}).get("id")
+                if self.app_id is not None and app != self.app_id:
+                    continue  # another app's check with the same name
+                seen[int(r["id"])] = _epoch(r.get("started_at"))
             if len(batch) < 100:
+                whole = True
                 break
-        else:
-            # More than we read: the caller must not treat the list as whole.
-            raise ProviderError(f"GitHub GET {url}: too many check runs")
-        if started_before is not None:
-            runs = [r for r in runs if _epoch(r.get("started_at")) + 1 <= started_before]
-        return [int(r["id"]) for r in runs]
+        return list(seen.items()), whole
 
     async def check_run_in_progress(self, owner: str, repo: str, run_id: int) -> bool:
         """Whether a check run is still in progress right now."""

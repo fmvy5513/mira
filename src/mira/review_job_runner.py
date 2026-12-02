@@ -46,7 +46,12 @@ def _db() -> Any:
 
 
 def _provider(app_auth: Any, installation_id: int) -> Any:
-    return create_provider("github", partial(app_auth.get_installation_token, installation_id))
+    provider = create_provider(
+        "github", partial(app_auth.get_installation_token, installation_id)
+    )
+    app_id = getattr(app_auth, "app_id", None)
+    provider.app_id = app_id if isinstance(app_id, int) else None
+    return provider
 
 
 def build_payload(
@@ -108,21 +113,12 @@ async def _close_checks(
     ``(closed, complete)``: ``complete`` is False when a check could not be
     listed or closed, so it may still be in progress."""
     try:
-        run_ids = await provider.list_in_progress_check_runs(
-            job.owner, job.repo, job.head_sha, started_before
-        )
-        # A check started in the cutoff's own second is left alone (it may be
-        # a live review's), but it may also be stale: report the cleanup as
-        # incomplete so a later startup looks at it again.
-        same_second = await provider.list_in_progress_check_runs(
-            job.owner, job.repo, job.head_sha, started_before + 1
-        )
-        # Compare ids: one finishing between the two reads must not hide
-        # another, and one missing from the second read has finished (its
-        # conclusion must not be overwritten), so only ids in both are cancelled.
-        ambiguous = bool(set(same_second) - set(run_ids))
-        still_open = set(same_second)
-        run_ids = [r for r in run_ids if r in still_open]
+        # One read decides both sets: a check from before the cutoff's second
+        # is stale; one from its own second may be a live review's, so it is
+        # left alone and the cleanup stays open for a later startup.
+        runs, whole = await provider.list_check_run_starts(job.owner, job.repo, job.head_sha)
+        run_ids = [rid for rid, start in runs if start + 1 <= started_before]
+        ambiguous = any(start <= started_before < start + 1 for _, start in runs)
     except Exception as exc:  # noqa: BLE001 - best effort
         logger.warning(
             "Could not list check runs for %s/%s#%s: %s",
@@ -144,7 +140,7 @@ async def _close_checks(
         head_sha=job.head_sha,
     )
     closed = 0
-    complete = not ambiguous
+    complete = whole and not ambiguous
     for run_id in run_ids:
         try:
             # Read it again just before the write: GitHub has no conditional
@@ -331,13 +327,15 @@ async def recover_interrupted_jobs(
                 # Resuming closes the row through the handler, which knows
                 # nothing of the old check: remember it for a later startup.
                 review_jobs.mark_check_open(db, job.id, pending_checks(current))
-            if not review_jobs.requeue(
+            version = review_jobs.requeue(
                 db, job.id, "resume", left_before=started, seen_updated_at=seen
-            ):
+            )
+            if not version:
                 continue
-            requeued_at = time.time()
+            # The version requeue wrote, not a later read: a webhook may take
+            # the row right after, and must not be closed by this handler.
+            requeued_at = requeued_seen = version
             requeued = review_jobs.get_job(db, job.id) or current
-            requeued_seen = requeued.updated_at if requeued is not current else None
             retarget = requeued.source == review_jobs.RETARGET_SOURCE
             payload = build_payload(
                 ref,
@@ -367,7 +365,7 @@ async def recover_interrupted_jobs(
                     "RECOVERY_ERROR",
                     left_before=requeued_at or started,
                     # Before the requeue: the snapshot recovery decided on.
-                    # After it: the requeued row, if it was read back.
+                    # After it: the version requeue wrote.
                     seen=requeued_seen if requeued_at else True,
                 )
     logger.info("Review job recovery: %s", stats)
