@@ -70,13 +70,8 @@ _ADD_CHECK_RUN = "ALTER TABLE review_jobs ADD COLUMN check_run_id BIGINT NOT NUL
 # apart from check_run_id, which a resumed attempt overwrites; cleared only
 # once a cleanup completes.
 _ADD_OPEN_RUNS = "ALTER TABLE review_jobs ADD COLUMN open_check_runs TEXT NOT NULL DEFAULT ''"
-# Run once, when the column is introduced: a row whose cleanup was pending
-# keeps the check id it recorded (later, check_run_id may be a resumed
-# attempt's live check and must not be copied).
-_BACKFILL_OPEN_RUNS = (
-    "UPDATE review_jobs SET open_check_runs=CAST(check_run_id AS TEXT) "
-    "WHERE check_open_before>0 AND check_run_id>0"
-)
+# Not backfilled from check_run_id: that may be a resumed attempt's live check,
+# and both columns ship in the same release, so no stored cleanup predates it.
 # Moves an earlier build's 0/1 marker into the cutoff column, once: the old
 # marker is cleared so a later cleanup is not undone on the next startup.
 _COPY_OLD_CHECK_OPEN = (
@@ -180,7 +175,6 @@ def _ensure(db: Any) -> None:
             db._sqlite_conn.execute(_ADD_CHECK_RUN)
         if "open_check_runs" not in cols:
             db._sqlite_conn.execute(_ADD_OPEN_RUNS)
-            db._sqlite_conn.execute(_BACKFILL_OPEN_RUNS)
         if "check_open" in cols:
             db._sqlite_conn.execute(_COPY_OLD_CHECK_OPEN)
         db._sqlite_conn.commit()
@@ -192,13 +186,7 @@ def _ensure(db: Any) -> None:
             cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_RUN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
-            cur.execute(
-                "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
-                "AND attname='open_check_runs' AND NOT attisdropped"
-            )
-            if not cur.fetchone():
-                cur.execute(_ADD_OPEN_RUNS)
-                cur.execute(_BACKFILL_OPEN_RUNS)
+            cur.execute(_ADD_OPEN_RUNS.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             # The table the unqualified name resolves to, not any schema's.
             cur.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
@@ -456,8 +444,10 @@ def requeue(
     a lost race records nothing.
     """
     now = time.time()
-    where = f"id=? AND {_LEFT_BEFORE}" if left_before is not None else (
-        "id=? AND status IN ('queued','running')"
+    where = (
+        f"id=? AND {_LEFT_BEFORE}"
+        if left_before is not None
+        else ("id=? AND status IN ('queued','running')")
     )
     pending = check_open_before > 0
     params: tuple[Any, ...] = (
@@ -548,6 +538,41 @@ def mark_check_open(db: Any, job_id: int, before: float) -> None:
             "UPDATE review_jobs SET check_open_before=0, open_check_runs='' WHERE id=?",
             (job_id,),
         )
+
+
+def remember_open_check(db: Any, job_id: int, before: float, run_id: int) -> None:
+    """Keep a check an interrupted attempt left open (cutoff ``before``, id
+    ``run_id`` when known) for a later cleanup. Unlike :func:`mark_check_open`
+    it never copies the row's current check_run_id, which may now belong to a
+    live attempt that took the row."""
+    if before <= 0:
+        return
+    _run(
+        db,
+        "UPDATE review_jobs SET "
+        "check_open_before=CASE WHEN check_open_before>=? THEN check_open_before ELSE ? END, "
+        "open_check_runs=CASE WHEN ? THEN open_check_runs || ',' || ? "
+        "ELSE open_check_runs END WHERE id=?",
+        (before, before, run_id > 0, str(int(run_id)), job_id),
+    )
+
+
+def defer_job(job_id: int | None) -> None:
+    """Put an owned job back in the queue unreviewed, its source kept: the
+    next startup recovery decides on it. Best-effort."""
+    if job_id is None:
+        return
+    try:
+        from mira.platforms.index_handlers import _get_app_db
+
+        _run(
+            _get_app_db(),
+            "UPDATE review_jobs SET status=?, updated_at=? "
+            "WHERE id=? AND status IN ('queued','running')",
+            (QUEUED, time.time(), job_id),
+        )
+    except Exception as err:  # noqa: BLE001
+        logger.warning("review job defer failed: %s", error_code(err))
 
 
 def list_open_checks(db: Any, platform: str = "github") -> list[ReviewJob]:

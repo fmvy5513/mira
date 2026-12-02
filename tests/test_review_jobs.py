@@ -925,6 +925,100 @@ class TestReviewRound3:
         assert review_jobs.get_job(db, jid).check_open_before == 0
 
 
+class TestLostRequeueKeepsOldCheck:
+    async def test_a_takeover_during_recovery_keeps_only_the_old_check(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        later = review_jobs.PROCESS_STARTED + 2
+        fail = {"on": True}
+
+        class Flaky(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                return [(7, later), (9, later + 5)], True
+
+            async def finish_check_run(self, pr_info, run_id, conclusion, **kw):
+                if fail["on"]:
+                    raise RuntimeError("github down")
+                await super().finish_check_run(pr_info, run_id, conclusion, **kw)
+
+        provider = Flaky(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_requeue = review_jobs.requeue
+
+        def taken(*a, **k):
+            # A webhook takes the row first and records its own check 9.
+            db._sqlite_conn.execute(
+                "UPDATE review_jobs SET check_run_id=9, updated_at=updated_at+1 WHERE id=?",
+                (jid,),
+            )
+            db._sqlite_conn.commit()
+            return real_requeue(*a, **k)
+
+        monkeypatch.setattr(review_jobs, "requeue", taken)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        job = review_jobs.get_job(db, jid)
+        assert job.status == "running" and job.check_run_id == 9
+        assert job.check_open_before > 0 and review_jobs.open_check_ids(job) == {7}
+        review_jobs.finish_job(db, jid)
+        fail["on"] = False
+        await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
+        assert [f[0] for f in provider.finished] == [7]
+
+    def test_remember_open_check_never_copies_the_current_check(self, db):
+        jid = _job(db)
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=9 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        review_jobs.remember_open_check(db, jid, 50.0, 7)
+        review_jobs.remember_open_check(db, jid, 40.0, 0)
+        job = review_jobs.get_job(db, jid)
+        assert job.check_open_before == 50.0 and review_jobs.open_check_ids(job) == {7}
+
+
+class TestDeferJob:
+    def test_an_owned_job_goes_back_to_the_queue_with_its_source(self, db, monkeypatch):
+        jid = _job(db)
+        db._sqlite_conn.execute("UPDATE review_jobs SET source='retarget' WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        review_jobs.defer_job(jid)
+        job = review_jobs.get_job(db, jid)
+        assert job.status == "queued" and job.source == "retarget"
+
+    def test_a_closed_job_stays_closed(self, db, monkeypatch):
+        jid = _job(db)
+        review_jobs.finish_job(db, jid)
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        review_jobs.defer_job(jid)
+        assert _status(db, jid) == "done"
+
+
+def test_a_malformed_stored_branch_policy_is_unreadable_on_the_strict_path(monkeypatch):
+    from mira.dashboard import api
+    from mira.platforms import base_branch_policy as bbp
+
+    class Rec:
+        base_branch_policy = '{"mode": "nonsense"}'
+
+    class Db:
+        def get_repo(self, owner, repo, platform="github"):
+            return Rec()
+
+    monkeypatch.setattr(api, "_app_db", Db())
+    with pytest.raises(ValueError):
+        bbp.repo_policy_json_strict("o", "r", "github")
+    Rec.base_branch_policy = ""
+    assert bbp.repo_policy_json_strict("o", "r", "github") == ""
+
+
 class TestRecordedChecks:
     async def test_a_deferred_pass_leaves_a_row_a_webhook_claimed_since(
         self, db, app_auth, monkeypatch
@@ -2213,7 +2307,7 @@ class TestPolicyOutage:
             app_db.get_global_review_overrides(strict=True)
 
 
-def test_a_pending_cleanup_keeps_its_recorded_check_through_the_upgrade(tmp_path):
+def test_the_upgrade_copies_no_current_check_into_pending_cleanup(tmp_path):
     import sqlite3
 
     conn = sqlite3.connect(tmp_path / "pre.db")
@@ -2242,9 +2336,12 @@ def test_a_pending_cleanup_keeps_its_recorded_check_through_the_upgrade(tmp_path
         _sqlite_conn = conn
 
     review_jobs._ensure(Db())
-    rows = conn.execute("SELECT open_check_runs FROM review_jobs ORDER BY id").fetchall()
-    # Only the pending cleanup keeps its id; a live attempt's check is not copied.
-    assert rows == [("7",), ("",)]
+    rows = conn.execute(
+        "SELECT open_check_runs, check_open_before FROM review_jobs ORDER BY id"
+    ).fetchall()
+    # check_run_id may be a resumed attempt's live check: never marked
+    # cancellable by id; the pending cutoff keeps its time-based cleanup.
+    assert rows == [("", 100.0), ("", 0.0)]
 
 
 class TestRequeueRecordsCleanup:

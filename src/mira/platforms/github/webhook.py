@@ -805,6 +805,7 @@ async def handle_pull_request(
             )
 
         result = await _run()
+        deferred = False
         # Another review holds the PR's slot (a delayed delivery for an older
         # head, or the plain review a retarget replaced). This job's head is
         # still due: wait for the slot instead of closing the job unreviewed.
@@ -833,19 +834,31 @@ async def handle_pull_request(
                 # Unknown visibility would leave a stale cached value in use.
                 break
             # Rerun only under the admin's policy as it is now: an unreadable
-            # dashboard or per-repo branch policy does not review.
-            try:
-                strict = load_config(require_dashboard=True)
-                branch_off = base_branch_is_filtered(
-                    repo_full,
-                    ref.base_ref,
-                    strict,
-                    repo_policy_json_strict(owner, repo, "github"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Policy unreadable after waiting for %s: %s", pr_url, type(exc).__name__
-                )
+            # dashboard or per-repo branch policy does not review. A read
+            # failure is retried within the wait; one that outlasts it leaves
+            # the job queued for recovery rather than closing it unreviewed.
+            strict = None
+            while True:
+                try:
+                    strict = load_config(require_dashboard=True)
+                    branch_off = base_branch_is_filtered(
+                        repo_full,
+                        ref.base_ref,
+                        strict,
+                        repo_policy_json_strict(owner, repo, "github"),
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Policy unreadable after waiting for %s: %s", pr_url, type(exc).__name__
+                    )
+                    strict = None
+                    if waited >= _SLOT_WAIT_SECONDS:
+                        break
+                    await asyncio.sleep(_SLOT_POLL_SECONDS)
+                    waited += _SLOT_POLL_SECONDS
+            if strict is None:
+                deferred = True
                 break
             filters = (strict.filter.allowed_authors, strict.filter.blocked_authors)
             if branch_off or (
@@ -856,7 +869,12 @@ async def handle_pull_request(
             result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
-        if owned or unclaimed:
+        if deferred:
+            # Owned: back in the queue for recovery. Unclaimed: the row was
+            # never taken and stays queued as it is.
+            if owned:
+                review_jobs.defer_job(job_id)
+        elif owned or unclaimed:
             review_jobs.complete_job(
                 job_id,
                 not_run=review_jobs.not_run_code(result),

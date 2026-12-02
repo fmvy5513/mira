@@ -154,7 +154,11 @@ def repo_policy_json_strict(owner: str, repo: str, platform: str) -> str | None:
     if _app_db is None:
         return None
     record = _app_db.get_repo(owner, repo, platform=platform)
-    return record.base_branch_policy if record else None
+    raw = record.base_branch_policy if record else None
+    if raw and parse_repo_policy(raw) is None:
+        # Stored but unusable: not the admin's policy, so not "no policy".
+        raise ValueError("malformed base_branch_policy")
+    return raw
 
 
 def base_branch_is_filtered_for_repo(

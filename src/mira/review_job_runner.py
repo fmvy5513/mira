@@ -47,9 +47,7 @@ def _db() -> Any:
 
 
 def _provider(app_auth: Any, installation_id: int) -> Any:
-    provider = create_provider(
-        "github", partial(app_auth.get_installation_token, installation_id)
-    )
+    provider = create_provider("github", partial(app_auth.get_installation_token, installation_id))
     provider.app_id_supplier = getattr(app_auth, "get_app_id", None)
     return provider
 
@@ -463,6 +461,19 @@ async def recover_interrupted_jobs(
             if not version:
                 # Lost the version check: a handler that claimed the row owns
                 # it; one still left (touched, not claimed) is for a later pass.
+                # The old check this pass could not cancel stays recorded, by
+                # the id this decision read (never the winner's).
+                try:
+                    review_jobs.remember_open_check(
+                        db, job.id, pending_checks(current), current.check_run_id
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not record open check of job %s: %s",
+                        job.id,
+                        review_jobs.error_code(exc),
+                    )
+                    stats["incomplete"] = 1
                 try:
                     now_row = review_jobs.get_job(db, job.id)
                 except Exception as exc:  # noqa: BLE001
@@ -544,9 +555,7 @@ def _settle_owed_closes(db: Any, stats: dict[str, int]) -> None:
 _AMBIGUOUS_CHECK_SECONDS = 6 * 3600
 
 
-async def _retry_open_checks(
-    app_auth: Any, bot_name: str, db: Any, stats: dict[str, int]
-) -> None:
+async def _retry_open_checks(app_auth: Any, bot_name: str, db: Any, stats: dict[str, int]) -> None:
     """Retry cancelling the checks of jobs closed while GitHub was unreachable."""
     try:
         jobs = review_jobs.list_open_checks(db)
