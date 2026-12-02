@@ -1461,8 +1461,8 @@ async def test_a_slow_check_retry_does_not_hold_up_the_sweep(monkeypatch):
 
     def flaky_config():
         calls.append(1)
-        if len(calls) == 2:
-            raise ValueError("bad yaml")  # a failed reload keeps the last config
+        if len(calls) in (2, 5):  # a reload, then the pre-sweep read
+            raise ValueError("bad yaml")
         return cfg
 
     monkeypatch.setattr(runner, "load_config", flaky_config)
@@ -1486,7 +1486,13 @@ async def test_a_slow_check_retry_does_not_hold_up_the_sweep(monkeypatch):
             raise asyncio.CancelledError
 
     monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+    tasks_before = asyncio.all_tasks()
     with pytest.raises(asyncio.CancelledError):
         await runner.run_forever(MagicMock(), "mira")
-    assert swept.await_count == 2
+    # Config read before the 2nd sweep failed: that sweep is skipped, not
+    # run on the last good policy; the runner keeps going.
+    assert swept.await_count == 1
+    await real_sleep(0)
+    leftover = [t for t in asyncio.all_tasks() - tasks_before if not t.done()]
+    assert leftover == []  # the cleanup stopped with the runner
     never.set()

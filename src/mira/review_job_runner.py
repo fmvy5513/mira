@@ -634,20 +634,32 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Review job recovery crashed: %s", review_jobs.error_code(exc))
     retry_task: asyncio.Task[None] | None = None
-    while True:
-        cfg = _reload_config(cfg)
-        await asyncio.sleep(cfg.jobs.sweep_interval_minutes * 60)
-        # Checks a failed cleanup left open are retried while running, not
-        # only at the next restart. In the background: a slow backlog must
-        # not delay the sweep; one retry pass at a time.
-        if retry_task is None or retry_task.done():
-            retry_task = asyncio.create_task(_retry_open_checks_safely(app_auth, bot_name))
-        cfg = _reload_config(cfg)
-        if not cfg.jobs.sweep_enabled:
-            continue
-        try:
-            await sweep_once(app_auth, bot_name, cfg=cfg)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Review sweep crashed: %s", review_jobs.error_code(exc))
+    try:
+        while True:
+            cfg = _reload_config(cfg)
+            await asyncio.sleep(cfg.jobs.sweep_interval_minutes * 60)
+            # Checks a failed cleanup left open are retried while running,
+            # not only at the next restart. In the background: a slow backlog
+            # must not delay the sweep; one retry pass at a time.
+            if retry_task is None or retry_task.done():
+                retry_task = asyncio.create_task(_retry_open_checks_safely(app_auth, bot_name))
+            # The sweep runs only on a policy read now: the last good one may
+            # say "enabled" after an admin turned it off, and a config the
+            # review handler cannot load would only spend review attempts.
+            try:
+                cfg = load_config()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Config reload failed, sweep skipped: %s", review_jobs.error_code(exc))
+                continue
+            if not cfg.jobs.sweep_enabled:
+                continue
+            try:
+                await sweep_once(app_auth, bot_name, cfg=cfg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Review sweep crashed: %s", review_jobs.error_code(exc))
+    finally:
+        # The runner stopping stops its cleanup too.
+        if retry_task is not None and not retry_task.done():
+            retry_task.cancel()
