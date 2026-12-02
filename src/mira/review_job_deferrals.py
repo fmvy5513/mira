@@ -10,8 +10,6 @@ import logging
 import time
 from typing import Any
 
-import mira.review_jobs as _jobs
-
 logger = logging.getLogger(__name__)
 
 _DEFER_WHERE = {
@@ -24,6 +22,8 @@ _defer_retries: set[tuple[int, str, float]] = set()
 
 
 def _write_defer(db: Any, job_id: int, kind: str, guard: float) -> bool:
+    from mira import review_jobs as _jobs  # imported late: it re-exports this module
+
     return bool(
         _jobs._update(
             db,
@@ -40,6 +40,8 @@ def defer_job(job_id: int | None, *, unclaimed_since: float | None = None) -> bo
     handler claimed. ``unclaimed_since``: the claim failed; only a row still
     queued as it was then. False: not written now (ownership lost, or the
     write failed and is retried by :func:`retry_deferrals`)."""
+    from mira import review_jobs as _jobs
+
     if job_id is None:
         return False
     if unclaimed_since is not None:
@@ -64,6 +66,8 @@ def retry_deferrals() -> None:
     write that matches no row (ownership lost since) is dropped."""
     if not _defer_retries:
         return
+    from mira import review_jobs as _jobs
+
     try:
         from mira.platforms.index_handlers import _get_app_db
 

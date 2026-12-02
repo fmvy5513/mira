@@ -296,6 +296,28 @@ async def recover_interrupted_jobs(
                 "Could not close checks of job %s: %s", job.id, review_jobs.error_code(exc)
             )
         check_done[key] = complete
+        if not complete and only_ids is not None:
+            # Record the failed cleanup now, by exact id, before any guarded
+            # write: a redelivery may claim the row first, and its handler
+            # would never learn of this attempt's check.
+            for other in jobs:
+                if (other.owner, other.repo, other.head_sha) != key:
+                    continue
+                recorded = review_jobs.open_check_ids(other)
+                if other.check_run_id:
+                    recorded.add(int(other.check_run_id))
+                try:
+                    for run_id in sorted(recorded):
+                        review_jobs.remember_open_check(
+                            db, other.id, review_jobs.ID_ONLY_CLEANUP, run_id
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not record open check of job %s: %s",
+                        other.id,
+                        review_jobs.error_code(exc),
+                    )
+                    stats["incomplete"] = 1
 
     def pending_checks(job: review_jobs.ReviewJob) -> float:
         key = (job.owner, job.repo, job.head_sha)

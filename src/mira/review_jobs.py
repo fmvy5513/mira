@@ -459,6 +459,7 @@ def requeue(
         now,
         pending,
         check_open_before,
+        check_open_before,
         pending,
         job_id,
     )
@@ -472,7 +473,9 @@ def requeue(
         "UPDATE review_jobs SET status=?, error_code='', "
         "source=CASE WHEN source IN ('retarget','sweep') THEN source ELSE ? END, "
         "updated_at=?, "
-        "check_open_before=CASE WHEN ? THEN ? ELSE check_open_before END, "
+        # An older (larger) cutoff already owed is kept, as close_if_left does.
+        "check_open_before=CASE WHEN ? AND check_open_before<? THEN ? "
+        "ELSE check_open_before END, "
         f"{_KEEP_OPEN_RUN} WHERE {where}",
         params,
     )

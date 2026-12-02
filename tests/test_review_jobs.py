@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import time
 from typing import Any
@@ -1148,6 +1149,102 @@ class TestDeferredCleanupAndVisibility:
         handler.assert_not_awaited()
         assert stats["deferred"] == 1
         assert set(review_jobs.list_deferred(db)) == {jid}
+
+
+class TestDeferredCleanupRaces:
+    def _deferred_with_check(self, db, monkeypatch, cutoff=0.0):
+        jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        db._sqlite_conn.execute(
+            "UPDATE review_jobs SET check_run_id=7, check_open_before=? WHERE id=?",
+            (cutoff, jid),
+        )
+        db._sqlite_conn.commit()
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert review_jobs.defer_job(jid)
+        return jid
+
+    @staticmethod
+    def _provider(fail, starts):
+        class Flaky(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                return list(starts.items()), True
+
+            async def finish_check_run(self, pr_info, run_id, conclusion, **kw):
+                if fail["on"]:
+                    raise RuntimeError("github down")
+                await super().finish_check_run(pr_info, run_id, conclusion, **kw)
+
+        return Flaky(open_pr=_ref(private=False))
+
+    async def test_requeue_keeps_an_older_time_based_cutoff(self, db, app_auth, monkeypatch):
+        jid = self._deferred_with_check(db, monkeypatch, cutoff=500.0)
+        fail = {"on": True}
+        # 5: older, never recorded (the earlier cutoff covers it); 7: recorded;
+        # 9: started after the cutoff, not this job's.
+        provider = self._provider(fail, {5: 100.0, 7: 900.0, 9: 900.0})
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth,
+            "mira",
+            cfg=JobsConfig(),
+            db=db,
+            handler=handler,
+            cutoff=time.time(),
+            only_ids=review_jobs.list_deferred(db),
+        )
+        assert stats["resumed"] == 1
+        job = review_jobs.get_job(db, jid)
+        assert job.check_open_before == 500.0 and 7 in review_jobs.open_check_ids(job)
+        review_jobs.finish_job(db, jid)
+        fail["on"] = False
+        await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
+        assert sorted(f[0] for f in provider.finished) == [5, 7]
+
+    async def test_a_redelivery_claim_keeps_the_failed_cleanup(self, db, app_auth, monkeypatch):
+        jid = self._deferred_with_check(db, monkeypatch)
+        fail = {"on": True}
+        provider = self._provider(fail, {7: 900.0, 9: 900.0})
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_requeue = review_jobs.requeue
+
+        def taken(*a, **k):
+            # A redelivery claims the row before recovery's guarded write.
+            assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+            db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=11 WHERE id=?", (jid,))
+            db._sqlite_conn.commit()
+            return real_requeue(*a, **k)
+
+        monkeypatch.setattr(review_jobs, "requeue", taken)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth,
+            "mira",
+            cfg=JobsConfig(),
+            db=db,
+            handler=handler,
+            cutoff=time.time(),
+            only_ids=review_jobs.list_deferred(db),
+        )
+        handler.assert_not_awaited()
+        job = review_jobs.get_job(db, jid)
+        assert job.status == "running" and job.check_run_id == 11
+        assert job.check_open_before > 0 and 7 in review_jobs.open_check_ids(job)
+        review_jobs.finish_job(db, jid)  # the redelivered review ends
+        fail["on"] = False
+        await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
+        assert 7 in [f[0] for f in provider.finished]
+        assert 9 not in [f[0] for f in provider.finished]
+
+
+def test_the_deferral_module_imports_on_its_own():
+    import subprocess
+    import sys
+
+    code = "import mira.review_job_deferrals, mira.review_jobs as j; assert j.defer_job"
+    env = {**os.environ, "PYTHONPATH": "src"}
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
 class TestDeferredRetry:
