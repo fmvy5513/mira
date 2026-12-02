@@ -106,6 +106,10 @@ _KEEP_OPEN_RUN = (
 )
 
 
+# SQL: true when open_check_runs does not yet hold the id given as a parameter.
+_RUN_ABSENT = "(',' || open_check_runs || ',') NOT LIKE ('%,' || CAST(? AS TEXT) || ',%')"
+
+
 def open_check_ids(job: Any) -> set[int]:
     """The interrupted attempts' check ids still to cancel."""
     raw = str(getattr(job, "open_check_runs", "") or "")
@@ -198,6 +202,11 @@ def _ensure(db: Any) -> None:
     db._review_jobs_ready = True
 
 
+def _pg_sql(sql: str) -> str:
+    """``?`` placeholders to psycopg's ``%s``; a literal ``%`` (LIKE) escaped."""
+    return sql.replace("%", "%%").replace("?", "%s")
+
+
 def _update(db: Any, sql: str, params: tuple[Any, ...]) -> int:
     """Execute an UPDATE (``?`` placeholders) and return the affected row count."""
     _ensure(db)
@@ -207,7 +216,7 @@ def _update(db: Any, sql: str, params: tuple[Any, ...]) -> int:
         db._sqlite_conn.commit()
         return count
     with db._pg_cursor() as cur:
-        cur.execute(sql.replace("?", "%s"), params)
+        cur.execute(_pg_sql(sql), params)
         count = int(cur.rowcount or 0)
     db._pg_commit()
     return count
@@ -222,7 +231,7 @@ def _run(db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False
         db._sqlite_conn.commit()
         return rows
     with db._pg_cursor() as cur:
-        cur.execute(sql.replace("?", "%s"), params)
+        cur.execute(_pg_sql(sql), params)
         rows = list(cur.fetchall()) if fetch else []
     db._pg_commit()
     return rows
@@ -553,13 +562,14 @@ def remember_open_check(db: Any, job_id: int, before: float, run_id: int) -> Non
     live attempt that took the row."""
     if before <= 0:
         return
+    rid = str(int(run_id))
     _run(
         db,
         "UPDATE review_jobs SET "
         "check_open_before=CASE WHEN check_open_before>=? THEN check_open_before ELSE ? END, "
-        "open_check_runs=CASE WHEN ? THEN open_check_runs || ',' || ? "
+        f"open_check_runs=CASE WHEN ? AND {_RUN_ABSENT} THEN open_check_runs || ',' || ? "
         "ELSE open_check_runs END WHERE id=?",
-        (before, before, run_id > 0, str(int(run_id)), job_id),
+        (before, before, run_id > 0, rid, rid, job_id),
     )
 
 
@@ -576,29 +586,6 @@ DEFERRED_CODE = "DEFERRED_POLICY"
 _claim_started: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "review_claim_started", default=None
 )
-
-
-def list_deferred(db: Any) -> dict[int, float]:
-    """Queued jobs a handler put back for want of a readable policy, with
-    the version (updated_at) each was listed at."""
-    rows = _run(
-        db,
-        "SELECT id, updated_at FROM review_jobs WHERE status='queued' AND error_code=?",
-        (DEFERRED_CODE,),
-        fetch=True,
-    )
-    return {int(r[0]): float(r[1]) for r in rows}
-
-
-def is_deferred_as_listed(job: Any, listed: dict[int, float]) -> bool:
-    """Still the deferred row :func:`list_deferred` returned, unchanged."""
-    return (
-        job is not None
-        and job.id in listed
-        and job.status == QUEUED
-        and job.error_code == DEFERRED_CODE
-        and job.updated_at == listed[job.id]
-    )
 
 
 def list_open_checks(db: Any, platform: str = "github") -> list[ReviewJob]:
@@ -819,16 +806,22 @@ def claim_job(db: Any, job_id: int) -> str:
     A ``running`` row claimed before this process started was left by a dead
     process: once the deploy grace has passed, a redelivery takes it over, or
     nothing would ever close it. Its old check is then remembered
-    (``check_open_before``) for startup recovery to cancel.
+    (``check_open_before``) for startup recovery to cancel. A deferred row
+    (:data:`DEFERRED_CODE`) keeps its attempt's check the same way, by id
+    only (:data:`ID_ONLY_CLEANUP`): its cleanup may never have run.
     """
     now = time.time()
     orphan_after = PROCESS_STARTED + TAKEOVER_GRACE_SECONDS
+    deferred = "status='queued' AND error_code=? AND check_run_id>0"
     claimed = _update(
         db,
         "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=?, "
         "check_open_before=CASE WHEN status='running' AND check_open_before<? THEN ? "
+        f"WHEN {deferred} AND check_open_before<? THEN ? "
         "ELSE check_open_before END, "
-        "open_check_runs=CASE WHEN status='running' AND check_run_id>0 "
+        f"open_check_runs=CASE WHEN (status='running' OR ({deferred})) AND check_run_id>0 "
+        "AND (',' || open_check_runs || ',') NOT LIKE "
+        "('%,' || CAST(check_run_id AS TEXT) || ',%') "
         "THEN open_check_runs || ',' || CAST(check_run_id AS TEXT) ELSE open_check_runs END, "
         "check_run_id=0 "
         "WHERE id=? AND (status='queued' OR (status='running' AND started_at<? AND ?>=?))",
@@ -838,6 +831,10 @@ def claim_job(db: Any, job_id: int) -> str:
             now,
             PROCESS_STARTED,
             PROCESS_STARTED,
+            DEFERRED_CODE,
+            ID_ONLY_CLEANUP,
+            ID_ONLY_CLEANUP,
+            DEFERRED_CODE,
             job_id,
             PROCESS_STARTED,
             now,
@@ -991,5 +988,7 @@ def complete_job(
 from mira.review_job_deferrals import (  # noqa: E402, F401
     _defer_retries,
     defer_job,
+    is_deferred_as_listed,
+    list_deferred,
     retry_deferrals,
 )

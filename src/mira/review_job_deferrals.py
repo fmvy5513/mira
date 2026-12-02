@@ -82,3 +82,52 @@ def retry_deferrals() -> None:
             logger.warning("review job defer retry failed: %s", _jobs.error_code(exc))
             continue
         _defer_retries.discard(item)
+
+
+def record_failed_cleanup(db: Any, jobs: list[Any]) -> bool:
+    """Record, by exact id only, the checks a targeted recovery pass could not
+    cancel, before any guarded write a redelivery claim could win. Idempotent:
+    ids already kept are not added again. False if a write failed."""
+    from mira import review_jobs as _jobs
+
+    ok = True
+    for job in jobs:
+        try:
+            if job.check_run_id:
+                _jobs.remember_open_check(db, job.id, _jobs.ID_ONLY_CLEANUP, int(job.check_run_id))
+            elif _jobs.open_check_ids(job):
+                # Ids already kept: make sure a cleanup marker covers them.
+                _jobs.remember_open_check(db, job.id, _jobs.ID_ONLY_CLEANUP, 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not record open check of job %s: %s", job.id, _jobs.error_code(exc)
+            )
+            ok = False
+    return ok
+
+
+def list_deferred(db: Any) -> dict[int, float]:
+    """Queued jobs a handler put back for want of a readable policy, with
+    the version (updated_at) each was listed at."""
+    from mira import review_jobs as _jobs
+
+    rows = _jobs._run(
+        db,
+        "SELECT id, updated_at FROM review_jobs WHERE status='queued' AND error_code=?",
+        (_jobs.DEFERRED_CODE,),
+        fetch=True,
+    )
+    return {int(r[0]): float(r[1]) for r in rows}
+
+
+def is_deferred_as_listed(job: Any, listed: dict[int, float]) -> bool:
+    """Still the deferred row :func:`list_deferred` returned, unchanged."""
+    from mira import review_jobs as _jobs
+
+    return (
+        job is not None
+        and job.id in listed
+        and job.status == _jobs.QUEUED
+        and job.error_code == _jobs.DEFERRED_CODE
+        and job.updated_at == listed[job.id]
+    )

@@ -36,6 +36,7 @@ from mira.platforms.base_branch_policy import (
 from mira.platforms.handlers import PAUSE_LABEL
 from mira.platforms.mentions import author_is_filtered, mention_names
 from mira.providers import create_provider
+from mira.review_job_deferrals import record_failed_cleanup
 
 logger = logging.getLogger(__name__)
 
@@ -233,15 +234,15 @@ async def recover_interrupted_jobs(
     started = cutoff if cutoff is not None else time.time()
     # Targeted: no time-based cleanup (later checks may be a live claim's).
     checks_before = 0.0 if only_ids is not None else min(started, review_jobs.PROCESS_STARTED)
-    if only_ids is None:
-        await _retry_open_checks(app_auth, bot_name, db, stats)
     if only_ids is not None:
-        pass  # the regular passes settle owed closes
+        pass  # targeted: the regular passes retry checks and settle owed closes
     elif defer_resume:
+        await _retry_open_checks(app_auth, bot_name, db, stats)
         # No job is closed during a policy outage, these included.
         if _owed_closes:
             stats["incomplete"] = 1
     else:
+        await _retry_open_checks(app_auth, bot_name, db, stats)
         _settle_owed_closes(db, stats)
     try:
         # Only rows still left: one a live webhook claimed since (a later
@@ -297,37 +298,19 @@ async def recover_interrupted_jobs(
             )
         check_done[key] = complete
         if not complete and only_ids is not None:
-            # Record the failed cleanup now, by exact id, before any guarded
-            # write: a redelivery may claim the row first, and its handler
-            # would never learn of this attempt's check.
-            for other in jobs:
-                if (other.owner, other.repo, other.head_sha) != key:
-                    continue
-                recorded = review_jobs.open_check_ids(other)
-                if other.check_run_id:
-                    recorded.add(int(other.check_run_id))
-                try:
-                    for run_id in sorted(recorded):
-                        review_jobs.remember_open_check(
-                            db, other.id, review_jobs.ID_ONLY_CLEANUP, run_id
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Could not record open check of job %s: %s",
-                        other.id,
-                        review_jobs.error_code(exc),
-                    )
-                    stats["incomplete"] = 1
+            # Record it now, by exact id: a redelivery may claim the row first.
+            same = [j for j in jobs if (j.owner, j.repo, j.head_sha) == key]
+            if not record_failed_cleanup(db, same):
+                stats["incomplete"] = 1
 
     def pending_checks(job: review_jobs.ReviewJob) -> float:
         key = (job.owner, job.repo, job.head_sha)
         if check_done.get(key, False):
             return 0.0
-        if only_ids is not None:
-            # Targeted: a failed cleanup stays recorded, by its exact check
-            # ids only (no time-based cancellation of a live claim's check).
-            return review_jobs.ID_ONLY_CLEANUP if own_runs.get(key) else 0.0
-        return checks_before
+        if only_ids is None:
+            return checks_before
+        # Targeted: kept by exact id only (never a live claim's check by time).
+        return review_jobs.ID_ONLY_CLEANUP if own_runs.get(key) else 0.0
 
     def close(
         job: review_jobs.ReviewJob,
@@ -450,13 +433,9 @@ async def recover_interrupted_jobs(
                 )
                 stats["deferred"] += 1
                 continue
-            if (
-                ref is not None
-                and ref.private is None
-                and (only_ids is not None or job.error_code == review_jobs.DEFERRED_CODE)
-            ):
-                # A deferred job is not rerun on cached visibility, whichever
-                # pass picks it up (the live handler would not either).
+            deferred_row = only_ids is not None or job.error_code == review_jobs.DEFERRED_CODE
+            if deferred_row and ref is not None and ref.private is None:
+                # A deferred job is never rerun on cached visibility (any pass).
                 stats["deferred"] += 1
                 continue
             # The row and the admin's filters as they are now: a webhook may

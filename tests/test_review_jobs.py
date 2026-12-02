@@ -1238,6 +1238,57 @@ class TestDeferredCleanupRaces:
         assert 9 not in [f[0] for f in provider.finished]
 
 
+class TestDeferredClaim:
+    async def test_a_redelivery_before_listing_keeps_the_old_check(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert review_jobs.defer_job(jid)
+        # A redelivery claims the deferred row before any runner tick lists it.
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        assert review_jobs.list_deferred(db) == {}
+        job = review_jobs.get_job(db, jid)
+        assert job.check_run_id == 0 and review_jobs.open_check_ids(job) == {7}
+        assert job.check_open_before == review_jobs.ID_ONLY_CLEANUP
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=11 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        review_jobs.finish_job(db, jid)
+        provider = FakeProvider(runs=(7, 11))
+        provider.start = 900.0
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
+        assert [f[0] for f in provider.finished] == [7]
+
+    def test_an_ordinary_queued_claim_records_no_cleanup(self, db):
+        jid = _job(db)
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        job = review_jobs.get_job(db, jid)
+        assert job.check_open_before == 0 and review_jobs.open_check_ids(job) == set()
+
+    def test_recording_a_failed_cleanup_twice_adds_no_duplicate(self, db):
+        from mira.review_job_deferrals import record_failed_cleanup
+
+        jid = _job(db)
+        db._sqlite_conn.execute(
+            "UPDATE review_jobs SET check_run_id=7, check_open_before=500 WHERE id=?", (jid,)
+        )
+        db._sqlite_conn.commit()
+        job = review_jobs.get_job(db, jid)
+        assert record_failed_cleanup(db, [job])
+        assert record_failed_cleanup(db, [review_jobs.get_job(db, jid)])
+        job = review_jobs.get_job(db, jid)
+        assert job.open_check_runs.count("7") == 1
+        assert job.check_open_before == 500.0  # an older cutoff is never lowered
+
+
+def test_postgres_sql_escapes_a_literal_percent():
+    assert review_jobs._pg_sql("a LIKE '%,' || ? || ',%'") == "a LIKE '%%,' || %s || ',%%'"
+
+
 def test_the_deferral_module_imports_on_its_own():
     import subprocess
     import sys
