@@ -1267,6 +1267,37 @@ class TestReviewRound10:
         assert _status(db, jid) == "abandoned"
         assert stats["abandoned"] == 1
 
+    async def test_a_lost_post_lookup_retirement_keeps_recovery_pending(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        review_jobs._run(
+            db, "UPDATE review_jobs SET status='running', started_at=1 WHERE id=?", (jid,)
+        )
+        provider = FakeProvider(open_pr=_ref(sha="b" * 40))  # the PR moved on
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        reads = {"n": 0}
+
+        def policy(**_):
+            reads["n"] += 1
+            if reads["n"] == 2:  # after the post-lookup row read
+                review_jobs._run(
+                    db, "UPDATE review_jobs SET updated_at=? WHERE id=?", (time.time() + 1, jid)
+                )
+            return MiraConfig()
+
+        monkeypatch.setattr(runner, "load_config", policy)
+        cutoff = time.time()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock(), cutoff=cutoff
+        )
+        assert _status(db, jid) == "running"
+        assert stats.get("incomplete") == 1
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock(), cutoff=cutoff
+        )
+        assert _status(db, jid) == "abandoned"
+
     async def test_a_failed_reviewed_sha_read_defers_a_webhook_job(
         self, db, app_auth, monkeypatch
     ):

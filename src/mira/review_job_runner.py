@@ -392,23 +392,21 @@ async def recover_interrupted_jobs(
                 continue
             # It may have aged past the limit (the limit as it is now) while
             # earlier resumed reviews ran; a finished review still wins.
+            # Retirements are bound to the row this decision read; one that
+            # finds it changed but still unclaimed keeps recovery pending.
             if reviewed:
-                close(current, review_jobs.DONE)
+                retire(current, review_jobs.DONE)
                 continue
             if not policy.jobs.resume_on_startup:
-                close(current, review_jobs.ABANDONED, "RESUME_OFF")
+                retire(current, review_jobs.ABANDONED, "RESUME_OFF")
                 continue
             if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
-                close(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
+                retire(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
                 continue
-            outcome = _resume_outcome(current, ref, db, policy, names, bot_name)
-            # Writes are bound to the row this decision read.
+            outcome = _resume_outcome(current, ref, policy, names, bot_name)
             seen = current.updated_at
-            if outcome == review_jobs.DONE:
-                close(current, review_jobs.DONE)
-                continue
             if outcome or ref is None:
-                close(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
+                retire(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
                 continue
             if pending_checks(current):
                 # Resuming closes the row through the handler, which knows
@@ -529,14 +527,12 @@ def _already_reviewed(job: review_jobs.ReviewJob, db: Any) -> bool:
 def _resume_outcome(
     job: review_jobs.ReviewJob,
     ref: OpenPRRef | None,
-    db: Any,
     cfg: MiraConfig,
     names: list[str],
     bot_name: str,
 ) -> str | None:
-    """``None`` to resume the job, ``DONE``, or a ``NOT_RESUMED_*`` code."""
-    if _already_reviewed(job, db):
-        return review_jobs.DONE
+    """``None`` to resume the job, or a ``NOT_RESUMED_*`` code. Whether the
+    head was already reviewed is the caller's (guarded) read."""
     if ref is None or ref.head_sha != job.head_sha:
         return "NOT_RESUMED_PR_CHANGED"
     # The policy may have changed since the job was accepted (pause label,
