@@ -7,13 +7,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from mira.config import MiraConfig
 from mira.exceptions import ProviderError
 from mira.models import PRInfo
 from mira.platforms.gitlab import webhook as gw
 from mira.platforms.gitlab.auth import GitLabTokenAuth
 
 HEAD = "a" * 40
+NEW = "b" * 40
 URL = "https://gitlab.com/g/p/-/merge_requests/7"
+RR = "mira.platforms.gitlab.review_retry"
 
 
 @pytest.fixture
@@ -23,7 +26,7 @@ def auth():  # noqa: ANN201
     return a
 
 
-def _payload() -> dict:
+def _payload(actor: str = "alice") -> dict:
     return {
         "object_kind": "merge_request",
         "object_attributes": {
@@ -35,15 +38,15 @@ def _payload() -> dict:
             "last_commit": {"id": HEAD},
         },
         "project": {"path_with_namespace": "g/p", "web_url": "https://gitlab.com/g/p"},
-        "user": {"username": "alice"},
+        "user": {"username": actor},
     }
 
 
-def _info(state: str = "open", head: str = HEAD, description: str = "") -> PRInfo:
+def _info(state="open", head=HEAD, description="", base="main") -> PRInfo:  # noqa: ANN001
     return PRInfo(
         title="t",
         description=description,
-        base_branch="main",
+        base_branch=base,
         head_branch="f",
         url=URL,
         number=7,
@@ -55,23 +58,41 @@ def _info(state: str = "open", head: str = HEAD, description: str = "") -> PRInf
     )
 
 
-def _provider(info: PRInfo | None = None) -> MagicMock:
+def _provider(info: PRInfo | None = None, labels: list[str] | None = None) -> MagicMock:
     provider = MagicMock()
     provider.get_pr_info = AsyncMock(return_value=info or _info())
+    provider.get_pr_labels = AsyncMock(return_value=labels or [])
     provider.post_comment = AsyncMock()
     return provider
 
 
-async def _run(auth, provider, review) -> AsyncMock:  # noqa: ANN001
+def _cfg(sync: bool = True, allowed=None, blocked=None) -> MiraConfig:  # noqa: ANN001
+    cfg = MiraConfig()
+    cfg.review.review_on_synchronize = sync
+    cfg.filter.allowed_authors = list(allowed or [])
+    cfg.filter.blocked_authors = list(blocked or [])
+    return cfg
+
+
+async def _run(auth, provider, review, cfg=None, policy=None, actor="alice") -> AsyncMock:  # noqa: ANN001
     sleep = AsyncMock()
+    load = MagicMock(return_value=cfg or _cfg())
+    strict = policy if policy is not None else MagicMock(return_value=None)
     with (
         patch("mira.platforms.index_handlers._get_app_db"),
         patch("mira.platforms.gitlab.webhook.create_provider", return_value=provider),
         patch("mira.platforms.handlers.run_pr_review", new=review),
         patch("mira.core.review_retry.asyncio.sleep", new=sleep),
+        patch(f"{RR}.load_config", new=load),
+        patch(f"{RR}.repo_policy_json_strict", new=strict),
     ):
-        await gw.handle_merge_request(_payload(), auth, "mira-bot")
+        await gw.handle_merge_request(_payload(actor), auth, "mira-bot")
     return sleep
+
+
+def _note(provider: MagicMock) -> str:
+    provider.post_comment.assert_awaited_once()
+    return provider.post_comment.await_args.args[1]
 
 
 @pytest.mark.asyncio
@@ -81,22 +102,22 @@ async def test_connect_timeout_is_retried_then_succeeds(auth):
     sleep = await _run(auth, provider, review)
     assert review.await_count == 2
     sleep.assert_awaited_once()
-    # The retry is a normal re-run: no visibility replayed, attempt numbered.
-    second = review.await_args_list[1]
+    first, second = review.await_args_list
+    assert first.args[5] is True
     assert second.args[5] is None
     assert second.kwargs["retry"].number == 2
+    # Every attempt is bound to the head that passed the dispatcher.
+    assert {c.kwargs["expected_head_sha"] for c in review.await_args_list} == {HEAD}
     provider.post_comment.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_final_failure_posts_a_safe_note(auth):
     provider = _provider()
-    secret = "Failed to fetch MR info: PRIVATE-TOKEN leaked body"
-    review = AsyncMock(side_effect=ProviderError(secret))
+    review = AsyncMock(side_effect=ProviderError("Failed to fetch MR info: PRIVATE-TOKEN body"))
     await _run(auth, provider, review)
     assert review.await_count == 3
-    provider.post_comment.assert_awaited_once()
-    body = provider.post_comment.await_args.args[1]
+    body = _note(provider)
     assert "could not complete the automatic review" in body
     assert "`@mira-bot review`" in body
     assert "PRIVATE-TOKEN" not in body
@@ -109,49 +130,134 @@ async def test_permanent_failure_is_not_retried(auth):
     review = AsyncMock(side_effect=ProviderError("GitLab GET x → 404: nope"))
     await _run(auth, provider, review)
     assert review.await_count == 1
-    provider.post_comment.assert_awaited_once()
+    _note(provider)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["merged", "closed"])
-async def test_retry_dropped_when_mr_closed(auth, state):
-    provider = _provider(_info(state=state))
+@pytest.mark.parametrize(
+    "provider",
+    [
+        _provider(_info(state="merged")),
+        _provider(_info(state="closed")),
+        _provider(_info(description="@mira-bot ignore")),
+        _provider(labels=["mira-paused"]),
+        _provider(_info(base="release")),
+    ],
+    ids=["merged", "closed", "ignore", "paused", "branch-moved"],
+)
+async def test_confirmed_ineligibility_drops_retry_silently(auth, provider):
     review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
-    await _run(auth, provider, review)
+    policy = MagicMock(return_value='{"branches": ["main"]}')
+    with patch(f"{RR}.base_branch_is_filtered", side_effect=lambda r, b, c, p: b != "main"):
+        await _run(auth, provider, review, policy=policy)
     assert review.await_count == 1
     provider.post_comment.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_retry_dropped_when_ignore_added(auth):
-    provider = _provider(_info(description="@mira-bot ignore"))
+async def test_target_branch_change_is_reported(auth):
+    provider = _provider(_info(base="develop"))
     review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
     await _run(auth, provider, review)
     assert review.await_count == 1
+    assert "target branch changed" in _note(provider)
 
 
 @pytest.mark.asyncio
-async def test_retry_dropped_when_mr_unreadable(auth):
+@pytest.mark.parametrize("where", ["info", "labels", "policy"])
+async def test_unreadable_eligibility_is_reported_not_dropped(auth, where):
     provider = _provider()
-    provider.get_pr_info = AsyncMock(side_effect=ProviderError("Failed to fetch MR info: "))
+    policy = None
+    if where == "info":
+        provider.get_pr_info = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    elif where == "labels":
+        provider.get_pr_labels = AsyncMock(side_effect=ProviderError("Failed to fetch MR labels"))
+    else:
+        policy = MagicMock(side_effect=ValueError("malformed base_branch_policy"))
     review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
-    await _run(auth, provider, review)
+    await _run(auth, provider, review, policy=policy)
+    assert review.await_count == 1
+    _note(provider)
+
+
+@pytest.mark.asyncio
+async def test_unreadable_dashboard_is_reported(auth):
+    provider = _provider()
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    sleep = AsyncMock()
+    calls = {"n": 0}
+
+    def load(**kw):  # noqa: ANN003, ANN202
+        calls["n"] += 1
+        if kw.get("require_dashboard"):
+            raise RuntimeError("dashboard settings could not be read")
+        return _cfg()
+
+    with (
+        patch("mira.platforms.index_handlers._get_app_db"),
+        patch("mira.platforms.gitlab.webhook.create_provider", return_value=provider),
+        patch("mira.platforms.handlers.run_pr_review", new=review),
+        patch("mira.core.review_retry.asyncio.sleep", new=sleep),
+        patch(f"{RR}.load_config", new=load),
+    ):
+        await gw.handle_merge_request(_payload(), auth, "mira-bot")
+    assert review.await_count == 1
+    _note(provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cfg", "actor"),
+    [
+        (_cfg(blocked=["alice"]), "alice"),
+        (_cfg(allowed=["bob"]), "alice"),
+        (_cfg(allowed=["bob"]), ""),
+    ],
+    ids=["blocked", "not-allowed", "unknown-actor"],
+)
+async def test_sender_rechecked_against_author_filters(auth, cfg, actor):
+    provider = _provider()
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    await _run(auth, provider, review, cfg=cfg, actor=actor)
     assert review.await_count == 1
     provider.post_comment.assert_not_called()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("sync", "expected"), [(True, 1), (False, 2)])
-async def test_moved_head_drops_retry_only_when_pushes_are_reviewed(auth, sync, expected):
-    from mira.config import MiraConfig
-
-    cfg = MiraConfig()
-    cfg.review.review_on_synchronize = sync
-    provider = _provider(_info(head="b" * 40))
+async def test_moved_head_with_push_reviews_starts_a_fresh_full_review(auth):
+    provider = _provider(_info(head=NEW))
     review = AsyncMock(side_effect=[httpx.ConnectTimeout(""), None])
-    with patch("mira.platforms.gitlab.webhook.load_config", return_value=cfg):
-        await _run(auth, provider, review)
-    assert review.await_count == expected
+    await _run(auth, provider, review, cfg=_cfg(sync=True))
+    assert review.await_count == 2
+    second = review.await_args_list[1].kwargs
+    # A new loop: attempt 1, no resume paths from the old head's diff.
+    assert second["expected_head_sha"] == NEW
+    assert second["retry"].number == 1
+    assert second["retry"].resume_paths is None
+    assert second["retry"].state.carried_failures == []
+    assert review.await_args_list[1].args[5] is None
+    provider.post_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_moved_head_restarts_are_bounded(auth):
+    heads = iter(["c" * 40, "d" * 40, "e" * 40, "f" * 40])
+    provider = _provider()
+    provider.get_pr_info = AsyncMock(side_effect=lambda _u: _info(head=next(heads)))
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    await _run(auth, provider, review, cfg=_cfg(sync=True))
+    assert review.await_count == 3
+    assert "new commits" in _note(provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cfg", [_cfg(sync=False), _cfg(sync=True, blocked=["mallory"])])
+async def test_moved_head_is_reported_when_the_push_is_not_ours(auth, cfg):
+    provider = _provider(_info(head=NEW))
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    await _run(auth, provider, review, cfg=cfg)
+    assert review.await_count == 1
+    assert "new commits" in _note(provider)
 
 
 @pytest.mark.asyncio
@@ -177,3 +283,14 @@ async def test_provider_maps_mr_state(raw, expected):
     with patch.object(provider, "_request", new=AsyncMock(return_value=resp)):
         info = await provider.get_pr_info(URL)
     assert info.pr_state == expected
+
+
+@pytest.mark.asyncio
+async def test_provider_reads_label_names():
+    from mira.providers.gitlab import GitLabProvider
+
+    provider = GitLabProvider("tok")
+    resp = MagicMock()
+    resp.json.return_value = {"labels": ["mira-paused", {"name": "x"}, {"title": "y"}]}
+    with patch.object(provider, "_request", new=AsyncMock(return_value=resp)):
+        assert await provider.get_pr_labels(URL) == ["mira-paused", "x", "y"]

@@ -16,18 +16,14 @@ from typing import Any
 import httpx
 
 from mira.config import load_config
-from mira.core.review_retry import (
-    RetryAttempt,
-    RetryPolicy,
-    run_with_retry,
-    safe_failure_reason,
-)
+from mira.core.review_retry import safe_failure_reason
 from mira.models import PRInfo
 from mira.platforms import profiles
 from mira.platforms.auth import PlatformAuth
 from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.fetch import _next_link, make_fetcher
+from mira.platforms.gitlab.review_retry import RetryAbandoned, run_gitlab_mr_review
 from mira.platforms.mentions import (
     author_is_filtered,
     has_mention,
@@ -95,7 +91,7 @@ def _split_project_path(path_with_namespace: str) -> tuple[str, str]:
 
 async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_name: str) -> None:
     """Review a merge request (open / reopen / new commits)."""
-    from mira.platforms.handlers import PAUSE_LABEL, run_pr_review
+    from mira.platforms.handlers import PAUSE_LABEL
     from mira.platforms.index_handlers import _get_app_db
 
     attrs = payload.get("object_attributes", {})
@@ -128,60 +124,21 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
         logger.exception("Error handling GitLab merge_request event for %s/%s!%s", owner, repo, iid)
         return
 
-    head_sha = str((attrs.get("last_commit") or {}).get("id") or "")
-
-    async def _attempt(retry: RetryAttempt) -> Any:
-        return await run_pr_review(
-            provider,
-            owner,
-            repo,
-            iid,
-            mr_url,
-            # A retry does not replay the original event's visibility.
-            is_private if retry.number == 1 else None,
-            bot_name,
-            platform="gitlab",
-            pr_title=attrs.get("title", "") or "",
-            retry=retry,
-        )
-
-    async def _still_current() -> bool:
-        # A closed/merged MR needs no review and a newer push triggers its own
-        # review. When the MR cannot be re-read, nothing is known: do not retry.
-        try:
-            info = await provider.get_pr_info(mr_url)
-        except Exception as exc:
-            logger.warning("Could not re-check %s before retry: %s", mr_url, type(exc).__name__)
-            return False
-        if info.pr_state in {"closed", "merged"}:
-            return False
-        try:
-            cfg = load_config()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Policy unreadable before retrying %s: %s", mr_url, type(exc).__name__)
-            return False
-        # A newer push gets its own review only when pushes are reviewed;
-        # otherwise the retry reviews the newer head instead of nothing.
-        moved = bool(head_sha and info.head_sha and info.head_sha != head_sha)
-        if moved and cfg.review.review_on_synchronize:
-            return False
-        body = info.description or ""
-        if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names):
-            return False
-        try:
-            return not base_branch_is_filtered_for_repo(
-                owner, repo, info.base_branch, cfg, platform="gitlab"
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Policy unreadable before retrying %s: %s", mr_url, type(exc).__name__)
-            return False
-
     try:
-        await run_with_retry(
-            _attempt,
-            policy=RetryPolicy.from_config(load_config().review),
-            still_current=_still_current,
-            label=mr_url,
+        await run_gitlab_mr_review(
+            provider,
+            owner=owner,
+            repo=repo,
+            iid=iid,
+            mr_url=mr_url,
+            is_private=is_private,
+            bot_name=bot_name,
+            names=names,
+            title=attrs.get("title", "") or "",
+            head_sha=str((attrs.get("last_commit") or {}).get("id") or ""),
+            target_branch=attrs.get("target_branch", "") or "",
+            # The actor the dispatcher checked against the author filters.
+            actor=payload.get("user", {}).get("username", "") or payload.get("user_username", ""),
         )
     except Exception as exc:
         logger.exception("Error handling GitLab merge_request event for %s/%s!%s", owner, repo, iid)
@@ -203,8 +160,9 @@ async def _post_review_failed(
     wording only (``safe_failure_reason``), never the exception text.
     """
     mention = f"@{names[0]}" if names else "@mira"
+    reason = exc.safe_reason if isinstance(exc, RetryAbandoned) else safe_failure_reason(exc)
     body = (
-        f"> Mira could not complete the automatic review. {safe_failure_reason(exc)} "
+        f"> Mira could not complete the automatic review. {reason} "
         f"Comment `{mention} review` to retry."
     )
     pr_info = PRInfo(

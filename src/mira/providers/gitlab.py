@@ -144,6 +144,22 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
     # ── PR (MR) read ────────────────────────────────────────────────
 
+    async def get_pr_labels(self, pr_url: str) -> list[str]:
+        """The MR's current label names. Raises when they cannot be read."""
+        owner, repo, iid = parse_mr_url(pr_url)
+        pid = quote(f"{owner}/{repo}", safe="")
+        try:
+            resp = await self._request("GET", f"{self._api}/projects/{pid}/merge_requests/{iid}")
+            labels = resp.json().get("labels") or []
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to fetch MR labels: {e}") from e
+        return [
+            str(lbl.get("name") or lbl.get("title") or "") if isinstance(lbl, dict) else str(lbl)
+            for lbl in labels
+        ]
+
     async def get_pr_info(self, pr_url: str) -> PRInfo:
         owner, repo, iid = parse_mr_url(pr_url)
         pid = quote(f"{owner}/{repo}", safe="")
