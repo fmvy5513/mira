@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     finished_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0,
-    check_run_id BIGINT NOT NULL DEFAULT 0
+    check_run_id BIGINT NOT NULL DEFAULT 0,
+    open_check_runs TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_review_jobs_pr ON review_jobs (platform, owner, repo, pr_number);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
@@ -65,6 +66,10 @@ _ADD_CHECK_OPEN = (
 # cancels it whenever it was created, so a check the outgoing worker opened
 # during a deploy's grace period is not left in progress.
 _ADD_CHECK_RUN = "ALTER TABLE review_jobs ADD COLUMN check_run_id BIGINT NOT NULL DEFAULT 0"
+# Comma-separated ids of interrupted attempts' checks not yet cancelled. Kept
+# apart from check_run_id, which a resumed attempt overwrites; cleared only
+# once a cleanup completes.
+_ADD_OPEN_RUNS = "ALTER TABLE review_jobs ADD COLUMN open_check_runs TEXT NOT NULL DEFAULT ''"
 # Moves an earlier build's 0/1 marker into the cutoff column, once: the old
 # marker is cleared so a later cleanup is not undone on the next startup.
 _COPY_OLD_CHECK_OPEN = (
@@ -87,8 +92,22 @@ class JobPersistError(Exception):
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, "
     "source, status, attempts, error_code, created_at, started_at, finished_at, sender, "
-    "updated_at, check_open_before, check_run_id"
+    "updated_at, check_open_before, check_run_id, open_check_runs"
 )
+
+
+# SQL: append the row's current check_run_id to open_check_runs when the
+# parameter is true (an interrupted attempt whose check is not cancelled yet).
+_KEEP_OPEN_RUN = (
+    "open_check_runs=CASE WHEN ? AND check_run_id>0 "
+    "THEN open_check_runs || ',' || CAST(check_run_id AS TEXT) ELSE open_check_runs END"
+)
+
+
+def open_check_ids(job: Any) -> set[int]:
+    """The interrupted attempts' check ids still to cancel."""
+    raw = str(getattr(job, "open_check_runs", "") or "")
+    return {int(p) for p in raw.split(",") if p.strip().isdigit()}
 
 
 def error_code(exc: BaseException | None) -> str:
@@ -121,6 +140,7 @@ class ReviewJob:
         "updated_at",
         "check_open_before",
         "check_run_id",
+        "open_check_runs",
     )
 
     def __init__(self, row: Any) -> None:
@@ -151,6 +171,8 @@ def _ensure(db: Any) -> None:
             db._sqlite_conn.execute(_ADD_CHECK_OPEN)
         if "check_run_id" not in cols:
             db._sqlite_conn.execute(_ADD_CHECK_RUN)
+        if "open_check_runs" not in cols:
+            db._sqlite_conn.execute(_ADD_OPEN_RUNS)
         if "check_open" in cols:
             db._sqlite_conn.execute(_COPY_OLD_CHECK_OPEN)
         db._sqlite_conn.commit()
@@ -162,6 +184,7 @@ def _ensure(db: Any) -> None:
             cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_RUN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
+            cur.execute(_ADD_OPEN_RUNS.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             # The table the unqualified name resolves to, not any schema's.
             cur.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
@@ -459,6 +482,7 @@ def close_if_left(
         now,
         check_open_before,
         check_open_before,
+        check_open_before > 0,
         job_id,
         left_before,
         PROCESS_STARTED,
@@ -471,16 +495,30 @@ def close_if_left(
         _update(
             db,
             "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=?, "
-            "check_open_before=CASE WHEN check_open_before>? THEN check_open_before ELSE ? END "
-            f"WHERE {where}",
+            "check_open_before=CASE WHEN check_open_before>? THEN check_open_before ELSE ? END, "
+            f"{_KEEP_OPEN_RUN} WHERE {where}",
             params,
         )
     )
 
 
 def mark_check_open(db: Any, job_id: int, before: float) -> None:
-    """Remember (``before`` > 0) or forget (0) checks still to cancel."""
-    _run(db, "UPDATE review_jobs SET check_open_before=? WHERE id=?", (before, job_id))
+    """Remember (``before`` > 0) or forget (0) checks still to cancel.
+
+    Remembering also keeps the current attempt's check id (a resumed attempt
+    will overwrite check_run_id); forgetting clears the kept ids."""
+    if before > 0:
+        _run(
+            db,
+            f"UPDATE review_jobs SET check_open_before=?, {_KEEP_OPEN_RUN} WHERE id=?",
+            (before, True, job_id),
+        )
+    else:
+        _run(
+            db,
+            "UPDATE review_jobs SET check_open_before=0, open_check_runs='' WHERE id=?",
+            (job_id,),
+        )
 
 
 def list_open_checks(db: Any, platform: str = "github") -> list[ReviewJob]:
@@ -659,11 +697,9 @@ CLOSED = "closed"  # superseded or finished before this handler started
 # then closed only if still queued as it was before the claim attempt.
 UNCLAIMED = "unclaimed"
 
-# Job id -> when its failed claim was tried (rows nothing claimed since).
-_claim_failed_at: dict[int, float] = {}
-# Job id -> (claim attempt time, status, code): closes of unclaimed rows that
-# failed too; retried by :func:`retry_unclaimed_closes`.
-_unclaimed_closes: dict[int, tuple[float, str, str]] = {}
+# (job id, that delivery's claim attempt time) -> (status, code): closes of
+# unclaimed rows that failed too; retried by :func:`retry_unclaimed_closes`.
+_unclaimed_closes: dict[tuple[int, float], tuple[str, str]] = {}
 
 # The job the running review attempt owns (set by its handler), so the check
 # run it starts can be recorded on the row (:func:`note_check_run`).
@@ -711,7 +747,10 @@ def claim_job(db: Any, job_id: int) -> str:
         db,
         "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=?, "
         "check_open_before=CASE WHEN status='running' AND check_open_before<? THEN ? "
-        "ELSE check_open_before END "
+        "ELSE check_open_before END, "
+        "open_check_runs=CASE WHEN status='running' AND check_run_id>0 "
+        "THEN open_check_runs || ',' || CAST(check_run_id AS TEXT) ELSE open_check_runs END, "
+        "check_run_id=0 "
         "WHERE id=? AND (status='queued' OR (status='running' AND started_at<? AND ?>=?))",
         (
             RUNNING,
@@ -741,17 +780,16 @@ def start_from_payload(
     """
     if job_id is None:
         return begin_from_payload(payload, full_diff=full_diff), CLAIMED
-    tried_at = time.time()
     try:
         from mira.platforms.index_handlers import _get_app_db
 
         return job_id, claim_job(_get_app_db(), job_id)
     except Exception as exc:  # noqa: BLE001
         # Ownership unknown: review, but close the row only if nobody has
-        # touched it since (complete_job(unclaimed=True)): left queued, it is
-        # newer than any recovery cutoff and the sweep takes it for active.
+        # touched it since this delivery's claim attempt (complete_job's
+        # ``unclaimed_since``): left queued, it is newer than any recovery
+        # cutoff and the sweep takes it for active.
         logger.warning("review job claim failed: %s", error_code(exc))
-        _claim_failed_at[job_id] = tried_at
         return job_id, UNCLAIMED
 
 
@@ -809,13 +847,13 @@ def retry_unclaimed_closes() -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("review job close retry failed: %s", error_code(exc))
         return
-    for job_id, (tried_at, status, code) in list(_unclaimed_closes.items()):
+    for (job_id, tried_at), (status, code) in list(_unclaimed_closes.items()):
         try:
             _close_unclaimed(db, job_id, tried_at, status, code)
         except Exception as exc:  # noqa: BLE001
             logger.warning("review job close retry failed: %s", error_code(exc))
             continue
-        _unclaimed_closes.pop(job_id, None)
+        _unclaimed_closes.pop((job_id, tried_at), None)
 
 
 def complete_job(
@@ -823,21 +861,20 @@ def complete_job(
     exc: BaseException | None = None,
     *,
     not_run: str = "",
-    unclaimed: bool = False,
+    unclaimed_since: float | None = None,
 ) -> None:
     """Close the job opened by :func:`begin_from_payload`.
 
     ``not_run`` (a code from :func:`not_run_code`) closes it ``superseded``
     instead of ``done``: the head was not reviewed, so the sweep may retry it.
-    ``unclaimed``: the claim failed (``UNCLAIMED``); the row is closed only
-    if still queued as it was then, and the close is retried if it fails.
+    ``unclaimed_since``: this delivery's claim failed (``UNCLAIMED``) when
+    tried at that time; the row is closed only if still queued as it was
+    then, and the close is retried if it fails.
     """
     if job_id is None:
         return
-    if unclaimed:
-        tried_at = _claim_failed_at.pop(job_id, None)
-        if tried_at is None:
-            return
+    if unclaimed_since is not None:
+        tried_at = unclaimed_since
         if not_run and exc is None:
             status, code = SUPERSEDED, not_run
         else:
@@ -848,7 +885,7 @@ def complete_job(
             _close_unclaimed(_get_app_db(), job_id, tried_at, status, code)
         except Exception as err:  # noqa: BLE001
             logger.warning("review job complete failed: %s", error_code(err))
-            _unclaimed_closes[job_id] = (tried_at, status, code)
+            _unclaimed_closes[(job_id, tried_at)] = (status, code)
         return
     try:
         from mira.platforms.index_handlers import _get_app_db

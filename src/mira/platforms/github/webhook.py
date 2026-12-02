@@ -676,6 +676,9 @@ async def handle_pull_request(
     pr_url = ""
     repo_full = ""
     # Durable job row (best-effort); a retarget is resumed as a full review.
+    # This delivery's claim attempt time: an unclaimed row is closed only if
+    # nothing touched it since (another delivery reusing it owns it then).
+    claim_tried = time.time()
     job_id, claim = review_jobs.start_from_payload(payload, job_id=job_id, full_diff=full_diff)
     if claim == review_jobs.CLOSED:
         # A newer head superseded it (or it finished) before this task started.
@@ -803,7 +806,7 @@ async def handle_pull_request(
         # still due: wait for the slot instead of closing the job unreviewed.
         waited = 0.0
         while (
-            owned
+            (owned or unclaimed)
             and result is None
             and review_tracker.is_reviewing(repo_full, number)
             and waited < _SLOT_WAIT_SECONDS
@@ -831,11 +834,15 @@ async def handle_pull_request(
         # not a finished review of this head.
         if owned or unclaimed:
             review_jobs.complete_job(
-                job_id, not_run=review_jobs.not_run_code(result), unclaimed=unclaimed
+                job_id,
+                not_run=review_jobs.not_run_code(result),
+                unclaimed_since=claim_tried if unclaimed else None,
             )
     except Exception as exc:
         if owned or unclaimed:
-            review_jobs.complete_job(job_id, exc, unclaimed=unclaimed)
+            review_jobs.complete_job(
+                job_id, exc, unclaimed_since=claim_tried if unclaimed else None
+            )
         logger.exception("Error handling pull_request event")
         if pr_url:
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event

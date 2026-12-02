@@ -105,10 +105,15 @@ async def close_stale_check_runs(provider: Any, job: review_jobs.ReviewJob, bot_
 
 
 async def _close_checks(
-    provider: Any, job: review_jobs.ReviewJob, bot_name: str, started_before: float
+    provider: Any,
+    job: review_jobs.ReviewJob,
+    bot_name: str,
+    started_before: float,
+    own: frozenset[int] = frozenset(),
 ) -> tuple[int, bool]:
     """Cancel the job's checks started before ``started_before`` (a later one
-    belongs to a live review of the same head).
+    belongs to a live review of the same head), and the runs in ``own``
+    (interrupted attempts' recorded checks) whenever they started.
 
     ``(closed, complete)``: ``complete`` is False when a check could not be
     listed or closed, so it may still be in progress."""
@@ -117,14 +122,13 @@ async def _close_checks(
         # is stale; one from its own second may be a live review's, so it is
         # left alone and the cleanup stays open for a later startup.
         runs, whole = await provider.list_check_run_starts(job.owner, job.repo, job.head_sha)
-        # The run the interrupted attempt recorded is its own, whenever it
+        # A run an interrupted attempt recorded is its own, whenever it
         # started (the outgoing worker may open it during a deploy's grace).
-        own = getattr(job, "check_run_id", 0) or 0
-        run_ids = [rid for rid, start in runs if rid == own or start + 1 <= started_before]
+        run_ids = [rid for rid, start in runs if rid in own or start + 1 <= started_before]
         # A run whose start GitHub does not give is not cancelled, but not
         # forgotten either: it may be the dead process's.
         ambiguous = any(
-            rid != own and (start <= started_before < start + 1 or start == float("inf"))
+            rid not in own and (start <= started_before < start + 1 or start == float("inf"))
             for rid, start in runs
         )
     except Exception as exc:  # noqa: BLE001 - best effort
@@ -228,7 +232,13 @@ async def recover_interrupted_jobs(
     else:
         _settle_owed_closes(db, stats)
     try:
-        jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
+        # Only rows still left: one a live webhook claimed since (a later
+        # pass with the same cutoff) is its handler's, check included.
+        jobs = [
+            j
+            for j in review_jobs.list_active(db)
+            if j.created_at <= started and review_jobs.is_left(j, started)
+        ]
         wait = review_jobs.PROCESS_STARTED + review_jobs.TAKEOVER_GRACE_SECONDS - time.time()
         if wait > 0 and any(j.status == review_jobs.RUNNING for j in jobs):
             # During a deploy the previous container may still be finishing
@@ -247,6 +257,13 @@ async def recover_interrupted_jobs(
     # Close every interrupted job's lingering checks first.
     providers: dict[int, Any] = {}
     check_done: dict[tuple[str, str, str], bool] = {}
+    # Every left row's recorded checks, per commit (PRs may share a head).
+    own_runs: dict[tuple[str, str, str], set[int]] = {}
+    for job in jobs:
+        ids = own_runs.setdefault((job.owner, job.repo, job.head_sha), set())
+        ids |= review_jobs.open_check_ids(job)
+        if job.check_run_id:
+            ids.add(int(job.check_run_id))
     for job in jobs:
         key = (job.owner, job.repo, job.head_sha)
         if key in check_done:
@@ -254,7 +271,7 @@ async def recover_interrupted_jobs(
         try:
             providers[job.id] = _provider(app_auth, job.installation_id)
             closed, complete = await _close_checks(
-                providers[job.id], job, bot_name, checks_before
+                providers[job.id], job, bot_name, checks_before, frozenset(own_runs[key])
             )
             stats["checks_closed"] += closed
         except Exception as exc:  # noqa: BLE001
@@ -541,7 +558,11 @@ async def _retry_open_checks(
             if time.time() - cutoff > _AMBIGUOUS_CHECK_SECONDS:
                 cutoff += 1
             closed, complete = await _close_checks(
-                _provider(app_auth, job.installation_id), job, bot_name, cutoff
+                _provider(app_auth, job.installation_id),
+                job,
+                bot_name,
+                cutoff,
+                frozenset(review_jobs.open_check_ids(job)),
             )
             stats["checks_closed"] += closed
             if complete:

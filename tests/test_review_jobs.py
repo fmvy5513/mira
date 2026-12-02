@@ -927,6 +927,110 @@ class TestReviewRound3:
         assert review_jobs.get_job(db, jid).check_open_before == 0
 
 
+class TestRecordedChecks:
+    async def test_a_deferred_pass_leaves_a_row_a_webhook_claimed_since(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        cutoff = time.time()
+        time.sleep(0.01)
+        # A live webhook claims the row after the cutoff and starts a check.
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=9 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        later = time.time()
+
+        class Live(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                return [(9, later)], True
+
+        provider = Live(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler, cutoff=cutoff
+        )
+        assert provider.finished == []
+        handler.assert_not_awaited()
+        assert _status(db, jid) == "running"
+
+    async def test_every_left_rows_check_is_cancelled_when_prs_share_a_head(
+        self, db, app_auth, monkeypatch
+    ):
+        a = _job(db, number=1)
+        b = _job(db, number=2)
+        for jid, run in ((a, 7), (b, 8)):
+            review_jobs.mark_running(db, jid)
+            db._sqlite_conn.execute(
+                "UPDATE review_jobs SET check_run_id=? WHERE id=?", (run, jid)
+            )
+        db._sqlite_conn.commit()
+        later = review_jobs.PROCESS_STARTED + 2
+
+        class Shared(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                return [(7, later), (8, later), (9, later)], True
+
+        provider = Shared(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert sorted(f[0] for f in provider.finished) == [7, 8]
+
+    async def test_an_uncancelled_check_survives_the_resumed_attempt(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        later = review_jobs.PROCESS_STARTED + 2
+        fail = {"on": True}
+
+        class Flaky(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                return [(7, later)], True
+
+            async def finish_check_run(self, pr_info, run_id, conclusion, **kw):
+                if fail["on"]:
+                    raise RuntimeError("github down")
+                await super().finish_check_run(pr_info, run_id, conclusion, **kw)
+
+        provider = Flaky(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+
+        async def resumed(*_a, job_id=None, **_k):
+            # The resumed attempt claims the row and records its own check.
+            assert review_jobs.claim_job(db, job_id) == review_jobs.CLAIMED
+            db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=8 WHERE id=?", (job_id,))
+            db._sqlite_conn.commit()
+            review_jobs.finish_job(db, job_id)
+
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=resumed
+        )
+        job = review_jobs.get_job(db, jid)
+        assert job.status == "done" and job.check_run_id == 8
+        assert review_jobs.open_check_ids(job) == {7}
+        fail["on"] = False
+        await runner._retry_open_checks(app_auth, "mira", db, {"checks_closed": 0})
+        assert [f[0] for f in provider.finished] == [7]
+        job = review_jobs.get_job(db, jid)
+        assert job.check_open_before == 0 and review_jobs.open_check_ids(job) == set()
+
+    def test_a_takeover_keeps_the_dead_attempts_check(self, db, monkeypatch):
+        jid = _job(db)
+        db._sqlite_conn.execute(
+            "UPDATE review_jobs SET status='running', started_at=1, check_run_id=7 WHERE id=?",
+            (jid,),
+        )
+        db._sqlite_conn.commit()
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        job = review_jobs.get_job(db, jid)
+        assert job.check_run_id == 0 and review_jobs.open_check_ids(job) == {7}
+
+
 class TestUnclaimed:
     def test_a_failed_claim_is_closed_when_the_review_ends(self, db, monkeypatch):
         jid = _job(db)
@@ -935,9 +1039,10 @@ class TestUnclaimed:
             raise RuntimeError("db down")
 
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", broken)
+        tried = time.time()
         assert review_jobs.start_from_payload({}, job_id=jid) == (jid, review_jobs.UNCLAIMED)
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
-        review_jobs.complete_job(jid, unclaimed=True)
+        review_jobs.complete_job(jid, unclaimed_since=tried)
         assert _status(db, jid) == "done"
 
     def test_a_row_reused_since_the_failed_claim_is_left_alone(self, db, monkeypatch):
@@ -947,12 +1052,19 @@ class TestUnclaimed:
             raise RuntimeError("db down")
 
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", broken)
+        first = time.time()
         review_jobs.start_from_payload({}, job_id=jid)
         time.sleep(0.01)
-        _job(db)  # a redelivery reuses the queued row; its handler owns it
+        _job(db)  # a redelivery reuses the queued row...
+        second = time.time()
+        review_jobs.start_from_payload({}, job_id=jid)  # ...and its claim fails too
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
-        review_jobs.complete_job(jid, unclaimed=True)
+        # The first delivery's close may not touch the row reused after it.
+        review_jobs.complete_job(jid, unclaimed_since=first)
         assert _status(db, jid) == "queued"
+        # The second delivery still knows its own cutoff and closes it.
+        review_jobs.complete_job(jid, unclaimed_since=second)
+        assert _status(db, jid) == "done"
 
     def test_a_failed_close_is_retried_by_the_runner(self, db, monkeypatch):
         jid = _job(db)
@@ -961,8 +1073,9 @@ class TestUnclaimed:
             raise RuntimeError("db down")
 
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", broken)
+        tried = time.time()
         review_jobs.start_from_payload({}, job_id=jid)
-        review_jobs.complete_job(jid, RuntimeError("x"), unclaimed=True)
+        review_jobs.complete_job(jid, RuntimeError("x"), unclaimed_since=tried)
         assert _status(db, jid) == "queued"
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
         review_jobs.retry_unclaimed_closes()
