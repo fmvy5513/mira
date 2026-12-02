@@ -1921,6 +1921,7 @@ class AppDatabase:
                     "DELETE FROM pr_review_progress WHERE platform=%s AND owner=%s AND repo=%s AND pr_number=%s",
                     (platform, owner, repo, pr_number),
                 )
+            self._pg_commit()
 
     # ── Contributors ──
 

@@ -643,6 +643,43 @@ class TestRetryFollowups:
         provider.post_review.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_retarget_mid_read_resets_the_incremental_baseline(
+        self, provider: AsyncMock, tmp_path, monkeypatch
+    ) -> None:
+        # Commit A was reviewed; the review of B stops on a retarget. The
+        # rerun the reply recommends must review the whole MR, not A..B.
+        from mira.dashboard import api
+        from mira.dashboard.db import AppDatabase
+        from mira.exceptions import RevisionChanged
+
+        monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        db = AppDatabase(url="", admin_password="admin")
+        monkeypatch.setattr(api, "_app_db", db)
+        info = provider.get_pr_info.return_value
+        db.set_last_reviewed_sha(info.owner, info.repo, info.number, "a" * 40)
+        provider.get_pr_diff.side_effect = RevisionChanged("MR source or target changed")
+        result = await _engine(provider).review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        assert db.get_last_reviewed_sha(info.owner, info.repo, info.number) == ""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("moved", ["base", "head"])
+    async def test_only_a_target_mismatch_resets_the_baseline(
+        self, provider: AsyncMock, moved: str
+    ) -> None:
+        engine = _engine(provider)
+        info = provider.get_pr_info.return_value
+        if moved == "base":
+            engine.expected_base_branch = "not-" + info.base_branch
+        else:
+            engine.expected_head_sha = "oldsha"
+        with patch("mira.dashboard.api._app_db") as db:
+            result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        assert db.delete_pr_review_progress.called is (moved == "base")
+
+    @pytest.mark.asyncio
     async def test_other_provider_errors_still_fail(self, provider: AsyncMock) -> None:
         provider.get_pr_diff.side_effect = ProviderError("Failed to fetch complete MR diff: x")
         engine = _engine(provider)
