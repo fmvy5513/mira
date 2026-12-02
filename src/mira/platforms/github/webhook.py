@@ -738,7 +738,7 @@ async def handle_pull_request(
                 full_diff=full_diff,
             )
 
-        async def _still_current() -> bool:
+        async def _pr_info_if_current() -> Any:
             # A closed/merged PR needs no review, and a newer push triggers
             # its own review, so a pending retry of the old head is dropped.
             # When the PR cannot be re-read, nothing is known: do not retry.
@@ -746,10 +746,16 @@ async def handle_pull_request(
                 info = await provider.get_pr_info(pr_url)
             except Exception as exc:
                 logger.warning("Could not re-check %s before retry: %s", pr_url, type(exc).__name__)
-                return False
+                return None
             if info.pr_state in {"closed", "merged"}:
-                return False
+                return None
             if head_sha and info.head_sha and info.head_sha != head_sha:
+                return None
+            return info
+
+        async def _still_current() -> bool:
+            info = await _pr_info_if_current()
+            if info is None:
                 return False
             # Automatic-review eligibility may have changed during the backoff.
             cfg = load_config()
@@ -762,12 +768,15 @@ async def handle_pull_request(
                 owner, repo, info.base_branch, cfg, platform="github"
             ):
                 return False
+            return not await _ignored(info)
+
+        async def _ignored(info: Any) -> bool:
             try:
                 names = mention_names(bot_name, await app_auth.get_bot_identity())
             except Exception:
                 names = [bot_name]
             body = info.description or ""
-            return not any(
+            return any(
                 re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names
             )
 
@@ -819,7 +828,12 @@ async def handle_pull_request(
             while review_tracker.is_reviewing(repo_full, number) and waited < _SLOT_WAIT_SECONDS:
                 await asyncio.sleep(_SLOT_POLL_SECONDS)
                 waited += _SLOT_POLL_SECONDS
-            if review_tracker.is_reviewing(repo_full, number) or not await _still_current():
+            if review_tracker.is_reviewing(repo_full, number):
+                break
+            # The PR's state here; the admin's policy is read strictly below
+            # (a lenient read could deny or allow while it is unknown).
+            info = await _pr_info_if_current()
+            if info is None or await _ignored(info):
                 break
             # The wait may be long: honour a pause label added meanwhile, and
             # use the repository's visibility as it is now.
@@ -833,31 +847,22 @@ async def handle_pull_request(
             if ref.private is None:
                 # Unknown visibility would leave a stale cached value in use.
                 break
-            # Rerun only under the admin's policy as it is now: an unreadable
-            # dashboard or per-repo branch policy does not review. A read
-            # failure is retried within the wait; one that outlasts it leaves
-            # the job queued for recovery rather than closing it unreviewed.
-            strict = None
-            while True:
-                try:
-                    strict = load_config(require_dashboard=True)
-                    branch_off = base_branch_is_filtered(
-                        repo_full,
-                        ref.base_ref,
-                        strict,
-                        repo_policy_json_strict(owner, repo, "github"),
-                    )
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Policy unreadable after waiting for %s: %s", pr_url, type(exc).__name__
-                    )
-                    strict = None
-                    if waited >= _SLOT_WAIT_SECONDS:
-                        break
-                    await asyncio.sleep(_SLOT_POLL_SECONDS)
-                    waited += _SLOT_POLL_SECONDS
-            if strict is None:
+            # Rerun only under the admin's policy as it is now. Unreadable
+            # (dashboard or per-repo branch policy): no review now and none
+            # closed either; the job goes back to the queue for the live
+            # runner, which re-reads the PR and the policy before resuming.
+            try:
+                strict = load_config(require_dashboard=True)
+                branch_off = base_branch_is_filtered(
+                    repo_full,
+                    ref.base_ref,
+                    strict,
+                    repo_policy_json_strict(owner, repo, "github"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Policy unreadable after waiting for %s: %s", pr_url, type(exc).__name__
+                )
                 deferred = True
                 break
             filters = (strict.filter.allowed_authors, strict.filter.blocked_authors)
@@ -869,11 +874,13 @@ async def handle_pull_request(
             result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
-        if deferred:
-            # Owned: back in the queue for recovery. Unclaimed: the row was
-            # never taken and stays queued as it is.
-            if owned:
-                review_jobs.defer_job(job_id)
+        if deferred and (owned or unclaimed):
+            # Only the attempt this handler holds; lost ownership is the
+            # winner's to close.
+            if not review_jobs.defer_job(
+                job_id, unclaimed_since=claim_tried if unclaimed else None
+            ):
+                logger.info("Job %s not deferred: no longer this handler's", job_id)
         elif owned or unclaimed:
             review_jobs.complete_job(
                 job_id,

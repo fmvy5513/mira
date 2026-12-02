@@ -28,7 +28,11 @@ from typing import Any
 from mira import review_jobs
 from mira.config import JobsConfig, MiraConfig, load_config
 from mira.models import OpenPRRef, PRInfo
-from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
+from mira.platforms.base_branch_policy import (
+    base_branch_is_filtered,
+    base_branch_is_filtered_for_repo,
+    repo_policy_json_strict,
+)
 from mira.platforms.handlers import PAUSE_LABEL
 from mira.platforms.mentions import author_is_filtered, mention_names
 from mira.providers import create_provider
@@ -201,8 +205,13 @@ async def recover_interrupted_jobs(
     handler: PayloadHandler | None = None,
     cutoff: float | None = None,
     defer_resume: bool = False,
+    only_ids: set[int] | None = None,
 ) -> dict[str, int]:
     """Resume or close the jobs a previous process left unfinished.
+
+    ``only_ids``: act on these rows only (jobs a live handler deferred for
+    want of a readable policy), leaving the closed-check retry and owed
+    closes to the regular passes.
 
     ``defer_resume`` (the admin's policy cannot be read): checks are cleaned
     up but no job is resumed or closed; they are counted as ``deferred`` for
@@ -222,8 +231,11 @@ async def recover_interrupted_jobs(
     stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0, "deferred": 0}
     started = cutoff if cutoff is not None else time.time()
     checks_before = min(started, review_jobs.PROCESS_STARTED)
-    await _retry_open_checks(app_auth, bot_name, db, stats)
-    if defer_resume:
+    if only_ids is None:
+        await _retry_open_checks(app_auth, bot_name, db, stats)
+    if only_ids is not None:
+        pass  # the regular passes settle owed closes
+    elif defer_resume:
         # No job is closed during a policy outage, these included.
         if _owed_closes:
             stats["incomplete"] = 1
@@ -235,7 +247,9 @@ async def recover_interrupted_jobs(
         jobs = [
             j
             for j in review_jobs.list_active(db)
-            if j.created_at <= started and review_jobs.is_left(j, started)
+            if j.created_at <= started
+            and review_jobs.is_left(j, started)
+            and (only_ids is None or j.id in only_ids)
         ]
         wait = review_jobs.PROCESS_STARTED + review_jobs.TAKEOVER_GRACE_SECONDS - time.time()
         if wait > 0 and any(j.status == review_jobs.RUNNING for j in jobs):
@@ -245,7 +259,9 @@ async def recover_interrupted_jobs(
             jobs = [
                 j
                 for j in review_jobs.list_active(db)
-                if j.created_at <= started and review_jobs.is_left(j, started)
+                if j.created_at <= started
+                and review_jobs.is_left(j, started)
+                and (only_ids is None or j.id in only_ids)
             ]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
@@ -366,7 +382,7 @@ async def recover_interrupted_jobs(
         if reviewed:
             retire(job, review_jobs.DONE)
             return True
-        if not policy.jobs.resume_on_startup:
+        if not policy.jobs.resume_on_startup and only_ids is None:
             # Not resumed, but not left "active" either: that would block the
             # sweep from ever retrying this head.
             retire(job, review_jobs.ABANDONED, "RESUME_OFF")
@@ -410,6 +426,8 @@ async def recover_interrupted_jobs(
                 if current is None or not review_jobs.is_left(current, started):
                     continue  # a live event's handler owns it
                 policy = load_config(require_dashboard=True)
+                # The per-repo branch policy too: unreadable is not "none".
+                repo_policy = repo_policy_json_strict(job.owner, job.repo, "github")
                 reviewed = _already_reviewed(current, db)
                 # With synchronize reviews off the sweep may only review a
                 # head an event accepted (the sweep's own rule, _skip_reason).
@@ -433,7 +451,7 @@ async def recover_interrupted_jobs(
             if reviewed:
                 retire(current, review_jobs.DONE)
                 continue
-            if not policy.jobs.resume_on_startup:
+            if not policy.jobs.resume_on_startup and only_ids is None:
                 retire(current, review_jobs.ABANDONED, "RESUME_OFF")
                 continue
             if sync_off:
@@ -442,7 +460,9 @@ async def recover_interrupted_jobs(
             if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
                 retire(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
                 continue
-            outcome = _resume_outcome(current, ref, policy, names, bot_name)
+            outcome = _resume_outcome(
+                current, ref, policy, names, bot_name, repo_policy=repo_policy
+            )
             seen = current.updated_at
             if outcome or ref is None:
                 retire(current, review_jobs.ABANDONED, outcome or "NOT_RESUMED_PR_CHANGED")
@@ -594,20 +614,36 @@ def _already_reviewed(job: review_jobs.ReviewJob, db: Any) -> bool:
     return bool(db.get_last_reviewed_sha(job.owner, job.repo, job.pr_number) == job.head_sha)
 
 
+# _policy_reason's marker for "look the per-repo policy up leniently".
+_LENIENT = object()
+
+
 def _resume_outcome(
     job: review_jobs.ReviewJob,
     ref: OpenPRRef | None,
     cfg: MiraConfig,
     names: list[str],
     bot_name: str,
+    *,
+    repo_policy: Any = _LENIENT,
 ) -> str | None:
     """``None`` to resume the job, or a ``NOT_RESUMED_*`` code. Whether the
-    head was already reviewed is the caller's (guarded) read."""
+    head was already reviewed is the caller's (guarded) read. ``repo_policy``:
+    the per-repo branch policy the caller read strictly."""
     if ref is None or ref.head_sha != job.head_sha:
         return "NOT_RESUMED_PR_CHANGED"
     # The policy may have changed since the job was accepted (pause label,
     # ignore marker, filters): re-apply it to the original sender.
-    policy = _policy_reason(ref, job.owner, job.repo, cfg, names, bot_name, sender=job.sender)
+    policy = _policy_reason(
+        ref,
+        job.owner,
+        job.repo,
+        cfg,
+        names,
+        bot_name,
+        sender=job.sender,
+        repo_policy=repo_policy,
+    )
     if policy:
         return "NOT_RESUMED_" + policy.upper().replace("-", "_")
     return None
@@ -632,8 +668,12 @@ def _policy_reason(
     bot_name: str,
     *,
     sender: str = "",
+    repo_policy: Any = _LENIENT,
 ) -> str | None:
     """The automatic-review policy applied to an open PR, or ``None``.
+
+    ``repo_policy``: the per-repo branch policy column, read strictly by the
+    caller; left out, it is looked up leniently (the sweep's rule).
 
     ``sender``: the webhook filters authors on the event's *sender* (the
     pusher), not the PR author. Recovery passes the sender it stored; a
@@ -653,7 +693,11 @@ def _policy_reason(
             return "sender-unknown"
         if author_is_filtered(sender, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
             return "author-filtered"
-    if base_branch_is_filtered_for_repo(owner, repo, ref.base_ref, cfg, platform="github"):
+    if (
+        base_branch_is_filtered_for_repo(owner, repo, ref.base_ref, cfg, platform="github")
+        if repo_policy is _LENIENT
+        else base_branch_is_filtered(f"{owner}/{repo}", ref.base_ref, cfg, repo_policy)
+    ):
         return "branch-filtered"
     if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", ref.body or "", re.I) for n in names):
         return "ignored"
@@ -883,6 +927,21 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
             if policy is None:
                 continue
             cfg = policy
+            # Jobs a live handler put back while the policy was unreadable.
+            try:
+                deferred = review_jobs.list_deferred_ids(_db())
+                if deferred:
+                    await recover_interrupted_jobs(
+                        app_auth,
+                        bot_name,
+                        cfg=cfg.jobs,
+                        cutoff=time.time(),
+                        only_ids=deferred,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Deferred job retry failed: %s", review_jobs.error_code(exc))
             if not cfg.jobs.sweep_enabled:
                 continue
             try:

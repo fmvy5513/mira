@@ -362,19 +362,22 @@ def record_job(
         return None
 
 
-def mark_running(db: Any, job_id: int | None) -> None:
+def mark_running(db: Any, job_id: int | None) -> float | None:
+    """Mark the job running; returns the ``started_at`` it wrote (None: not)."""
     if job_id is None:
-        return
+        return None
     try:
         now = time.time()
-        _run(
+        changed = _update(
             db,
             "UPDATE review_jobs SET status=?, attempts=attempts+1, started_at=?, updated_at=? "
             "WHERE id=? AND status IN ('queued','running')",
             (RUNNING, now, now, job_id),
         )
+        return now if changed else None
     except Exception as exc:  # noqa: BLE001
         logger.warning("review job mark_running failed: %s", error_code(exc))
+        return None
 
 
 def finish_job(db: Any, job_id: int | None, exc: BaseException | None = None) -> None:
@@ -466,7 +469,7 @@ def requeue(
         params += (seen_updated_at,)
     count = _update(
         db,
-        "UPDATE review_jobs SET status=?, "
+        "UPDATE review_jobs SET status=?, error_code='', "
         "source=CASE WHEN source IN ('retarget','sweep') THEN source ELSE ? END, "
         "updated_at=?, "
         "check_open_before=CASE WHEN ? THEN ? ELSE check_open_before END, "
@@ -557,22 +560,56 @@ def remember_open_check(db: Any, job_id: int, before: float, run_id: int) -> Non
     )
 
 
-def defer_job(job_id: int | None) -> None:
-    """Put an owned job back in the queue unreviewed, its source kept: the
-    next startup recovery decides on it. Best-effort."""
+# A job put back because the admin's policy could not be read: the live
+# runner retries it each tick (list_deferred_ids), source kept.
+DEFERRED_CODE = "DEFERRED_POLICY"
+
+# The started_at this handler's claim wrote (per task): a deferral may only
+# return the attempt it claimed, never a later takeover's.
+_claim_started: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "review_claim_started", default=None
+)
+
+
+def defer_job(job_id: int | None, *, unclaimed_since: float | None = None) -> bool:
+    """Put this handler's job back in the queue unreviewed, its source kept,
+    for the live runner to retry. Owned: only the running attempt this
+    handler claimed. ``unclaimed_since``: the claim failed; only a row still
+    queued as it was then. False: ownership lost (or the write failed)."""
     if job_id is None:
-        return
+        return False
     try:
         from mira.platforms.index_handlers import _get_app_db
 
-        _run(
-            _get_app_db(),
-            "UPDATE review_jobs SET status=?, updated_at=? "
-            "WHERE id=? AND status IN ('queued','running')",
-            (QUEUED, time.time(), job_id),
+        now = time.time()
+        if unclaimed_since is not None:
+            where, guard = "status='queued' AND updated_at<=?", unclaimed_since
+        else:
+            claimed_at = _claim_started.get()
+            if claimed_at is None:
+                return False
+            where, guard = "status='running' AND started_at=?", claimed_at
+        return bool(
+            _update(
+                _get_app_db(),
+                f"UPDATE review_jobs SET status=?, error_code=?, updated_at=? WHERE id=? AND {where}",
+                (QUEUED, DEFERRED_CODE, now, job_id, guard),
+            )
         )
     except Exception as err:  # noqa: BLE001
         logger.warning("review job defer failed: %s", error_code(err))
+        return False
+
+
+def list_deferred_ids(db: Any) -> set[int]:
+    """Queued jobs a handler put back for want of a readable policy."""
+    rows = _run(
+        db,
+        "SELECT id FROM review_jobs WHERE status='queued' AND error_code=?",
+        (DEFERRED_CODE,),
+        fetch=True,
+    )
+    return {int(r[0]) for r in rows}
 
 
 def list_open_checks(db: Any, platform: str = "github") -> list[ReviewJob]:
@@ -819,6 +856,7 @@ def claim_job(db: Any, job_id: int) -> str:
         ),
     )
     if claimed:
+        _claim_started.set(now)
         return CLAIMED
     job = get_job(db, job_id)
     return SHARED if job is not None and job.status == RUNNING else CLOSED
@@ -858,7 +896,7 @@ def begin_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> i
         db, job_id = _record_from_payload(payload, full_diff)
         if job_id is None:
             return None
-        mark_running(db, job_id)
+        _claim_started.set(mark_running(db, job_id))
         return job_id
     except Exception as exc:  # noqa: BLE001
         logger.warning("review job begin failed: %s", error_code(exc))

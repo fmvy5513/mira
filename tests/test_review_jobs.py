@@ -989,16 +989,92 @@ class TestDeferJob:
         db._sqlite_conn.commit()
         assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
-        review_jobs.defer_job(jid)
+        assert review_jobs.defer_job(jid)
         job = review_jobs.get_job(db, jid)
         assert job.status == "queued" and job.source == "retarget"
+        assert job.error_code == review_jobs.DEFERRED_CODE
+        assert review_jobs.list_deferred_ids(db) == {jid}
+
+    def test_a_takeover_since_the_claim_is_not_deferred(self, db, monkeypatch):
+        jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        # A newer process takes the running row over (its own started_at).
+        db._sqlite_conn.execute("UPDATE review_jobs SET started_at=started_at+1 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert not review_jobs.defer_job(jid)
+        assert _status(db, jid) == "running"
+
+    def test_an_unclaimed_row_is_deferred_only_as_it_was(self, db, monkeypatch):
+        jid = _job(db)
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        tried = time.time()
+        time.sleep(0.01)
+        _job(db)  # a redelivery reuses (touches) the queued row
+        assert not review_jobs.defer_job(jid, unclaimed_since=tried)
+        assert review_jobs.defer_job(jid, unclaimed_since=time.time())
+        assert review_jobs.list_deferred_ids(db) == {jid}
 
     def test_a_closed_job_stays_closed(self, db, monkeypatch):
         jid = _job(db)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
         review_jobs.finish_job(db, jid)
         monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
-        review_jobs.defer_job(jid)
+        assert not review_jobs.defer_job(jid)
         assert _status(db, jid) == "done"
+
+
+class TestDeferredRetry:
+    def _defer(self, db, monkeypatch, **kw):
+        jid = _job(db, **kw)
+        assert review_jobs.claim_job(db, jid) == review_jobs.CLAIMED
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        assert review_jobs.defer_job(jid)
+        return jid
+
+    async def test_the_live_runner_resumes_a_deferred_job(self, db, app_auth, monkeypatch):
+        jid = self._defer(db, monkeypatch)
+        other = _job(db, number=2)  # an ordinary queued job is not touched
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth,
+            "mira",
+            # The startup resume switch does not apply to a live deferral.
+            cfg=JobsConfig(resume_on_startup=False),
+            db=db,
+            handler=handler,
+            cutoff=time.time(),
+            only_ids=review_jobs.list_deferred_ids(db),
+        )
+        assert stats["resumed"] == 1
+        assert handler.await_args.kwargs["job_id"] == jid
+        assert _status(db, other) == "queued"
+        assert review_jobs.get_job(db, jid).error_code == ""
+
+    async def test_an_unreadable_repo_policy_keeps_the_job_deferred(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = self._defer(db, monkeypatch)
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+
+        def unreadable(*_a):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(runner, "repo_policy_json_strict", unreadable)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth,
+            "mira",
+            cfg=JobsConfig(),
+            db=db,
+            handler=handler,
+            cutoff=time.time(),
+            only_ids={jid},
+        )
+        handler.assert_not_awaited()
+        assert stats["deferred"] == 1
+        assert review_jobs.list_deferred_ids(db) == {jid}
 
 
 def test_a_malformed_stored_branch_policy_is_unreadable_on_the_strict_path(monkeypatch):
