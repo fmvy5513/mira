@@ -711,6 +711,7 @@ def load_config(
     *,
     trust_execution_settings: bool = False,
     use_dashboard: bool = True,
+    require_dashboard: bool = False,
 ) -> MiraConfig:
     """Load config, layering global defaults → per-repo `.mira.yaml` → overrides.
 
@@ -724,20 +725,36 @@ def load_config(
          the explicit `config_path` if passed).
       5. Caller-supplied `overrides` dict.
       6. `DATABASE_URL` / `MIRA_MODEL` env-var fallbacks.
+
+    ``require_dashboard``: a dashboard that exists but cannot be read raises
+    instead of being skipped (a caller acting on admin policy, not a review).
     """
     data: dict[str, Any] = _deep_merge({}, _global_defaults)
 
     if use_dashboard:
         # A DB error must never block a review.
+        app_db = None
         try:
-            from mira.dashboard.api import _app_db
-
-            if _app_db is not None:
-                db_overrides = _app_db.get_global_review_overrides()
-                if db_overrides:
-                    data = _deep_merge(data, db_overrides)
+            from mira.dashboard.api import _app_db as app_db
         except Exception as _db_exc:  # noqa: BLE001
-            logger.debug("load_config: skipping DB overrides (%s)", _db_exc)
+            # A dashboard that failed to start is not an absent one.
+            if require_dashboard:
+                raise ConfigError("Dashboard could not be started") from _db_exc
+            logger.debug("load_config: no dashboard (%s)", _db_exc)
+        if app_db is not None:
+            try:
+                db_overrides = (
+                    app_db.get_global_review_overrides(strict=True)
+                    if require_dashboard
+                    else app_db.get_global_review_overrides()
+                )
+            except Exception as _db_exc:  # noqa: BLE001
+                if require_dashboard:
+                    raise ConfigError("Dashboard settings could not be read") from _db_exc
+                logger.debug("load_config: skipping DB overrides (%s)", _db_exc)
+                db_overrides = None
+            if db_overrides:
+                data = _deep_merge(data, db_overrides)
 
     if config_path is not None:
         path = Path(config_path)

@@ -65,6 +65,12 @@ class ReviewTracker:
             )
             return True
 
+    def is_reviewing(self, repo: str, pr_number: int) -> bool:
+        """True while a review holds this PR's slot."""
+        with self._lock:
+            job = self._jobs.get(self._key(repo, pr_number))
+            return bool(job and job.status == "reviewing")
+
     def complete(self, repo: str, pr_number: int) -> None:
         with self._lock:
             key = self._key(repo, pr_number)

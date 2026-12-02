@@ -3,6 +3,7 @@ handlers (PRs, comments, installations, push indexing)."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -17,10 +18,15 @@ from typing import Any, Protocol
 from mira import review_jobs
 from mira.config import load_config
 from mira.core.review_retry import RetryAttempt, RetryPolicy, RetryState, run_with_retry
+from mira.core.review_status import tracker as review_tracker
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
 from mira.models import PRInfo
-from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
+from mira.platforms.base_branch_policy import (
+    base_branch_is_filtered,
+    base_branch_is_filtered_for_repo,
+    repo_policy_json_strict,
+)
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.fetch import make_fetcher
 from mira.platforms.github.auth import GitHubAppAuth
@@ -563,16 +569,31 @@ async def dispatch_github_event(
             return "paused"
         # Persist the job before the webhook is acknowledged, so a restart
         # between the 200 and the background task still finds it.
-        review_jobs.queue_from_payload(payload, full_diff=retargeted)
+        try:
+            job_id = review_jobs.queue_from_payload(payload, full_diff=retargeted)
+        except review_jobs.JobPersistError:
+            # Not acknowledged: a 2xx for a job that was never saved would be
+            # lost by a restart before the background task runs.
+            logger.error(
+                "PR %s/%s#%s not accepted — review job not saved. GitHub does not "
+                "redeliver on its own: redeliver this event from the App's Recent "
+                "Deliveries once the database is reachable.",
+                owner,
+                repo,
+                number,
+            )
+            return "unavailable"
         if retargeted:
             # The head may be unchanged, so the review must not narrow itself
             # to the commits since the last reviewed SHA: the diff against the
             # new base is what has not been reviewed.
             background_tasks.add_task(
-                handle_pull_request, payload, app_auth, bot_name, full_diff=True
+                handle_pull_request, payload, app_auth, bot_name, full_diff=True, job_id=job_id
             )
         else:
-            background_tasks.add_task(handle_pull_request, payload, app_auth, bot_name)
+            background_tasks.add_task(
+                handle_pull_request, payload, app_auth, bot_name, job_id=job_id
+            )
         return "processing"
 
     if event == "issue_comment" and action == "created":
@@ -632,24 +653,50 @@ async def dispatch_github_event(
     return "ignored"
 
 
+# How long a review job waits for another review to release the PR's slot.
+_SLOT_WAIT_SECONDS = 1800.0
+_SLOT_POLL_SECONDS = 15.0
+
+
 async def handle_pull_request(
     payload: dict[str, Any],
     app_auth: GitHubAppAuth,
     bot_name: str,
     *,
     full_diff: bool = False,
+    job_id: int | None = None,
 ) -> None:
     """Handle a pull_request event by running a full review.
 
     ``full_diff`` reviews the whole PR diff even when a later round would
     otherwise review only the commits since the last reviewed head (a PR
     retargeted to a new base).
+
+    ``job_id`` is the job queued before the webhook was acknowledged. Only
+    the handler that claims it closes it: a duplicate delivery for the same
+    head still runs, but must not finish another attempt's job.
     """
     installation_id: int = payload.get("installation", {}).get("id", 0)
     pr_url = ""
     repo_full = ""
     # Durable job row (best-effort); a retarget is resumed as a full review.
-    job_id = review_jobs.begin_from_payload(payload, full_diff=full_diff)
+    # This delivery's claim attempt time: an unclaimed row is closed only if
+    # nothing touched it since (another delivery reusing it owns it then).
+    claim_tried = time.time()
+    job_id, claim = review_jobs.start_from_payload(payload, job_id=job_id, full_diff=full_diff)
+    if claim == review_jobs.CLOSED:
+        # A newer head superseded it (or it finished) before this task started.
+        logger.info("Review job %s closed before it started; skipped", job_id)
+        return
+    owned = claim == review_jobs.CLAIMED
+    unclaimed = claim == review_jobs.UNCLAIMED
+    # The check run this attempt starts is recorded on the row it owns.
+    # Every handler call rebinds it (None when not owned): nothing leaks.
+    review_jobs.bind_attempt(job_id if owned else None)
+    if not full_diff and review_jobs.job_source(job_id) == review_jobs.RETARGET_SOURCE:
+        # A plain delivery for a head whose retarget is queued: the job it
+        # shares is a full review against the new base.
+        full_diff = True
     try:
         pr = payload["pull_request"]
         owner = payload["repository"]["owner"]["login"]
@@ -671,6 +718,8 @@ async def handle_pull_request(
 
         sender = payload.get("sender", {}).get("login", "")
 
+        visibility: list[bool | None] = [is_private]
+
         async def _attempt(retry: RetryAttempt) -> Any:
             return await run_pr_review(
                 provider,
@@ -678,8 +727,9 @@ async def handle_pull_request(
                 repo,
                 number,
                 pr_url,
-                # Visibility comes from the original event; a retry does not replay it.
-                is_private if retry.number == 1 else None,
+                # Visibility comes from the original event (or a fresh read
+                # after a slot wait); a retry does not replay it.
+                visibility[0] if retry.number == 1 else None,
                 bot_name,
                 pr_title=pr.get("title", ""),
                 retry=retry,
@@ -688,7 +738,7 @@ async def handle_pull_request(
                 full_diff=full_diff,
             )
 
-        async def _still_current() -> bool:
+        async def _pr_info_if_current() -> Any:
             # A closed/merged PR needs no review, and a newer push triggers
             # its own review, so a pending retry of the old head is dropped.
             # When the PR cannot be re-read, nothing is known: do not retry.
@@ -696,25 +746,50 @@ async def handle_pull_request(
                 info = await provider.get_pr_info(pr_url)
             except Exception as exc:
                 logger.warning("Could not re-check %s before retry: %s", pr_url, type(exc).__name__)
-                return False
+                return None
             if info.pr_state in {"closed", "merged"}:
-                return False
+                return None
             if head_sha and info.head_sha and info.head_sha != head_sha:
+                return None
+            return info
+
+        async def _still_current() -> bool:
+            info = await _pr_info_if_current()
+            if info is None:
                 return False
             # Automatic-review eligibility may have changed during the backoff.
-            cfg = load_config()
-            if author_is_filtered(sender, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
+            # Read strictly: an unreadable dashboard or per-repo policy is not
+            # permission to retry now; the job is deferred, not closed.
+            try:
+                cfg = load_config(require_dashboard=True)
+                branch_off = base_branch_is_filtered(
+                    repo_full,
+                    info.base_branch,
+                    cfg,
+                    repo_policy_json_strict(owner, repo, "github"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Policy unreadable before retrying %s: %s", pr_url, type(exc).__name__
+                )
+                policy_unknown[0] = True
                 return False
-            if base_branch_is_filtered_for_repo(
-                owner, repo, info.base_branch, cfg, platform="github"
-            ):
+            # A recovered or swept job may not know its sender: with filters
+            # set, an unknown sender is not authorized.
+            filters = (cfg.filter.allowed_authors, cfg.filter.blocked_authors)
+            if any(filters) and (not sender or author_is_filtered(sender, *filters)):
                 return False
+            if branch_off:
+                return False
+            return not await _ignored(info)
+
+        async def _ignored(info: Any) -> bool:
             try:
                 names = mention_names(bot_name, await app_auth.get_bot_identity())
             except Exception:
                 names = [bot_name]
             body = info.description or ""
-            return not any(
+            return any(
                 re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names
             )
 
@@ -735,23 +810,105 @@ async def handle_pull_request(
                     head_sha=head_sha,
                 ),
                 state.check_run_id,
-                "neutral",
+                # Cancelled, not neutral: no review finished, and a neutral
+                # conclusion satisfies a required check.
+                "cancelled",
                 title="Code Review Retry Cancelled",
                 summary="The PR was closed, changed or is no longer eligible for automatic review.",
             )
 
-        result = await run_with_retry(
-            _attempt,
-            policy=RetryPolicy.from_config(load_config().review),
-            still_current=_still_current,
-            label=pr_url,
-            on_abandon=_abandon,
-        )
+        async def _run() -> Any:
+            return await run_with_retry(
+                _attempt,
+                policy=RetryPolicy.from_config(load_config().review),
+                still_current=_still_current,
+                label=pr_url,
+                on_abandon=_abandon,
+            )
+
+        policy_unknown = [False]
+        result = await _run()
+        deferred = False
+        # Another review holds the PR's slot (a delayed delivery for an older
+        # head, or the plain review a retarget replaced). This job's head is
+        # still due: wait for the slot instead of closing the job unreviewed.
+        waited = 0.0
+        while (
+            (owned or unclaimed)
+            and result is None
+            and review_tracker.is_reviewing(repo_full, number)
+            and waited < _SLOT_WAIT_SECONDS
+        ):
+            while review_tracker.is_reviewing(repo_full, number) and waited < _SLOT_WAIT_SECONDS:
+                await asyncio.sleep(_SLOT_POLL_SECONDS)
+                waited += _SLOT_POLL_SECONDS
+            if review_tracker.is_reviewing(repo_full, number):
+                break
+            # The PR's state here; the admin's policy is read strictly below
+            # (a lenient read could deny or allow while it is unknown).
+            info = await _pr_info_if_current()
+            if info is None or await _ignored(info):
+                break
+            # The wait may be long: honour a pause label added meanwhile, and
+            # use the repository's visibility as it is now.
+            try:
+                ref = await provider.get_open_pr(owner, repo, number)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not re-read %s after waiting: %s", pr_url, type(exc).__name__)
+                break
+            if ref is None or not ref.labels_known or PAUSE_LABEL in ref.labels:
+                break
+            if ref.private is None:
+                # Unknown visibility would leave a stale cached value in use.
+                break
+            # Rerun only under the admin's policy as it is now. Unreadable
+            # (dashboard or per-repo branch policy): no review now and none
+            # closed either; the job goes back to the queue for the live
+            # runner, which re-reads the PR and the policy before resuming.
+            try:
+                strict = load_config(require_dashboard=True)
+                branch_off = base_branch_is_filtered(
+                    repo_full,
+                    ref.base_ref,
+                    strict,
+                    repo_policy_json_strict(owner, repo, "github"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Policy unreadable after waiting for %s: %s", pr_url, type(exc).__name__
+                )
+                deferred = True
+                break
+            filters = (strict.filter.allowed_authors, strict.filter.blocked_authors)
+            if branch_off or (
+                any(filters) and (not sender or author_is_filtered(sender, *filters))
+            ):
+                break
+            visibility[0] = ref.private
+            result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
-        review_jobs.complete_job(job_id, not_run=review_jobs.not_run_code(result))
+        if result is None and policy_unknown[0]:
+            # A retry was dropped only because the policy could not be read.
+            deferred = True
+        if deferred and (owned or unclaimed):
+            # Only the attempt this handler holds; lost ownership is the
+            # winner's to close.
+            if not review_jobs.defer_job(
+                job_id, unclaimed_since=claim_tried if unclaimed else None
+            ):
+                logger.info("Job %s not deferred: no longer this handler's", job_id)
+        elif owned or unclaimed:
+            review_jobs.complete_job(
+                job_id,
+                not_run=review_jobs.not_run_code(result),
+                unclaimed_since=claim_tried if unclaimed else None,
+            )
     except Exception as exc:
-        review_jobs.complete_job(job_id, exc)
+        if owned or unclaimed:
+            review_jobs.complete_job(
+                job_id, exc, unclaimed_since=claim_tried if unclaimed else None
+            )
         logger.exception("Error handling pull_request event")
         if pr_url:
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event
