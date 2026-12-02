@@ -257,6 +257,10 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
         async def require_current_revision() -> None:
             current = (await self._request("GET", mr_url)).json()
+            sha, target = current.get("sha"), current.get("target_branch")
+            if not isinstance(sha, str) or not sha or not isinstance(target, str) or not target:
+                # Unknown is not "moved": report an unverifiable diff instead.
+                raise ProviderError("MR revision could not be verified during diff retrieval")
             if (
                 current.get("sha") != pr_info.head_sha
                 or current.get("target_branch") != pr_info.base_branch

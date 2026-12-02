@@ -390,6 +390,21 @@ class TestManualReviewReply:
         assert "already reviewed" in body and "abc1234" in body
 
     @pytest.mark.asyncio
+    async def test_manual_review_stopped_by_a_revision_change_offers_a_rerun(
+        self, provider: AsyncMock
+    ) -> None:
+        # The real engine turns GitLab's mid-read RevisionChanged into a
+        # superseded result; the sender must hear that nothing was reviewed.
+        from mira.exceptions import RevisionChanged
+
+        provider.get_pr_diff.side_effect = RevisionChanged("MR source or target changed")
+        result = await _engine(provider).review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        text = _manual_review_reply(result, "alice", "@mira")
+        assert "@alice" in text and "`@mira review`" in text
+        assert "no review was needed" not in text
+
+    @pytest.mark.asyncio
     async def test_manual_review_failure_replies_without_raw_error(self) -> None:
         provider = AsyncMock()
         provider.get_pr_info.return_value = MagicMock()

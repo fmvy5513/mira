@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mira.core.diff_parser import parse_diff
-from mira.exceptions import ProviderError
+from mira.exceptions import ProviderError, RevisionChanged
 from mira.models import PRInfo
 from mira.providers.gitlab import GitLabProvider
 
@@ -53,7 +53,7 @@ def version():
     }
 
 
-def provider_for(data=None, final_head=HEAD, versions=None):
+def provider_for(data=None, final_head=HEAD, versions=None, final_target="main"):
     provider = GitLabProvider("synthetic")
     payload = version() if data is None else data
     calls = []
@@ -76,7 +76,11 @@ def provider_for(data=None, final_head=HEAD, versions=None):
             }
         elif url.endswith("/merge_requests/22"):
             count = sum(item.endswith("/merge_requests/22") for item in calls)
-            value = {"sha": HEAD if count == 1 else final_head, "target_branch": "main"}
+            first = count == 1
+            value = {
+                "sha": HEAD if first else final_head,
+                "target_branch": "main" if first else final_target,
+            }
         else:
             raise AssertionError(url)
         return SimpleNamespace(json=lambda: copy.deepcopy(value))
@@ -125,6 +129,27 @@ async def test_source_moving_during_fetch_fails_closed():
     provider, _ = provider_for(final_head="c" * 40)
     with pytest.raises(ProviderError, match="changed"):
         await provider.get_pr_diff(pr())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("head", "target"), [("c" * 40, "main"), (HEAD, "release")], ids=["push", "retarget"]
+)
+async def test_confirmed_move_during_fetch_is_a_revision_change(head, target):
+    provider, _ = provider_for(final_head=head, final_target=target)
+    with pytest.raises(RevisionChanged):
+        await provider.get_pr_diff(pr())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("head", "target"), [(None, "main"), (HEAD, None), ("", "main")], ids=["sha", "target", "empty"]
+)
+async def test_missing_revision_metadata_is_not_a_move(head, target):
+    provider, _ = provider_for(final_head=head, final_target=target)
+    with pytest.raises(ProviderError, match="could not be verified") as caught:
+        await provider.get_pr_diff(pr())
+    assert not isinstance(caught.value, RevisionChanged)
 
 
 @pytest.mark.asyncio

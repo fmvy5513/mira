@@ -235,6 +235,12 @@ def _manual_review_reply(result: Any, actor: str, mention: str) -> str:
             f"> @{actor}: nothing new to review. Commit `{sha}` was already reviewed and "
             "nothing has changed since. Push a new commit to get a new review."
         )
+    if getattr(result, "superseded", False):
+        # Nothing was reviewed; with push reviews off nothing replaces it.
+        return (
+            f"> @{actor}: the review stopped because the PR changed (new commits or a new "
+            f"target branch) while it was running. Comment `{mention} review` to review it again."
+        )
     failed = len(getattr(result, "failed_chunks", []) or [])
     if failed:
         return (
