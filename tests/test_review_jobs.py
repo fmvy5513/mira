@@ -809,23 +809,178 @@ class TestReviewRound3:
         assert review_jobs.get_job(db, jid).source == review_jobs.SWEEP_SOURCE
         assert not review_jobs.has_accepted_job_for_head(db, "o", "r", 1, "a" * 40)
 
-    async def test_failed_pr_lookup_does_not_leave_the_job_active(
+    async def test_a_failed_pr_lookup_defers_the_job(self, db, app_auth, monkeypatch):
+        # A transient GitHub error must not drop a retarget review the sweep
+        # cannot redo: the job waits for a pass whose lookup answers.
+        jid = _job(db, source=review_jobs.RETARGET_SOURCE)
+        db.set_last_reviewed_sha("o", "r", 1, "a" * 40)
+        lookups = {"n": 0}
+
+        class Flaky(FakeProvider):
+            async def get_open_pr(self, owner, repo, number):
+                lookups["n"] += 1
+                if lookups["n"] == 1:
+                    raise RuntimeError("github down")
+                return self.open_pr
+
+        monkeypatch.setattr(runner, "_provider", lambda *_: Flaky(open_pr=_ref()))
+        handler = AsyncMock()
+        cutoff = time.time()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler, cutoff=cutoff
+        )
+        handler.assert_not_awaited()
+        assert stats["deferred"] == 1
+        assert _status(db, jid) == "queued"
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler, cutoff=cutoff
+        )
+        handler.assert_awaited_once()
+        assert handler.await_args.kwargs["full_diff"] is True
+
+    async def test_a_sweep_job_is_not_resumed_once_synchronize_reviews_are_off(
         self, db, app_auth, monkeypatch
     ):
-        jid = _job(db)
-
-        class Broken(FakeProvider):
-            async def get_open_pr(self, owner, repo, number):
-                raise RuntimeError("github down")
-
-        monkeypatch.setattr(runner, "_provider", lambda *_: Broken())
+        jid = _job(db, source=review_jobs.SWEEP_SOURCE)
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
         handler = AsyncMock()
         await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
         )
         handler.assert_not_awaited()
         job = review_jobs.get_job(db, jid)
-        assert (job.status, job.error_code) == ("abandoned", "RECOVERY_ERROR")
+        assert (job.status, job.error_code) == ("abandoned", "NOT_RESUMED_SYNCHRONIZE_OFF")
+
+    async def test_a_sweep_job_for_an_accepted_head_still_resumes(
+        self, db, app_auth, monkeypatch
+    ):
+        accepted = _job(db)  # an event accepted this head
+        review_jobs.set_status(db, accepted, review_jobs.FAILED)
+        _job(db, source=review_jobs.SWEEP_SOURCE)
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_awaited_once()
+
+    async def test_a_lost_requeue_keeps_recovery_pending(self, db, app_auth, monkeypatch):
+        jid = _job(db)
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+        # The version check loses to a touch that claimed nothing.
+        monkeypatch.setattr(review_jobs, "requeue", lambda *a, **k: 0.0)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert _status(db, jid) == "queued"
+        assert stats.get("incomplete") == 1
+
+    async def test_the_attempts_own_check_is_cancelled_whenever_it_started(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        later = review_jobs.PROCESS_STARTED + 2
+
+        class Grace(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                # 7: the outgoing worker's, opened during the grace period;
+                # 8: a live review's of the same head.
+                return [(7, later), (8, later)], True
+
+        provider = Grace(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        assert [f[0] for f in provider.finished] == [7]
+
+    async def test_whole_listed_cleanup_not_left_open_by_the_own_check(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        db._sqlite_conn.execute("UPDATE review_jobs SET check_run_id=7 WHERE id=?", (jid,))
+        db._sqlite_conn.commit()
+        second = float(int(review_jobs.PROCESS_STARTED))
+
+        class Own(FakeProvider):
+            async def list_check_run_starts(self, owner, repo, sha):
+                return [(7, second)], True
+
+        provider = Own(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert [f[0] for f in provider.finished] == [7]
+        assert review_jobs.get_job(db, jid).check_open_before == 0
+
+
+class TestUnclaimed:
+    def test_a_failed_claim_is_closed_when_the_review_ends(self, db, monkeypatch):
+        jid = _job(db)
+
+        def broken():
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", broken)
+        assert review_jobs.start_from_payload({}, job_id=jid) == (jid, review_jobs.UNCLAIMED)
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        review_jobs.complete_job(jid, unclaimed=True)
+        assert _status(db, jid) == "done"
+
+    def test_a_row_reused_since_the_failed_claim_is_left_alone(self, db, monkeypatch):
+        jid = _job(db)
+
+        def broken():
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", broken)
+        review_jobs.start_from_payload({}, job_id=jid)
+        time.sleep(0.01)
+        _job(db)  # a redelivery reuses the queued row; its handler owns it
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        review_jobs.complete_job(jid, unclaimed=True)
+        assert _status(db, jid) == "queued"
+
+    def test_a_failed_close_is_retried_by_the_runner(self, db, monkeypatch):
+        jid = _job(db)
+
+        def broken():
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", broken)
+        review_jobs.start_from_payload({}, job_id=jid)
+        review_jobs.complete_job(jid, RuntimeError("x"), unclaimed=True)
+        assert _status(db, jid) == "queued"
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        review_jobs.retry_unclaimed_closes()
+        job = review_jobs.get_job(db, jid)
+        assert (job.status, job.error_code) == ("failed", "RuntimeError")
+        assert not review_jobs._unclaimed_closes
+
+    def test_the_owned_attempt_records_its_check_run(self, db, monkeypatch):
+        jid = _job(db)
+        review_jobs.mark_running(db, jid)
+        monkeypatch.setattr("mira.platforms.index_handlers._get_app_db", lambda: db)
+        token = review_jobs.bind_attempt(jid)
+        try:
+            review_jobs.note_check_run(42)
+        finally:
+            review_jobs.unbind_attempt(token)
+        review_jobs.note_check_run(43)  # no attempt bound: nothing recorded
+        assert review_jobs.get_job(db, jid).check_run_id == 42
 
     async def test_a_check_that_stayed_open_is_retried_without_blocking_the_sweep(
         self, db, app_auth, monkeypatch

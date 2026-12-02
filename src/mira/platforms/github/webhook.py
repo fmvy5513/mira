@@ -682,6 +682,10 @@ async def handle_pull_request(
         logger.info("Review job %s closed before it started; skipped", job_id)
         return
     owned = claim == review_jobs.CLAIMED
+    unclaimed = claim == review_jobs.UNCLAIMED
+    # The check run this attempt starts is recorded on the row it owns.
+    # Every handler call rebinds it (None when not owned): nothing leaks.
+    review_jobs.bind_attempt(job_id if owned else None)
     if not full_diff and review_jobs.job_source(job_id) == review_jobs.RETARGET_SOURCE:
         # A plain delivery for a head whose retarget is queued: the job it
         # shares is a full review against the new base.
@@ -825,11 +829,13 @@ async def handle_pull_request(
             result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
-        if owned:
-            review_jobs.complete_job(job_id, not_run=review_jobs.not_run_code(result))
+        if owned or unclaimed:
+            review_jobs.complete_job(
+                job_id, not_run=review_jobs.not_run_code(result), unclaimed=unclaimed
+            )
     except Exception as exc:
-        if owned:
-            review_jobs.complete_job(job_id, exc)
+        if owned or unclaimed:
+            review_jobs.complete_job(job_id, exc, unclaimed=unclaimed)
         logger.exception("Error handling pull_request event")
         if pr_url:
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event

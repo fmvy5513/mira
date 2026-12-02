@@ -784,6 +784,10 @@ class ReviewEngine:
             )
             if info is not None:
                 info.state.check_run_id = run_id
+            from mira import review_jobs
+
+            # Recovery cancels this run if the process dies mid-review.
+            review_jobs.note_check_run(run_id)
             return run_id
         except Exception as exc:
             logger.warning("Failed to start check run for %s: %s", pr_info.url, exc)

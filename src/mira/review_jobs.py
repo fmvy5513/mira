@@ -12,6 +12,7 @@ raises into the review path, and the only error detail stored is a short
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 import time
@@ -45,7 +46,8 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     started_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     finished_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0
+    check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0,
+    check_run_id BIGINT NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_review_jobs_pr ON review_jobs (platform, owner, repo, pr_number);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
@@ -59,6 +61,10 @@ _ADD_SENDER = "ALTER TABLE review_jobs ADD COLUMN sender TEXT NOT NULL DEFAULT '
 _ADD_CHECK_OPEN = (
     "ALTER TABLE review_jobs ADD COLUMN check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0"
 )
+# The check run the job's current attempt started (0: none known). Recovery
+# cancels it whenever it was created, so a check the outgoing worker opened
+# during a deploy's grace period is not left in progress.
+_ADD_CHECK_RUN = "ALTER TABLE review_jobs ADD COLUMN check_run_id BIGINT NOT NULL DEFAULT 0"
 # Moves an earlier build's 0/1 marker into the cutoff column, once: the old
 # marker is cleared so a later cleanup is not undone on the next startup.
 _COPY_OLD_CHECK_OPEN = (
@@ -81,7 +87,7 @@ class JobPersistError(Exception):
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, "
     "source, status, attempts, error_code, created_at, started_at, finished_at, sender, "
-    "updated_at, check_open_before"
+    "updated_at, check_open_before, check_run_id"
 )
 
 
@@ -114,6 +120,7 @@ class ReviewJob:
         "sender",
         "updated_at",
         "check_open_before",
+        "check_run_id",
     )
 
     def __init__(self, row: Any) -> None:
@@ -142,6 +149,8 @@ def _ensure(db: Any) -> None:
             db._sqlite_conn.execute(_ADD_SENDER)
         if "check_open_before" not in cols:
             db._sqlite_conn.execute(_ADD_CHECK_OPEN)
+        if "check_run_id" not in cols:
+            db._sqlite_conn.execute(_ADD_CHECK_RUN)
         if "check_open" in cols:
             db._sqlite_conn.execute(_COPY_OLD_CHECK_OPEN)
         db._sqlite_conn.commit()
@@ -152,6 +161,7 @@ def _ensure(db: Any) -> None:
                     cur.execute(stmt)
             cur.execute(_ADD_SENDER.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
+            cur.execute(_ADD_CHECK_RUN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             # The table the unqualified name resolves to, not any schema's.
             cur.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
@@ -645,6 +655,46 @@ def queue_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> i
 CLAIMED = "claimed"  # this handler owns the job and closes it
 SHARED = "shared"  # another handler is running it: review, do not close it
 CLOSED = "closed"  # superseded or finished before this handler started
+# The claim could not be written: nobody owns the row. Reviewed as SHARED,
+# then closed only if still queued as it was before the claim attempt.
+UNCLAIMED = "unclaimed"
+
+# Job id -> when its failed claim was tried (rows nothing claimed since).
+_claim_failed_at: dict[int, float] = {}
+# Job id -> (claim attempt time, status, code): closes of unclaimed rows that
+# failed too; retried by :func:`retry_unclaimed_closes`.
+_unclaimed_closes: dict[int, tuple[float, str, str]] = {}
+
+# The job the running review attempt owns (set by its handler), so the check
+# run it starts can be recorded on the row (:func:`note_check_run`).
+_attempt_job: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "review_attempt_job", default=None
+)
+
+
+def bind_attempt(job_id: int | None) -> contextvars.Token[int | None]:
+    return _attempt_job.set(job_id)
+
+
+def unbind_attempt(token: contextvars.Token[int | None]) -> None:
+    _attempt_job.reset(token)
+
+
+def note_check_run(run_id: int | None) -> None:
+    """Record the check run the owned attempt started. Best-effort."""
+    job_id = _attempt_job.get()
+    if job_id is None or not run_id:
+        return
+    try:
+        from mira.platforms.index_handlers import _get_app_db
+
+        _run(
+            _get_app_db(),
+            "UPDATE review_jobs SET check_run_id=? WHERE id=? AND status='running'",
+            (int(run_id), job_id),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("review job check note failed: %s", error_code(exc))
 
 
 def claim_job(db: Any, job_id: int) -> str:
@@ -691,14 +741,18 @@ def start_from_payload(
     """
     if job_id is None:
         return begin_from_payload(payload, full_diff=full_diff), CLAIMED
+    tried_at = time.time()
     try:
         from mira.platforms.index_handlers import _get_app_db
 
         return job_id, claim_job(_get_app_db(), job_id)
     except Exception as exc:  # noqa: BLE001
-        # Ownership unknown: review, but leave the row to whoever owns it.
+        # Ownership unknown: review, but close the row only if nobody has
+        # touched it since (complete_job(unclaimed=True)): left queued, it is
+        # newer than any recovery cutoff and the sweep takes it for active.
         logger.warning("review job claim failed: %s", error_code(exc))
-        return job_id, SHARED
+        _claim_failed_at[job_id] = tried_at
+        return job_id, UNCLAIMED
 
 
 def begin_from_payload(payload: dict[str, Any], *, full_diff: bool = False) -> int | None:
@@ -732,15 +786,69 @@ def not_run_code(result: Any) -> str:
     return ""
 
 
+def _close_unclaimed(db: Any, job_id: int, tried_at: float, status: str, code: str) -> None:
+    """Close a row whose claim failed, only while it is still queued as it
+    was before that claim (a handler that claimed or reused it since owns it)."""
+    now = time.time()
+    _run(
+        db,
+        "UPDATE review_jobs SET status=?, error_code=?, finished_at=?, updated_at=? "
+        "WHERE id=? AND status='queued' AND updated_at<=?",
+        (status, code[:64], now, now, job_id, tried_at),
+    )
+
+
+def retry_unclaimed_closes() -> None:
+    """Retry the closes :func:`complete_job` could not write. Best-effort."""
+    if not _unclaimed_closes:
+        return
+    try:
+        from mira.platforms.index_handlers import _get_app_db
+
+        db = _get_app_db()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("review job close retry failed: %s", error_code(exc))
+        return
+    for job_id, (tried_at, status, code) in list(_unclaimed_closes.items()):
+        try:
+            _close_unclaimed(db, job_id, tried_at, status, code)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("review job close retry failed: %s", error_code(exc))
+            continue
+        _unclaimed_closes.pop(job_id, None)
+
+
 def complete_job(
-    job_id: int | None, exc: BaseException | None = None, *, not_run: str = ""
+    job_id: int | None,
+    exc: BaseException | None = None,
+    *,
+    not_run: str = "",
+    unclaimed: bool = False,
 ) -> None:
     """Close the job opened by :func:`begin_from_payload`.
 
     ``not_run`` (a code from :func:`not_run_code`) closes it ``superseded``
     instead of ``done``: the head was not reviewed, so the sweep may retry it.
+    ``unclaimed``: the claim failed (``UNCLAIMED``); the row is closed only
+    if still queued as it was then, and the close is retried if it fails.
     """
     if job_id is None:
+        return
+    if unclaimed:
+        tried_at = _claim_failed_at.pop(job_id, None)
+        if tried_at is None:
+            return
+        if not_run and exc is None:
+            status, code = SUPERSEDED, not_run
+        else:
+            status, code = (FAILED if exc is not None else DONE), error_code(exc)
+        try:
+            from mira.platforms.index_handlers import _get_app_db
+
+            _close_unclaimed(_get_app_db(), job_id, tried_at, status, code)
+        except Exception as err:  # noqa: BLE001
+            logger.warning("review job complete failed: %s", error_code(err))
+            _unclaimed_closes[job_id] = (tried_at, status, code)
         return
     try:
         from mira.platforms.index_handlers import _get_app_db

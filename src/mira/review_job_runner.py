@@ -117,11 +117,15 @@ async def _close_checks(
         # is stale; one from its own second may be a live review's, so it is
         # left alone and the cleanup stays open for a later startup.
         runs, whole = await provider.list_check_run_starts(job.owner, job.repo, job.head_sha)
-        run_ids = [rid for rid, start in runs if start + 1 <= started_before]
+        # The run the interrupted attempt recorded is its own, whenever it
+        # started (the outgoing worker may open it during a deploy's grace).
+        own = getattr(job, "check_run_id", 0) or 0
+        run_ids = [rid for rid, start in runs if rid == own or start + 1 <= started_before]
         # A run whose start GitHub does not give is not cancelled, but not
         # forgotten either: it may be the dead process's.
         ambiguous = any(
-            start <= started_before < start + 1 or start == float("inf") for _, start in runs
+            rid != own and (start <= started_before < start + 1 or start == float("inf"))
+            for rid, start in runs
         )
     except Exception as exc:  # noqa: BLE001 - best effort
         logger.warning(
@@ -370,11 +374,19 @@ async def recover_interrupted_jobs(
                 continue
             if retired:
                 continue
-            provider = providers.get(job.id) or _provider(app_auth, job.installation_id)
             # Read the PR and the policy now, not before the earlier resumed
             # reviews ran: a pause label, an ignore marker or a push may have
-            # arrived while they did.
-            ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
+            # arrived while they did. A failed lookup defers the job: only a
+            # lookup that answered may retire it.
+            try:
+                provider = providers.get(job.id) or _provider(app_auth, job.installation_id)
+                ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "PR lookup failed, job %s deferred: %s", job.id, review_jobs.error_code(exc)
+                )
+                stats["deferred"] += 1
+                continue
             # The row and the admin's filters as they are now: a webhook may
             # have taken it over meanwhile. Unreadable: the job is left as it
             # is for a later recovery pass, neither resumed nor abandoned.
@@ -384,6 +396,15 @@ async def recover_interrupted_jobs(
                     continue  # a live event's handler owns it
                 policy = load_config(require_dashboard=True)
                 reviewed = _already_reviewed(current, db)
+                # With synchronize reviews off the sweep may only review a
+                # head an event accepted (the sweep's own rule, _skip_reason).
+                sync_off = (
+                    current.source == review_jobs.SWEEP_SOURCE
+                    and not policy.review.review_on_synchronize
+                    and not review_jobs.has_accepted_job_for_head(
+                        db, current.owner, current.repo, current.pr_number, current.head_sha
+                    )
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Read failed, job %s deferred: %s", job.id, review_jobs.error_code(exc)
@@ -399,6 +420,9 @@ async def recover_interrupted_jobs(
                 continue
             if not policy.jobs.resume_on_startup:
                 retire(current, review_jobs.ABANDONED, "RESUME_OFF")
+                continue
+            if sync_off:
+                retire(current, review_jobs.ABANDONED, "NOT_RESUMED_SYNCHRONIZE_OFF")
                 continue
             if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
                 retire(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
@@ -416,6 +440,18 @@ async def recover_interrupted_jobs(
                 db, job.id, "resume", left_before=started, seen_updated_at=seen
             )
             if not version:
+                # Lost the version check: a handler that claimed the row owns
+                # it; one still left (touched, not claimed) is for a later pass.
+                try:
+                    now_row = review_jobs.get_job(db, job.id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not reread job %s: %s", job.id, review_jobs.error_code(exc)
+                    )
+                    stats["incomplete"] = 1
+                    continue
+                if now_row is not None and review_jobs.is_left(now_row, started):
+                    stats["incomplete"] = 1
                 continue
             # The version requeue wrote, not a later read: a webhook may take
             # the row right after, and must not be closed by this handler.
@@ -785,6 +821,9 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
         while True:
             cfg = _reload_config(cfg)
             await asyncio.sleep(cfg.jobs.sweep_interval_minutes * 60)
+            # Rows whose claim and close both failed: closed once the job
+            # database answers, so they stop blocking the sweep.
+            review_jobs.retry_unclaimed_closes()
             # Checks a failed cleanup left open are retried while running,
             # not only at the next restart. In the background: a slow backlog
             # must not delay the sweep; one retry pass at a time.
