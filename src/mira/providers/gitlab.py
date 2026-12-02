@@ -32,6 +32,8 @@ from mira.providers.gitlab_delivery import DeliveryReviewMixin
 
 logger = logging.getLogger(__name__)
 
+_MR_STATES = {"opened": "open", "locked": "closed"}
+
 # https://gitlab.com/group/sub/project/-/merge_requests/123  or  group/project!123
 _MR_URL_PATTERN = re.compile(
     r"(?:https?://[^/]+/)?(?P<owner>.+?)/(?P<repo>[^/]+?)(?:/-/merge_requests/|!)(?P<number>\d+)"
@@ -170,6 +172,9 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             author=username if isinstance(username, str) else "",
             author_avatar_url=avatar_url if isinstance(avatar_url, str) else "",
             platform="gitlab",
+            # GitLab says "opened"/"locked"; callers compare against the
+            # GitHub vocabulary ("open", "closed", "merged").
+            pr_state=_MR_STATES.get(mr.get("state") or "", mr.get("state") or ""),
         )
 
     async def get_repo_permission(

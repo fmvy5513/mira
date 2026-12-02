@@ -16,6 +16,13 @@ from typing import Any
 import httpx
 
 from mira.config import load_config
+from mira.core.review_retry import (
+    RetryAttempt,
+    RetryPolicy,
+    run_with_retry,
+    safe_failure_reason,
+)
+from mira.models import PRInfo
 from mira.platforms import profiles
 from mira.platforms.auth import PlatformAuth
 from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
@@ -117,19 +124,106 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
         _get_app_db().register_repo(owner, repo, platform="gitlab")
         token = await auth.get_token()
         provider = create_provider("gitlab", token)
-        await run_pr_review(
+    except Exception:
+        logger.exception("Error handling GitLab merge_request event for %s/%s!%s", owner, repo, iid)
+        return
+
+    head_sha = str((attrs.get("last_commit") or {}).get("id") or "")
+
+    async def _attempt(retry: RetryAttempt) -> Any:
+        return await run_pr_review(
             provider,
             owner,
             repo,
             iid,
             mr_url,
-            is_private,
+            # A retry does not replay the original event's visibility.
+            is_private if retry.number == 1 else None,
             bot_name,
             platform="gitlab",
             pr_title=attrs.get("title", "") or "",
+            retry=retry,
         )
-    except Exception:
+
+    async def _still_current() -> bool:
+        # A closed/merged MR needs no review and a newer push triggers its own
+        # review. When the MR cannot be re-read, nothing is known: do not retry.
+        try:
+            info = await provider.get_pr_info(mr_url)
+        except Exception as exc:
+            logger.warning("Could not re-check %s before retry: %s", mr_url, type(exc).__name__)
+            return False
+        if info.pr_state in {"closed", "merged"}:
+            return False
+        try:
+            cfg = load_config()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Policy unreadable before retrying %s: %s", mr_url, type(exc).__name__)
+            return False
+        # A newer push gets its own review only when pushes are reviewed;
+        # otherwise the retry reviews the newer head instead of nothing.
+        moved = bool(head_sha and info.head_sha and info.head_sha != head_sha)
+        if moved and cfg.review.review_on_synchronize:
+            return False
+        body = info.description or ""
+        if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names):
+            return False
+        try:
+            return not base_branch_is_filtered_for_repo(
+                owner, repo, info.base_branch, cfg, platform="gitlab"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Policy unreadable before retrying %s: %s", mr_url, type(exc).__name__)
+            return False
+
+    try:
+        await run_with_retry(
+            _attempt,
+            policy=RetryPolicy.from_config(load_config().review),
+            still_current=_still_current,
+            label=mr_url,
+        )
+    except Exception as exc:
         logger.exception("Error handling GitLab merge_request event for %s/%s!%s", owner, repo, iid)
+        await _post_review_failed(provider, owner, repo, iid, mr_url, names, exc)
+
+
+async def _post_review_failed(
+    provider: Any,
+    owner: str,
+    repo: str,
+    iid: int,
+    mr_url: str,
+    names: list[str],
+    exc: BaseException,
+) -> None:
+    """Best-effort note: an automatic review that gave up must not vanish silently.
+
+    GitLab has no check run to carry the failure, so the MR gets a note. Safe
+    wording only (``safe_failure_reason``), never the exception text.
+    """
+    mention = f"@{names[0]}" if names else "@mira"
+    body = (
+        f"> Mira could not complete the automatic review. {safe_failure_reason(exc)} "
+        f"Comment `{mention} review` to retry."
+    )
+    pr_info = PRInfo(
+        title="",
+        description="",
+        base_branch="",
+        head_branch="",
+        url=mr_url,
+        number=iid,
+        owner=owner,
+        repo=repo,
+        platform="gitlab",
+    )
+    try:
+        await provider.post_comment(pr_info, body)
+    except Exception as note_exc:  # noqa: BLE001
+        logger.warning(
+            "Could not post the review-failed note on %s: %s", mr_url, type(note_exc).__name__
+        )
 
 
 async def handle_gitlab_push(payload: dict[str, Any], auth: PlatformAuth, bot_name: str) -> None:
