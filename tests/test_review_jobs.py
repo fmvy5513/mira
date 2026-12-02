@@ -1427,3 +1427,25 @@ async def test_app_id_lookup_backs_off_after_a_failure(monkeypatch):
     for _ in range(3):
         assert await auth.get_app_id() == 12345
     assert len(calls) == 1
+
+
+async def test_open_checks_are_retried_while_running(monkeypatch):
+    import asyncio
+
+    cfg = MiraConfig(jobs=JobsConfig(sweep_enabled=False))
+    monkeypatch.setattr(runner, "load_config", lambda: cfg)
+    monkeypatch.setattr(runner, "recover_interrupted_jobs", AsyncMock())
+    monkeypatch.setattr(runner, "_db", lambda: object())
+    retried = AsyncMock()
+    monkeypatch.setattr(runner, "_retry_open_checks", retried)
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) > 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run_forever(MagicMock(), "mira")
+    assert retried.await_count == 2  # with the sweep off, too

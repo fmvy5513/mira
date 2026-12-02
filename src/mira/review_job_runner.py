@@ -619,11 +619,20 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
         logger.warning("Review job recovery crashed: %s", review_jobs.error_code(exc))
     while True:
         cfg = load_config()
-        if not cfg.jobs.sweep_enabled:
-            return
         await asyncio.sleep(cfg.jobs.sweep_interval_minutes * 60)
+        # Checks a failed cleanup left open are retried while running, not
+        # only at the next restart (e.g. after GitHub was briefly down).
         try:
-            await sweep_once(app_auth, bot_name, cfg=load_config())
+            await _retry_open_checks(app_auth, bot_name, _db(), {"checks_closed": 0})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Open check retry crashed: %s", review_jobs.error_code(exc))
+        cfg = load_config()
+        if not cfg.jobs.sweep_enabled:
+            continue
+        try:
+            await sweep_once(app_auth, bot_name, cfg=cfg)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
