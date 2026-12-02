@@ -1563,10 +1563,78 @@ async def test_a_policy_outage_defers_recovery_until_it_is_readable(monkeypatch)
     monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
     with pytest.raises(asyncio.CancelledError):
         await runner.run_forever(MagicMock(), "mira")
-    # The runner kept going; the second pass ran once the policy was back,
-    # with the startup cutoff, and nothing ran after it finished.
-    assert [c["defer_resume"] for c in calls] == [True, False]
-    assert calls[0]["cutoff"] == calls[1]["cutoff"]
+    # The runner kept going; check cleanup was retried while the policy was
+    # down, the jobs were recovered once it was back, with the startup cutoff,
+    # and nothing ran after that.
+    assert [c["defer_resume"] for c in calls] == [True, True, False]
+    assert len({c["cutoff"] for c in calls}) == 1
+
+
+async def test_a_crashed_recovery_is_retried(monkeypatch):
+    import asyncio
+
+    cfg = MiraConfig(jobs=JobsConfig(sweep_enabled=False))
+    monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
+    results = [RuntimeError("job db down"), {"incomplete": 1}, {}]
+    calls = []
+
+    async def recover(*a, **kw):
+        calls.append(kw)
+        r = results.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    monkeypatch.setattr(runner, "recover_interrupted_jobs", recover)
+    monkeypatch.setattr(runner, "_retry_open_checks", AsyncMock())
+    monkeypatch.setattr(runner, "_db", lambda: object())
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        await real_sleep(0)
+        if len(sleeps) > 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run_forever(MagicMock(), "mira")
+    assert len(calls) == 3  # crash, then an unread job list, then done
+
+
+async def test_the_sweep_rereads_its_policy_after_recovery(monkeypatch):
+    import asyncio
+
+    on = MiraConfig(jobs=JobsConfig(sweep_enabled=True))
+    off = MiraConfig(jobs=JobsConfig(sweep_enabled=False))
+    state = {"cfg": on}
+    monkeypatch.setattr(runner, "load_config", lambda **_: state["cfg"])
+    results = [{"deferred": 1}, {}]
+
+    async def recover(*a, **kw):
+        if not results[1:]:
+            state["cfg"] = off  # an admin turns the sweep off meanwhile
+        return results.pop(0)
+
+    monkeypatch.setattr(runner, "recover_interrupted_jobs", recover)
+    monkeypatch.setattr(runner, "_retry_open_checks", AsyncMock())
+    monkeypatch.setattr(runner, "_db", lambda: object())
+    swept = AsyncMock()
+    monkeypatch.setattr(runner, "sweep_once", swept)
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        await real_sleep(0)
+        if len(sleeps) > 1:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run_forever(MagicMock(), "mira")
+    swept.assert_not_awaited()
 
 
 class TestPolicyOutage:

@@ -231,6 +231,7 @@ async def recover_interrupted_jobs(
             ]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
+        stats["incomplete"] = 1  # not "nothing to do": a later pass retries
         return stats
 
     # Close every interrupted job's lingering checks first.
@@ -307,7 +308,8 @@ async def recover_interrupted_jobs(
         try:
             if _already_reviewed(job, db):
                 close(job, review_jobs.DONE)
-            elif started - job.created_at > max_age:
+            # Its age now: a pass deferred by a policy outage runs later.
+            elif time.time() - job.created_at > max_age:
                 close(job, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
             else:
                 to_resume.append(job)
@@ -632,6 +634,15 @@ async def sweep_once(
     return stats
 
 
+def _strict_config() -> MiraConfig | None:
+    """The admin's policy as it is now, or None when it cannot be read."""
+    try:
+        return load_config(require_dashboard=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Policy unreadable, sweep skipped: %s", review_jobs.error_code(exc))
+        return None
+
+
 def _fallback_config() -> MiraConfig:
     """Some config to run on: the lenient read, the deployment's own, or defaults."""
     for read in (load_config, lambda: load_config(use_dashboard=False)):
@@ -653,9 +664,11 @@ async def _recover_safely(
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001
+        # A crash (the job database unreachable, say) is retried, not taken
+        # for "nothing left to recover".
         logger.warning("Review job recovery crashed: %s", review_jobs.error_code(exc))
-        return False
-    return bool(stats.get("deferred"))
+        return True
+    return bool(stats.get("deferred") or stats.get("incomplete"))
 
 
 def _reload_config(previous: MiraConfig) -> MiraConfig:
@@ -701,13 +714,21 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
             # last good one may say "enabled" after an admin turned it off, a
             # config without the admin's review and filter settings is not the
             # policy, and one the handler cannot load only spends attempts.
-            try:
-                cfg = load_config(require_dashboard=True)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Config reload failed, sweep skipped: %s", review_jobs.error_code(exc))
-                continue
+            policy = _strict_config()
             if pending:
-                pending = await _recover_safely(app_auth, bot_name, cfg, cutoff, False)
+                # Every tick while work is left, so a check cleanup that failed
+                # is retried even while the policy stays unreadable; jobs are
+                # only resumed or closed once it can be read.
+                pending = await _recover_safely(
+                    app_auth, bot_name, policy or cfg, cutoff, policy is None
+                )
+                if policy is not None:
+                    # Recovery may have run long reviews: the sweep decides on
+                    # the policy as it is after them.
+                    policy = _strict_config()
+            if policy is None:
+                continue
+            cfg = policy
             if not cfg.jobs.sweep_enabled:
                 continue
             try:
