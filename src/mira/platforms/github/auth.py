@@ -33,6 +33,10 @@ def _resolve_private_key(value: str) -> str:
     return value
 
 
+# Seconds before ``GET /app`` is tried again after it failed.
+_APP_ID_RETRY_SECONDS = 300.0
+
+
 class GitHubAppAuth:
     """Handles GitHub App JWT generation and installation token caching."""
 
@@ -43,6 +47,7 @@ class GitHubAppAuth:
         self._slug_fetched = False
         self._slug: str | None = None
         self._resolved_app_id: int | None = None
+        self._app_id_retry_at = 0.0
 
     async def get_app_id(self) -> int | None:
         """This App's numeric id, as ``GET /app`` reports it (cached).
@@ -53,6 +58,9 @@ class GitHubAppAuth:
         """
         if self._resolved_app_id is not None:
             return self._resolved_app_id
+        if time.time() < self._app_id_retry_at:
+            return self._configured_app_id()  # backing off after a failure
+        value: object = None
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.get(
@@ -63,18 +71,24 @@ class GitHubAppAuth:
                     },
                     timeout=10.0,
                 )
-            value = resp.json().get("id") if resp.status_code == 200 else None
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("Failed to fetch app id: %s", exc)
-            value = None
+            if resp.status_code == 200:
+                body = resp.json()
+                value = body.get("id") if isinstance(body, dict) else None
+        except Exception as exc:  # noqa: BLE001 - any failure: fall back below
+            logger.warning("Failed to fetch app id: %s", type(exc).__name__)
         if isinstance(value, int) and not isinstance(value, bool):
             self._resolved_app_id = value
             return value
-        # GitHub unreachable: a numeric configured value is the App id itself
-        # (a client id is not, and stays unknown). Not cached, so a later
-        # call still asks GitHub.
+        # Not asked again for a while: one slow GitHub must not delay every
+        # pending job's cleanup by a timeout each.
+        self._app_id_retry_at = time.time() + _APP_ID_RETRY_SECONDS
+        return self._configured_app_id()
+
+    def _configured_app_id(self) -> int | None:
+        """A numeric configured value is the App id itself; a client id is
+        not, and stays unknown."""
         raw = str(self._app_id).strip()
-        return int(raw) if raw.isdigit() else None
+        return int(raw) if raw.isascii() and raw.isdigit() else None
 
     async def get_token(self, scope: str | int | None = None) -> str:
         """PlatformAuth interface — GitHub mints a per-installation token."""
