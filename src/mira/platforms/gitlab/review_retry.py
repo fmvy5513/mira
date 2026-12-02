@@ -78,7 +78,7 @@ async def run_gitlab_mr_review(
     """Review the MR, retrying transient failures. Raises on a final failure."""
     from mira.platforms.handlers import PAUSE_LABEL, run_pr_review
 
-    async def _gate(bound: str, push: bool) -> str | None:
+    async def _gate(bound: str, push: bool, who: str) -> str | None:
         """``None`` = confirmed ineligible; otherwise the MR's current head SHA.
 
         Read failures propagate: an unreadable MR or policy is unknown, not
@@ -95,7 +95,7 @@ async def run_gitlab_mr_review(
         if push and not cfg.review.review_on_synchronize:
             return None
         filters = (cfg.filter.allowed_authors, cfg.filter.blocked_authors)
-        if any(filters) and (not actor or author_is_filtered(actor, *filters)):
+        if any(filters) and (not who or author_is_filtered(who, *filters)):
             return None
         if base_branch_is_filtered(
             f"{owner}/{repo}",
@@ -106,13 +106,18 @@ async def run_gitlab_mr_review(
             return None
         if target_branch and info.base_branch != target_branch:
             raise RetryAbandoned(_RETARGETED)
-        if not bound or not info.head_sha:
+        # Without the event's head and target the retry cannot be bound to
+        # what the dispatcher vetted: report it rather than run it unbound.
+        if not bound or not target_branch or not info.head_sha:
             raise RetryAbandoned(_UNVERIFIED)
         return info.head_sha
 
     head = head_sha
     visibility = is_private
     push = push_triggered
+    # Who the bound head is vouched for by: the event actor, then nobody once
+    # a pushed head is adopted (its pusher is unknown here).
+    who = actor
     restarts = 0
     while True:
         moved: list[str] = []
@@ -142,8 +147,10 @@ async def run_gitlab_mr_review(
                 full_diff=full,
             )
 
-        async def _still_current(bound: str = head, out: list[str] = moved, p: bool = push) -> bool:
-            current = await _gate(bound, p)
+        async def _still_current(
+            bound: str = head, out: list[str] = moved, p: bool = push, w: str = who
+        ) -> bool:
+            current = await _gate(bound, p, w)
             if current is None:
                 return False
             if current != bound:
@@ -161,7 +168,7 @@ async def run_gitlab_mr_review(
             if result is None or not getattr(result, "superseded", False):
                 return
             # The engine saw the head or target move after the gate passed.
-            current = await _gate(head, push)
+            current = await _gate(head, push, who)
             if current is None:
                 return
             if current == head:
@@ -171,8 +178,10 @@ async def run_gitlab_mr_review(
         restarts += 1
         head = moved[0]
         visibility = None
-        # The new head came from a push: push-review policy now applies.
+        # The new head came from a push: push-review policy now applies, and
+        # the original event actor does not vouch for its pusher.
         push = True
+        who = ""
         logger.info("Head of %s moved; reviewing %s afresh", mr_url, head[:7])
 
 

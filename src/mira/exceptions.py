@@ -119,5 +119,9 @@ class ProviderError(MiraError):
     """Error communicating with a code hosting provider (GitHub, etc.)."""
 
 
+class RevisionChanged(ProviderError):
+    """The PR's head or target moved while its review inputs were being read."""
+
+
 class WebhookError(MiraError):
     """Error processing a webhook event."""

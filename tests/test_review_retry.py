@@ -615,6 +615,26 @@ class TestRetryFollowups:
         engine._review_pr.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_provider_revision_change_is_superseded_not_failed(
+        self, provider: AsyncMock
+    ) -> None:
+        # GitLab's diff reader reports a push or retarget mid-read itself.
+        from mira.exceptions import RevisionChanged
+
+        provider.get_pr_diff.side_effect = RevisionChanged("MR source or target changed")
+        engine = _engine(provider)
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        provider.post_review.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_other_provider_errors_still_fail(self, provider: AsyncMock) -> None:
+        provider.get_pr_diff.side_effect = ProviderError("Failed to fetch complete MR diff: x")
+        engine = _engine(provider)
+        with pytest.raises(ProviderError):
+            await engine.review_pr("https://github.com/o/r/pull/1")
+
+    @pytest.mark.asyncio
     async def test_head_moved_during_diff_read_posts_nothing(self, provider: AsyncMock) -> None:
         import dataclasses
 

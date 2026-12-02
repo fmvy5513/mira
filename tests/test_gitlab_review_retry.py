@@ -26,13 +26,15 @@ def auth():  # noqa: ANN201
     return a
 
 
-def _payload(actor: str = "alice", action: str = "open", head: str = HEAD) -> dict:
+def _payload(
+    actor: str = "alice", action: str = "open", head: str = HEAD, target: str = "main"
+) -> dict:
     return {
         "object_kind": "merge_request",
         "object_attributes": {
             "iid": 7,
             "action": action,
-            "target_branch": "main",
+            "target_branch": target,
             "url": URL,
             "title": "t",
             "last_commit": {"id": head} if head else {},
@@ -327,6 +329,34 @@ async def test_retry_without_event_head_is_reported_not_run_unbound(auth):
     assert review.await_count == 1
     assert review.await_args.kwargs["expected_head_sha"] == ""
     assert "could not be verified" in _note(provider)
+
+
+@pytest.mark.asyncio
+async def test_retry_without_event_target_is_reported_not_resumed(auth):
+    provider = _provider()
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    await _run(auth, provider, review, target="")
+    assert review.await_count == 1
+    assert "could not be verified" in _note(provider)
+
+
+@pytest.mark.asyncio
+async def test_restarted_head_is_not_vouched_for_by_the_event_actor(auth):
+    # After adopting a pushed head, author filters enabled during a later
+    # backoff must refuse: the original sender is not the pusher.
+    cfg = _cfg(sync=True)
+    provider = _provider(_info(head=NEW))
+    calls = {"n": 0}
+
+    async def review(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        calls["n"] += 1
+        if calls["n"] == 2:
+            cfg.filter.allowed_authors = ["alice"]
+        raise httpx.ConnectTimeout("")
+
+    await _run(auth, provider, AsyncMock(side_effect=review), cfg=cfg)
+    assert calls["n"] == 2
+    provider.post_comment.assert_not_called()
 
 
 @pytest.mark.asyncio

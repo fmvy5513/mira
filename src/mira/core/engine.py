@@ -45,7 +45,12 @@ from mira.core.threads import (
     thread_severity,
     thread_title,
 )
-from mira.exceptions import MiraError, ResponseParseError, StructuredOutputError
+from mira.exceptions import (
+    MiraError,
+    ResponseParseError,
+    RevisionChanged,
+    StructuredOutputError,
+)
 from mira.index.context import SourceFetcher, build_code_context
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -1159,7 +1164,12 @@ class ReviewEngine:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
                 return 0, 0, [], []
 
-        diff_text = await self.provider.get_pr_diff(pr_info)
+        try:
+            diff_text = await self.provider.get_pr_diff(pr_info)
+        except RevisionChanged as exc:
+            # The provider saw the head or target move mid-read: superseded,
+            # not a failure, so the caller's moved-revision policy applies.
+            raise _HeadMoved("") from exc
         # Check the head before resolving anything: a superseded attempt must
         # not resolve conversations against code it is not reviewing.
         await self._ensure_head_unchanged(pr_info)

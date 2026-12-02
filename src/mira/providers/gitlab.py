@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from mira.exceptions import ProviderError
+from mira.exceptions import ProviderError, RevisionChanged
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
@@ -261,7 +261,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
                 current.get("sha") != pr_info.head_sha
                 or current.get("target_branch") != pr_info.base_branch
             ):
-                raise ProviderError("MR source or target changed during diff retrieval")
+                raise RevisionChanged("MR source or target changed during diff retrieval")
 
         await require_current_revision()
         version = None
