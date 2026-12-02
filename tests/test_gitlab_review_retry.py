@@ -64,6 +64,8 @@ def _provider(info: PRInfo | None = None, labels: list[str] | None = None) -> Ma
     provider = MagicMock()
     provider.get_pr_info = AsyncMock(return_value=info or _info())
     provider.get_pr_labels = AsyncMock(return_value=labels or [])
+    # A delayed attempt reads visibility now; this project is still private.
+    provider.get_project_private = AsyncMock(return_value=True)
     provider.post_comment = AsyncMock()
     return provider
 
@@ -106,7 +108,9 @@ async def test_connect_timeout_is_retried_then_succeeds(auth):
     sleep.assert_awaited_once()
     first, second = review.await_args_list
     assert first.args[5] is True
-    assert second.args[5] is None
+    # Read again, not replayed from the event.
+    assert second.args[5] is True
+    provider.get_project_private.assert_awaited_once_with("g", "p")
     assert second.kwargs["retry"].number == 2
     # Every attempt is bound to the head that passed the dispatcher.
     assert {c.kwargs["expected_head_sha"] for c in review.await_args_list} == {HEAD}
@@ -242,7 +246,7 @@ async def test_moved_head_with_push_reviews_starts_a_fresh_full_review(auth):
     first = review.await_args_list[0].kwargs
     assert first["full_diff"] is False
     assert first["expected_base_branch"] == "main"
-    assert review.await_args_list[1].args[5] is None
+    assert review.await_args_list[1].args[5] is True
     provider.post_comment.assert_not_called()
 
 
@@ -357,6 +361,57 @@ async def test_restarted_head_is_not_vouched_for_by_the_event_actor(auth):
     await _run(auth, provider, AsyncMock(side_effect=review), cfg=cfg)
     assert calls["n"] == 2
     provider.post_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_project_made_public_during_backoff_is_reviewed_as_public(auth):
+    provider = _provider()
+    provider.get_project_private = AsyncMock(return_value=False)
+    review = AsyncMock(side_effect=[httpx.ConnectTimeout(""), None])
+    await _run(auth, provider, review)
+    assert review.await_args_list[1].args[5] is False
+
+
+@pytest.mark.asyncio
+async def test_unreadable_visibility_fails_the_attempt_and_is_reported(auth):
+    provider = _provider()
+    provider.get_project_private = AsyncMock(
+        side_effect=ProviderError("Failed to fetch project visibility: x")
+    )
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    await _run(auth, provider, review)
+    # Only the first attempt (event visibility) reached the review; later
+    # attempts failed on the visibility read and never ran with a guess.
+    assert review.await_count == 1
+    _note(provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visibility", "private"), [("public", False), ("internal", True), ("private", True)]
+)
+async def test_provider_reads_project_visibility(visibility, private):
+    from mira.providers.gitlab import GitLabProvider
+
+    provider = GitLabProvider("tok")
+    resp = MagicMock()
+    resp.json.return_value = {"visibility": visibility}
+    with patch.object(provider, "_request", new=AsyncMock(return_value=resp)):
+        assert await provider.get_project_private("g", "p") is private
+
+
+@pytest.mark.asyncio
+async def test_provider_rejects_unknown_visibility():
+    from mira.providers.gitlab import GitLabProvider
+
+    provider = GitLabProvider("tok")
+    resp = MagicMock()
+    resp.json.return_value = {}
+    with (
+        patch.object(provider, "_request", new=AsyncMock(return_value=resp)),
+        pytest.raises(ProviderError),
+    ):
+        await provider.get_project_private("g", "p")
 
 
 @pytest.mark.asyncio

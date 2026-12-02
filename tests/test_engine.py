@@ -2208,6 +2208,39 @@ class TestIncrementalDiff:
             "o", "r", 1, "HEAD_SHA", platform="github", base_branch=pr_info.base_branch
         )
 
+    @pytest.mark.asyncio
+    async def test_incomplete_review_is_not_anchored(self, monkeypatch):
+        """A review with failed files is no baseline: a later review narrowed
+        to commits since this head would skip those files."""
+        from mira.core.engine import ReviewEngine
+
+        mock_provider = self._provider_with_threads_and_compare(threads=[])
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="")
+        mock_db.get_repo = MagicMock(return_value=None)
+        mock_db.set_last_reviewed_sha = MagicMock()
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+
+        async def fake_internal(self, diff_text, **kwargs):
+            from mira.models import ChunkFailure, ReviewResult
+
+            return ReviewResult(
+                comments=[],
+                summary="",
+                failed_chunks=[ChunkFailure(chunk_index=0, paths=["a.py"], reason="timeout")],
+                failed_paths=["a.py"],
+            )
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        engine = ReviewEngine(
+            config=MiraConfig(),
+            llm=AsyncMock(),
+            provider=mock_provider,
+            bot_name="mira",
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        mock_db.set_last_reviewed_sha.assert_not_called()
+
 
 class TestSelfCritique:
     """Second-pass critique drops confidently-wrong findings before posting."""

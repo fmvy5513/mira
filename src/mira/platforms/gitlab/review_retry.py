@@ -128,14 +128,21 @@ async def run_gitlab_mr_review(
             first_visibility: bool | None = visibility,
             full: bool = restarts > 0,
         ) -> Any:
+            # A delayed attempt does not replay the event's visibility: a
+            # project made public during the backoff must not get a review
+            # that names private dependents. A failed read fails the attempt
+            # (retried, then reported); a guess is never stored.
+            if retry.number == 1 and first_visibility is not None:
+                private = first_visibility
+            else:
+                private = await provider.get_project_private(owner, repo)
             return await run_pr_review(
                 provider,
                 owner,
                 repo,
                 iid,
                 mr_url,
-                # A retry does not replay the original event's visibility.
-                first_visibility if retry.number == 1 else None,
+                private,
                 bot_name,
                 platform="gitlab",
                 pr_title=title,

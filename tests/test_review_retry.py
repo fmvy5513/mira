@@ -707,6 +707,89 @@ class TestRetryFollowups:
             == "a" * 40
         )
 
+    def test_sha_and_progress_targets_are_independent(self, app_db) -> None:  # noqa: ANN001
+        # A write of one half must never relabel the other half's target.
+        from mira.dashboard.db import PRReviewProgress
+
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=1,
+                total_paths=["a.py"],
+                reviewed_paths=[],
+                skipped_paths=["a.py"],
+                base_branch="main",
+            )
+        )
+        app_db.set_last_reviewed_sha("o", "r", 1, "b" * 40, base_branch="release")
+        assert app_db.get_pr_review_progress("o", "r", 1, base_branch="release") is None
+        assert app_db.get_pr_review_progress("o", "r", 1, base_branch="main") is not None
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="release") == "b" * 40
+
+        app_db.set_last_reviewed_sha("o", "r", 2, "a" * 40, base_branch="main")
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=2,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="release",
+            )
+        )
+        assert app_db.get_last_reviewed_sha("o", "r", 2, base_branch="release") == ""
+        assert app_db.get_last_reviewed_sha("o", "r", 2, base_branch="main") == "a" * 40
+
+    @pytest.mark.asyncio
+    async def test_review_rest_does_not_claim_coverage_after_a_retarget(self, app_db) -> None:  # noqa: ANN001
+        import dataclasses
+
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/993",
+            number=993,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=993,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+            )
+        )
+        provider = AsyncMock()
+        # Progress verified against main, then the PR is retargeted.
+        provider.get_pr_info.side_effect = [info, dataclasses.replace(info, base_branch="release")]
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 993, info.url, "review-rest", "alice", "mira")
+        engine.review_pr.assert_awaited_once()
+        assert not hasattr(engine, "_review_only_paths") or not isinstance(
+            engine._review_only_paths, set
+        )
+        for call in provider.post_comment.await_args_list:
+            assert "already been covered" not in call.args[1]
+
     def test_engine_keys_every_progress_read_and_write_to_the_target(self) -> None:
         # Each engine call that reads or records review progress must pass
         # the current target branch, or a retarget reuses the old diff's state.

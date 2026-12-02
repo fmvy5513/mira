@@ -1765,8 +1765,10 @@ class ReviewEngine:
             logger.debug("Failed to record review event: %s", exc)
 
         # Anchor the SHA even on zero-finding rounds; without it round 2 has
-        # nothing to compare against and falls back to a full review.
-        if pr_info.head_sha:
+        # nothing to compare against and falls back to a full review. Never
+        # after an incomplete review: narrowing a later review to commits
+        # since this head would skip the files that failed here.
+        if pr_info.head_sha and not result.failed_paths:
             try:
                 from mira.dashboard.api import _app_db
 

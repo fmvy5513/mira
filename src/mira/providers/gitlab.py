@@ -144,6 +144,21 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
     # ── PR (MR) read ────────────────────────────────────────────────
 
+    async def get_project_private(self, owner: str, repo: str) -> bool:
+        """Whether the project is not public, read now. Raises when unknown."""
+        pid = quote(f"{owner}/{repo}", safe="")
+        try:
+            visibility = (
+                (await self._request("GET", f"{self._api}/projects/{pid}")).json().get("visibility")
+            )
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to fetch project visibility: {e}") from e
+        if visibility not in {"public", "internal", "private"}:
+            raise ProviderError("Failed to fetch project visibility: unknown value")
+        return visibility != "public"
+
     async def get_pr_labels(self, pr_url: str) -> list[str]:
         """The MR's current label names. Raises when they cannot be read."""
         owner, repo, iid = parse_mr_url(pr_url)

@@ -373,15 +373,23 @@ async def run_pr_command(
             is_review_rest = False
             is_review = True
 
-    if is_review_rest and progress is not None:
-        if not progress.skipped_paths:
-            pr_info_for_reply = await provider.get_pr_info(pr_url)
+    if is_review_rest and progress is not None and not progress.skipped_paths:
+        pr_info_for_reply = await provider.get_pr_info(pr_url)
+        if pr_info_for_reply.base_branch != progress.base_branch:
+            # Retargeted since the progress was read: the coverage it records
+            # is of another diff, so review the current one instead.
+            logger.info("review-rest on %s: target changed; full review", pr_url)
+            is_review_rest = False
+            is_review = True
+        else:
             await provider.post_comment(
                 pr_info_for_reply,
                 f"> @{actor}: nothing left to review — every file in this "
                 "PR has already been covered. 🎉",
             )
             return
+
+    if is_review_rest and progress is not None:
         engine = ReviewEngine(
             config=config,
             llm=llm,
