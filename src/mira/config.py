@@ -737,10 +737,17 @@ def load_config(
         try:
             from mira.dashboard.api import _app_db as app_db
         except Exception as _db_exc:  # noqa: BLE001
+            # A dashboard that failed to start is not an absent one.
+            if require_dashboard:
+                raise ConfigError("Dashboard could not be started") from _db_exc
             logger.debug("load_config: no dashboard (%s)", _db_exc)
         if app_db is not None:
             try:
-                db_overrides = app_db.get_global_review_overrides()
+                db_overrides = (
+                    app_db.get_global_review_overrides(strict=True)
+                    if require_dashboard
+                    else app_db.get_global_review_overrides()
+                )
             except Exception as _db_exc:  # noqa: BLE001
                 if require_dashboard:
                     raise ConfigError("Dashboard settings could not be read") from _db_exc

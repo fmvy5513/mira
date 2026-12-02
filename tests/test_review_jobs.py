@@ -1510,3 +1510,42 @@ def test_a_sweep_config_read_needs_the_dashboard(monkeypatch):
     mira_config.load_config(use_dashboard=True)  # a review still loads
     with pytest.raises(mira_config.ConfigError):
         mira_config.load_config(require_dashboard=True)
+
+
+def test_a_malformed_stored_policy_is_not_an_empty_one(monkeypatch):
+    from mira import config as mira_config
+    from mira.dashboard import api as dash_api
+
+    class Malformed:
+        def get_global_review_overrides(self, *, strict=False):
+            if strict:
+                raise ValueError("not an object")
+            return {}
+
+    monkeypatch.setattr(dash_api, "_app_db", Malformed())
+    mira_config.load_config()
+    with pytest.raises(mira_config.ConfigError):
+        mira_config.load_config(require_dashboard=True)
+
+
+async def test_unreadable_policy_resumes_nothing(monkeypatch):
+    import asyncio
+
+    cfg = MiraConfig(jobs=JobsConfig(resume_on_startup=True))
+
+    def config(require_dashboard=False, **_):
+        if require_dashboard:
+            raise ValueError("db down")
+        return cfg
+
+    monkeypatch.setattr(runner, "load_config", config)
+    recover = AsyncMock()
+    monkeypatch.setattr(runner, "recover_interrupted_jobs", recover)
+
+    async def stop(_):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run_forever(MagicMock(), "mira")
+    assert recover.await_args.kwargs["cfg"].resume_on_startup is False

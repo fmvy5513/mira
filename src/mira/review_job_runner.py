@@ -318,7 +318,10 @@ async def recover_interrupted_jobs(
             current = review_jobs.get_job(db, job.id)
             if current is None or not review_jobs.is_left(current, started):
                 continue  # a live event's handler owns it
-            outcome = _resume_outcome(current, ref, db, load_config(), names, bot_name)
+            # The admin's filters decide: unreadable, the job is not resumed
+            # (it is abandoned below, like any failed recovery).
+            policy = load_config(require_dashboard=True)
+            outcome = _resume_outcome(current, ref, db, policy, names, bot_name)
             # Writes are bound to the row this decision read.
             seen = current.updated_at
             if outcome == review_jobs.DONE:
@@ -627,7 +630,16 @@ async def _retry_open_checks_safely(app_auth: Any, bot_name: str) -> None:
 
 async def run_forever(app_auth: Any, bot_name: str) -> None:
     """Startup recovery, then the sweep loop. Never raises."""
-    cfg = load_config()
+    try:
+        cfg = load_config(require_dashboard=True)
+    except Exception as exc:  # noqa: BLE001
+        # Without the admin's policy nothing is resumed; checks are still
+        # cleaned up and interrupted jobs closed.
+        logger.warning("Dashboard policy unreadable, not resuming: %s", review_jobs.error_code(exc))
+        cfg = load_config()
+        cfg = cfg.model_copy(
+            update={"jobs": cfg.jobs.model_copy(update={"resume_on_startup": False})}
+        )
     try:
         await recover_interrupted_jobs(app_auth, bot_name, cfg=cfg.jobs)
     except asyncio.CancelledError:
