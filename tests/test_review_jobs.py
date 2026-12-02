@@ -1251,11 +1251,50 @@ class TestReviewRound10:
         monkeypatch.setattr(
             runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_on_startup=False))
         )
+        cutoff = time.time()
         stats = await runner.recover_interrupted_jobs(
-            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock(), cutoff=cutoff
         )
         assert _status(db, jid) == "running"
         assert stats["abandoned"] == 0
+        # Nobody claimed it: recovery stays pending, and the next pass (same
+        # cutoff, no further redelivery) retires it.
+        assert stats.get("incomplete") == 1
+        provider = FakeProvider(open_pr=_ref())
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock(), cutoff=cutoff
+        )
+        assert _status(db, jid) == "abandoned"
+        assert stats["abandoned"] == 1
+
+    async def test_a_failed_reviewed_sha_read_defers_a_webhook_job(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real = db.get_last_reviewed_sha
+        state = {"fail": True}
+
+        def last_sha(*a, **k):
+            if state["fail"]:
+                state["fail"] = False
+                raise RuntimeError("db read failed")
+            return real(*a, **k)
+
+        monkeypatch.setattr(db, "get_last_reviewed_sha", last_sha)
+        handler = AsyncMock()
+        cutoff = time.time()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler, cutoff=cutoff
+        )
+        assert stats["deferred"] == 1
+        assert _status(db, jid) == "queued"
+        handler.assert_not_awaited()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler, cutoff=cutoff
+        )
+        handler.assert_awaited_once()
 
     async def test_a_failed_preflight_read_defers_the_job(self, db, app_auth, monkeypatch):
         jid = _job(db, source=review_jobs.RETARGET_SOURCE)

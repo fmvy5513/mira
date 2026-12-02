@@ -270,9 +270,10 @@ async def recover_interrupted_jobs(
         code: str = "",
         left_before: float = started,
         seen: float | None | bool = True,
-    ) -> None:
+    ) -> bool:
         """Close ``job`` if still as recovery read it (``seen=True``: the
-        snapshot's version; a number: that version; None: any left row)."""
+        snapshot's version; a number: that version; None: any left row).
+        True if it closed the row."""
         version = job.updated_at if seen is True else seen
         try:
             done = review_jobs.close_if_left(
@@ -292,9 +293,10 @@ async def recover_interrupted_jobs(
             stats["incomplete"] = 1
             if seen is not True and seen is not None and left_before > started:
                 _owed_closes[job.id] = seen
-            return
+            return False
         if done and status == review_jobs.ABANDONED:
             stats["abandoned"] += 1
+        return bool(done)
 
     if defer_resume:
         # Neither resumed nor abandoned during a policy outage: an abandoned
@@ -310,20 +312,20 @@ async def recover_interrupted_jobs(
         names = mention_names(bot_name, await app_auth.get_bot_identity())
     except Exception:  # noqa: BLE001
         names = [bot_name]
-    to_resume: list[review_jobs.ReviewJob] = []
-    for job in jobs:
+
+    def retire(job: review_jobs.ReviewJob, status: str, code: str = "") -> None:
+        """Close ``job`` as listed. A row changed since that is still left
+        (nobody claimed it) is for a later pass, which lists it afresh."""
+        if close(job, status, code):
+            return
         try:
-            # Age and the resume switch are judged per job below, on the
-            # policy as it is right before that job resumes.
-            if _already_reviewed(job, db):
-                close(job, review_jobs.DONE)
-            else:
-                to_resume.append(job)
-        except Exception as exc:  # noqa: BLE001 - one bad job must not stop the rest
-            logger.warning(
-                "Recovery of review job %s failed: %s", job.id, review_jobs.error_code(exc)
-            )
-            close(job, review_jobs.ABANDONED, "RECOVERY_ERROR")
+            now = review_jobs.get_job(db, job.id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not reread job %s: %s", job.id, review_jobs.error_code(exc))
+            stats["incomplete"] = 1
+            return
+        if now is not None and review_jobs.is_left(now, started):
+            stats["incomplete"] = 1
 
     def retired_without_lookup(job: review_jobs.ReviewJob) -> bool | None:
         """Close a job the current policy will not resume, before any GitHub
@@ -343,19 +345,21 @@ async def recover_interrupted_jobs(
         # Closed against the version recovery listed (``job``): a row a
         # webhook touched while the checks were being cleaned up is left alone.
         if reviewed:
-            close(job, review_jobs.DONE)
+            retire(job, review_jobs.DONE)
             return True
         if not policy.jobs.resume_on_startup:
             # Not resumed, but not left "active" either: that would block the
             # sweep from ever retrying this head.
-            close(job, review_jobs.ABANDONED, "RESUME_OFF")
+            retire(job, review_jobs.ABANDONED, "RESUME_OFF")
             return True
         if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
-            close(job, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
+            retire(job, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
             return True
         return False
 
-    for job in to_resume:
+    # Every decision is taken per job, on the row and the policy as they are
+    # when its turn comes; a failed read defers the job, never retires it.
+    for job in jobs:
         handed_over = False
         requeued_at = 0.0
         requeued_seen: float | None = None
@@ -371,23 +375,24 @@ async def recover_interrupted_jobs(
             # reviews ran: a pause label, an ignore marker or a push may have
             # arrived while they did.
             ref = await provider.get_open_pr(job.owner, job.repo, job.pr_number)
-            # The row as it is now: a webhook may have taken it over meanwhile.
-            current = review_jobs.get_job(db, job.id)
-            if current is None or not review_jobs.is_left(current, started):
-                continue  # a live event's handler owns it
-            # The admin's filters decide. Unreadable now: the job is left as
-            # it is for a later recovery pass, neither resumed nor abandoned.
+            # The row and the admin's filters as they are now: a webhook may
+            # have taken it over meanwhile. Unreadable: the job is left as it
+            # is for a later recovery pass, neither resumed nor abandoned.
             try:
+                current = review_jobs.get_job(db, job.id)
+                if current is None or not review_jobs.is_left(current, started):
+                    continue  # a live event's handler owns it
                 policy = load_config(require_dashboard=True)
+                reviewed = _already_reviewed(current, db)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Policy unreadable, job %s deferred: %s", job.id, review_jobs.error_code(exc)
+                    "Read failed, job %s deferred: %s", job.id, review_jobs.error_code(exc)
                 )
                 stats["deferred"] += 1
                 continue
             # It may have aged past the limit (the limit as it is now) while
             # earlier resumed reviews ran; a finished review still wins.
-            if _already_reviewed(current, db):
+            if reviewed:
                 close(current, review_jobs.DONE)
                 continue
             if not policy.jobs.resume_on_startup:
