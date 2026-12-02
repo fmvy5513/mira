@@ -749,7 +749,11 @@ class ReviewEngine:
             from mira.dashboard.api import _app_db
 
             progress = _app_db.get_pr_review_progress(
-                pr_info.owner, pr_info.repo, pr_info.number, platform=pr_info.platform
+                pr_info.owner,
+                pr_info.repo,
+                pr_info.number,
+                platform=pr_info.platform,
+                base_branch=pr_info.base_branch,
             )
             if progress and progress.skipped_paths:
                 return "review-rest"
@@ -1049,8 +1053,6 @@ class ReviewEngine:
             # The head (or target) moved after this attempt was queued; the
             # caller decides what the new revision gets, so this reviews nothing.
             logger.info("Review of %s superseded by a newer head commit", pr_url)
-            if self.expected_base_branch and pr_info.base_branch != self.expected_base_branch:
-                self._forget_review_baseline(pr_info)
             held = self.retry_info.state.check_run_id if self.retry_info else None
             # The held check belongs to the commit this attempt was for, not to
             # the new head (status-based providers address it by SHA).
@@ -1116,22 +1118,6 @@ class ReviewEngine:
             superseded=True,
         )
 
-    @staticmethod
-    def _forget_review_baseline(pr_info: PRInfo) -> None:
-        """Drop the PR's incremental baseline and review-rest progress.
-
-        Both describe the diff against the old target branch. Best effort: a
-        failure only leaves the old behavior (a narrowed next review).
-        """
-        try:
-            from mira.dashboard.api import _app_db
-
-            _app_db.delete_pr_review_progress(
-                pr_info.owner, pr_info.repo, pr_info.number, platform=pr_info.platform
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not reset review progress for %s: %s", pr_info.url, exc)
-
     async def _ensure_head_unchanged(self, pr_info: PRInfo) -> None:
         """Raise _HeadMoved when the PR head is no longer the commit under review.
 
@@ -1188,9 +1174,8 @@ class ReviewEngine:
         except RevisionChanged as exc:
             # The provider saw the head or target move mid-read: superseded,
             # not a failure, so the caller's moved-revision policy applies.
-            # It may be a retarget, so the next review must not narrow to a
-            # compare against a head reviewed under the old target.
-            self._forget_review_baseline(pr_info)
+            # A retarget needs no cleanup: saved progress is keyed to the
+            # target branch it was recorded against.
             raise _HeadMoved("") from exc
         # Check the head before resolving anything: a superseded attempt must
         # not resolve conversations against code it is not reviewing.
@@ -1288,11 +1273,14 @@ class ReviewEngine:
             try:
                 from mira.dashboard.api import _app_db
 
+                # Only a baseline recorded against this target branch: after
+                # a retarget, A..B misses files that differ only by target.
                 last_sha = _app_db.get_last_reviewed_sha(
                     pr_info.owner,
                     pr_info.repo,
                     pr_info.number,
                     platform=pr_info.platform,
+                    base_branch=pr_info.base_branch,
                 )
                 if last_sha and last_sha != pr_info.head_sha:
                     incremental = await self.provider.get_compare_diff(
@@ -1742,11 +1730,13 @@ class ReviewEngine:
                 from mira.dashboard.api import _app_db
                 from mira.dashboard.db import PRReviewProgress
 
+                # Progress for another target describes another diff: not merged.
                 prior = _app_db.get_pr_review_progress(
                     pr_info.owner,
                     pr_info.repo,
                     pr_info.number,
                     platform=pr_info.platform,
+                    base_branch=pr_info.base_branch,
                 )
                 prior_reviewed = set(prior.reviewed_paths) if prior else set()
                 prior_skipped = set(prior.skipped_paths) if prior else set()
@@ -1765,6 +1755,7 @@ class ReviewEngine:
                         reviewed_paths=sorted(new_reviewed),
                         skipped_paths=sorted(new_skipped),
                         chunk_index=(prior.chunk_index + 1) if prior else 1,
+                        base_branch=pr_info.base_branch,
                     ),
                     platform=pr_info.platform,
                 )
@@ -1785,6 +1776,7 @@ class ReviewEngine:
                     pr_info.number,
                     pr_info.head_sha,
                     platform=pr_info.platform,
+                    base_branch=pr_info.base_branch,
                 )
             except Exception as exc:
                 logger.debug("Failed to record last reviewed SHA: %s", exc)

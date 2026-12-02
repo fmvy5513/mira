@@ -355,10 +355,20 @@ async def run_pr_command(
     if is_review_rest:
         from mira.dashboard.api import _app_db
 
-        progress = _app_db.get_pr_review_progress(owner, repo, number, platform=platform)
+        try:
+            # Progress recorded against another target branch describes a
+            # different diff; resuming it would skip files the new diff has.
+            base = (await provider.get_pr_info(pr_url)).base_branch
+            progress = _app_db.get_pr_review_progress(
+                owner, repo, number, platform=platform, base_branch=base
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("review-rest on %s: progress unverifiable: %s", pr_url, exc)
+            progress = None
         if not progress:
-            # Nothing recorded (e.g. the earlier attempt raised before saving
-            # progress): there is nothing to resume, so run a full review.
+            # Nothing recorded for this target (e.g. the earlier attempt raised
+            # before saving progress, or the PR was retargeted): there is
+            # nothing to resume, so run a full review.
             logger.info("review-rest on %s has no recorded progress; full review", pr_url)
             is_review_rest = False
             is_review = True

@@ -2202,8 +2202,10 @@ class TestIncrementalDiff:
         )
         await engine.review_pr("https://github.com/o/r/pull/1")
 
+        pr_info = mock_provider.get_pr_info.return_value
+        # Keyed to the target branch: after a retarget it is no baseline.
         mock_db.set_last_reviewed_sha.assert_called_once_with(
-            "o", "r", 1, "HEAD_SHA", platform="github"
+            "o", "r", 1, "HEAD_SHA", platform="github", base_branch=pr_info.base_branch
         )
 
 

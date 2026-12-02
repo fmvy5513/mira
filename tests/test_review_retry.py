@@ -642,42 +642,90 @@ class TestRetryFollowups:
         assert result.superseded
         provider.post_review.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_retarget_mid_read_resets_the_incremental_baseline(
-        self, provider: AsyncMock, tmp_path, monkeypatch
-    ) -> None:
-        # Commit A was reviewed; the review of B stops on a retarget. The
-        # rerun the reply recommends must review the whole MR, not A..B.
+    @pytest.fixture
+    def app_db(self, tmp_path, monkeypatch):  # noqa: ANN001, ANN201
         from mira.dashboard import api
         from mira.dashboard.db import AppDatabase
-        from mira.exceptions import RevisionChanged
 
         monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
         monkeypatch.delenv("DATABASE_URL", raising=False)
         db = AppDatabase(url="", admin_password="admin")
         monkeypatch.setattr(api, "_app_db", db)
+        return db
+
+    def test_baseline_is_keyed_to_the_target_branch(self, app_db) -> None:  # noqa: ANN001
+        app_db.set_last_reviewed_sha("o", "r", 1, "a" * 40, base_branch="main")
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="main") == "a" * 40
+        # Commit A was reviewed against main; after a retarget it is no
+        # baseline, so the next review is the full new-target diff.
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="release") == ""
+        # Callers that do not ask about the target are unchanged.
+        assert app_db.get_last_reviewed_sha("o", "r", 1) == "a" * 40
+
+    def test_legacy_baseline_without_a_target_is_not_trusted(self, app_db) -> None:  # noqa: ANN001
+        app_db.set_last_reviewed_sha("o", "r", 1, "a" * 40)
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="main") == ""
+
+    def test_review_rest_progress_is_keyed_to_the_target_branch(self, app_db) -> None:  # noqa: ANN001
+        from mira.dashboard.db import PRReviewProgress
+
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=1,
+                total_paths=["a.py", "b.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=["b.py"],
+                base_branch="main",
+            )
+        )
+        kept = app_db.get_pr_review_progress("o", "r", 1, base_branch="main")
+        assert kept is not None and kept.skipped_paths == ["b.py"] and kept.base_branch == "main"
+        assert app_db.get_pr_review_progress("o", "r", 1, base_branch="release") is None
+        assert app_db.get_pr_review_progress("o", "r", 1) is not None
+
+    @pytest.mark.asyncio
+    async def test_superseded_attempts_delete_no_progress(
+        self, provider: AsyncMock, app_db
+    ) -> None:  # noqa: ANN001
+        # A source-only push or a dry run must not lose saved progress; the
+        # target key, not a delete, is what keeps a retarget from reusing it.
+        from mira.exceptions import RevisionChanged
+
         info = provider.get_pr_info.return_value
-        db.set_last_reviewed_sha(info.owner, info.repo, info.number, "a" * 40)
+        app_db.set_last_reviewed_sha(
+            info.owner, info.repo, info.number, "a" * 40, base_branch=info.base_branch
+        )
         provider.get_pr_diff.side_effect = RevisionChanged("MR source or target changed")
         result = await _engine(provider).review_pr("https://github.com/o/r/pull/1")
         assert result.superseded
-        assert db.get_last_reviewed_sha(info.owner, info.repo, info.number) == ""
+        assert (
+            app_db.get_last_reviewed_sha(
+                info.owner, info.repo, info.number, base_branch=info.base_branch
+            )
+            == "a" * 40
+        )
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("moved", ["base", "head"])
-    async def test_only_a_target_mismatch_resets_the_baseline(
-        self, provider: AsyncMock, moved: str
-    ) -> None:
-        engine = _engine(provider)
-        info = provider.get_pr_info.return_value
-        if moved == "base":
-            engine.expected_base_branch = "not-" + info.base_branch
-        else:
-            engine.expected_head_sha = "oldsha"
-        with patch("mira.dashboard.api._app_db") as db:
-            result = await engine.review_pr("https://github.com/o/r/pull/1")
-        assert result.superseded
-        assert db.delete_pr_review_progress.called is (moved == "base")
+    def test_engine_keys_every_progress_read_and_write_to_the_target(self) -> None:
+        # Each engine call that reads or records review progress must pass
+        # the current target branch, or a retarget reuses the old diff's state.
+        import ast
+        import inspect
+
+        import mira.core.engine as engine_module
+
+        names = {"get_last_reviewed_sha", "get_pr_review_progress", "set_last_reviewed_sha"}
+        calls = [
+            node
+            for node in ast.walk(ast.parse(inspect.getsource(engine_module)))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in names
+        ]
+        assert len(calls) == 4
+        for call in calls:
+            assert "base_branch" in {kw.arg for kw in call.keywords}, call.func.attr
 
     @pytest.mark.asyncio
     async def test_other_provider_errors_still_fail(self, provider: AsyncMock) -> None:
