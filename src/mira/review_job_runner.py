@@ -327,27 +327,31 @@ async def recover_interrupted_jobs(
 
     def retired_without_lookup(job: review_jobs.ReviewJob) -> bool | None:
         """Close a job the current policy will not resume, before any GitHub
-        call. True: closed or no longer ours; None: policy unreadable."""
-        current = review_jobs.get_job(db, job.id)
-        if current is None or not review_jobs.is_left(current, started):
-            return True
+        call. True: closed or no longer ours; None: the job database or the
+        policy could not be read, so the job is left for a later pass."""
         try:
+            current = review_jobs.get_job(db, job.id)
+            if current is None or not review_jobs.is_left(current, started):
+                return True
+            reviewed = _already_reviewed(current, db)
             policy = load_config(require_dashboard=True)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Policy unreadable, job %s deferred: %s", job.id, review_jobs.error_code(exc)
+                "Preflight read failed, job %s deferred: %s", job.id, review_jobs.error_code(exc)
             )
             return None
-        if _already_reviewed(current, db):
-            close(current, review_jobs.DONE)
+        # Closed against the version recovery listed (``job``): a row a
+        # webhook touched while the checks were being cleaned up is left alone.
+        if reviewed:
+            close(job, review_jobs.DONE)
             return True
         if not policy.jobs.resume_on_startup:
             # Not resumed, but not left "active" either: that would block the
             # sweep from ever retrying this head.
-            close(current, review_jobs.ABANDONED, "RESUME_OFF")
+            close(job, review_jobs.ABANDONED, "RESUME_OFF")
             return True
         if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
-            close(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
+            close(job, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
             return True
         return False
 

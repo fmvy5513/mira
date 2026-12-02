@@ -1221,11 +1221,63 @@ class TestReviewRound10:
 
         provider = Touching(open_pr=_ref())
         monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_on_startup=False))
+        )
         stats = await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
         )
         assert _status(db, jid) == "queued"
         assert stats["abandoned"] == 0
+
+    async def test_retirement_leaves_a_running_row_a_redelivery_touched(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        # Claimed by the process before this one: still "left" whatever its version.
+        review_jobs._run(
+            db, "UPDATE review_jobs SET status='running', started_at=1 WHERE id=?", (jid,)
+        )
+
+        class Touching(FakeProvider):
+            async def list_check_run_starts(self, *a, **k):
+                review_jobs._run(
+                    db, "UPDATE review_jobs SET updated_at=? WHERE id=?", (time.time() + 1, jid)
+                )
+                return [], True
+
+        provider = Touching(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        monkeypatch.setattr(
+            runner, "load_config", lambda **_: MiraConfig(jobs=JobsConfig(resume_on_startup=False))
+        )
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        assert _status(db, jid) == "running"
+        assert stats["abandoned"] == 0
+
+    async def test_a_failed_preflight_read_defers_the_job(self, db, app_auth, monkeypatch):
+        jid = _job(db, source=review_jobs.RETARGET_SOURCE)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        real_get = review_jobs.get_job
+        state = {"fail": True}
+
+        def get_job(d, job_id):
+            if state["fail"]:
+                state["fail"] = False
+                raise RuntimeError("db read failed")
+            return real_get(d, job_id)
+
+        monkeypatch.setattr(review_jobs, "get_job", get_job)
+        handler = AsyncMock()
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_not_awaited()
+        assert stats["deferred"] == 1
+        assert _status(db, jid) == "queued"
 
 
 class TestReviewRound11:
