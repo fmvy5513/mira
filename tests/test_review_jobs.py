@@ -1638,6 +1638,43 @@ async def test_the_sweep_rereads_its_policy_after_recovery(monkeypatch):
 
 
 class TestPolicyOutage:
+    async def test_a_requeued_row_whose_close_failed_is_closed_later(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        monkeypatch.setattr(runner, "_owed_closes", {})
+        real_close = review_jobs.close_if_left
+        real_get = review_jobs.get_job
+        state = {"fail": True, "reads": 0}
+
+        def get_job(d, job_id):
+            state["reads"] += 1
+            if state["reads"] == 2 and state["fail"]:  # the read after requeue
+                raise RuntimeError("db read failed")
+            return real_get(d, job_id)
+
+        def close_if_left(*a, **k):
+            if state["fail"]:
+                raise RuntimeError("db write failed")
+            return real_close(*a, **k)
+
+        monkeypatch.setattr(review_jobs, "get_job", get_job)
+        monkeypatch.setattr(review_jobs, "close_if_left", close_if_left)
+        stats = await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        assert stats.get("incomplete") == 1
+        assert _status(db, jid) == "queued"
+        assert jid in runner._owed_closes
+        state["fail"] = False
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=AsyncMock()
+        )
+        assert _status(db, jid) == "abandoned"
+        assert runner._owed_closes == {}
+
     async def test_a_failed_close_keeps_recovery_pending(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref())
@@ -1662,11 +1699,9 @@ class TestPolicyOutage:
         real_time = time.time
         state = {"later": 0.0}
         monkeypatch.setattr(runner.time, "time", lambda: real_time() + state["later"])
-        real_policy = runner.load_config
-
         def policy(**kw):
             state["later"] = 2 * 3600  # an earlier resumed review ran long
-            return real_policy(**kw)
+            return MiraConfig(jobs=JobsConfig(resume_max_age_hours=1))
 
         monkeypatch.setattr(runner, "load_config", policy)
         handler = AsyncMock()

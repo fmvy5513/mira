@@ -217,6 +217,7 @@ async def recover_interrupted_jobs(
     started = cutoff if cutoff is not None else time.time()
     checks_before = min(started, review_jobs.PROCESS_STARTED)
     await _retry_open_checks(app_auth, bot_name, db, stats)
+    _settle_owed_closes(db, stats)
     try:
         jobs = [j for j in review_jobs.list_active(db) if j.created_at <= started]
         wait = review_jobs.PROCESS_STARTED + review_jobs.TAKEOVER_GRACE_SECONDS - time.time()
@@ -280,9 +281,12 @@ async def recover_interrupted_jobs(
             )
         except Exception as exc:  # noqa: BLE001
             # The row is still active and would block the sweep: a later
-            # recovery pass must try again.
+            # recovery pass must try again. A row this pass requeued is newer
+            # than the cutoff, so it is remembered by the version it holds.
             logger.warning("Could not close job %s: %s", job.id, review_jobs.error_code(exc))
             stats["incomplete"] = 1
+            if seen is not True and seen is not None and left_before > started:
+                _owed_closes[job.id] = seen
             return
         if done and status == review_jobs.ABANDONED:
             stats["abandoned"] += 1
@@ -346,8 +350,12 @@ async def recover_interrupted_jobs(
                 )
                 stats["deferred"] += 1
                 continue
-            if time.time() - current.created_at > max_age:
-                # It aged past the limit while earlier resumed reviews ran.
+            # It may have aged past the limit (the limit as it is now) while
+            # earlier resumed reviews ran; a finished review still wins.
+            if _already_reviewed(current, db):
+                close(current, review_jobs.DONE)
+                continue
+            if time.time() - current.created_at > policy.jobs.resume_max_age_hours * 3600:
                 close(current, review_jobs.ABANDONED, "NOT_RESUMED_STALE")
                 continue
             outcome = _resume_outcome(current, ref, db, policy, names, bot_name)
@@ -406,6 +414,31 @@ async def recover_interrupted_jobs(
                 )
     logger.info("Review job recovery: %s", stats)
     return stats
+
+
+# Rows recovery requeued, then failed to close (job id -> the version the
+# requeue wrote). A later pass cannot take them for interrupted ones (they are
+# newer than its cutoff), so they are closed from here, by that version.
+_owed_closes: dict[int, float] = {}
+
+
+def _settle_owed_closes(db: Any, stats: dict[str, int]) -> None:
+    for job_id, version in list(_owed_closes.items()):
+        try:
+            review_jobs.close_if_left(
+                db,
+                job_id,
+                review_jobs.ABANDONED,
+                "RECOVERY_ERROR",
+                version,
+                seen_updated_at=version,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not close job %s: %s", job_id, review_jobs.error_code(exc))
+            stats["incomplete"] = 1
+            continue
+        # Closed, or changed since (a webhook took it): either way not ours.
+        del _owed_closes[job_id]
 
 
 # After this long, an in-progress check from a cutoff's own second is stale.
