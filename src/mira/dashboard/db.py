@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS pr_review_progress (
     -- unknown) target describes another diff and is ignored.
     reviewed_base TEXT NOT NULL DEFAULT '',
     progress_base TEXT NOT NULL DEFAULT '',
+    -- Head SHA the path lists were recorded at (a coverage claim needs it).
+    progress_head TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (platform, owner, repo, pr_number)
 );
@@ -286,6 +288,7 @@ CREATE TABLE IF NOT EXISTS pr_review_progress (
     last_reviewed_sha TEXT NOT NULL DEFAULT '',
     reviewed_base TEXT NOT NULL DEFAULT '',
     progress_base TEXT NOT NULL DEFAULT '',
+    progress_head TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (platform, owner, repo, pr_number)
 );
@@ -407,6 +410,7 @@ class PRReviewProgress:
     chunk_index: int = 0  # how many review passes have run for this PR
     updated_at: float = 0.0
     base_branch: str = ""  # target branch the paths above were recorded against
+    head_sha: str = ""  # head the paths above were recorded at
 
     @property
     def is_complete(self) -> bool:
@@ -577,7 +581,7 @@ class AppDatabase:
             self._sqlite_conn.execute(
                 "ALTER TABLE pr_review_progress ADD COLUMN last_reviewed_sha TEXT NOT NULL DEFAULT ''"
             )
-        for col in ("reviewed_base", "progress_base"):
+        for col in ("reviewed_base", "progress_base", "progress_head"):
             if progress_cols and col not in progress_cols:
                 self._sqlite_conn.execute(
                     f"ALTER TABLE pr_review_progress ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
@@ -660,6 +664,10 @@ class AppDatabase:
                 cur.execute(
                     "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
                     "progress_base TEXT NOT NULL DEFAULT ''"
+                )
+                cur.execute(
+                    "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
+                    "progress_head TEXT NOT NULL DEFAULT ''"
                 )
                 cur.execute(
                     "ALTER TABLE pr_reviewers ADD COLUMN IF NOT EXISTS "
@@ -1776,14 +1784,15 @@ class AppDatabase:
             self._sqlite_conn.execute(
                 "INSERT INTO pr_review_progress "
                 "(platform, owner, repo, pr_number, total_paths, reviewed_paths, "
-                "skipped_paths, chunk_index, progress_base, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "skipped_paths, chunk_index, progress_base, progress_head, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(platform, owner, repo, pr_number) DO UPDATE SET "
                 "total_paths=excluded.total_paths, "
                 "reviewed_paths=excluded.reviewed_paths, "
                 "skipped_paths=excluded.skipped_paths, "
                 "chunk_index=excluded.chunk_index, "
                 "progress_base=excluded.progress_base, "
+                "progress_head=excluded.progress_head, "
                 "updated_at=excluded.updated_at",
                 (
                     platform,
@@ -1795,6 +1804,7 @@ class AppDatabase:
                     skipped,
                     progress.chunk_index,
                     progress.base_branch,
+                    progress.head_sha,
                     now,
                 ),
             )
@@ -1804,14 +1814,15 @@ class AppDatabase:
                 cur.execute(
                     "INSERT INTO pr_review_progress "
                     "(platform, owner, repo, pr_number, total_paths, reviewed_paths, "
-                    "skipped_paths, chunk_index, progress_base, updated_at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
+                    "skipped_paths, chunk_index, progress_base, progress_head, updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
                     "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
                     "total_paths=EXCLUDED.total_paths, "
                     "reviewed_paths=EXCLUDED.reviewed_paths, "
                     "skipped_paths=EXCLUDED.skipped_paths, "
                     "chunk_index=EXCLUDED.chunk_index, "
                     "progress_base=EXCLUDED.progress_base, "
+                    "progress_head=EXCLUDED.progress_head, "
                     "updated_at=NOW()",
                     (
                         platform,
@@ -1823,6 +1834,7 @@ class AppDatabase:
                         skipped,
                         progress.chunk_index,
                         progress.base_branch,
+                        progress.head_sha,
                     ),
                 )
 
@@ -1840,7 +1852,7 @@ class AppDatabase:
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
                 "SELECT total_paths, reviewed_paths, skipped_paths, chunk_index, updated_at, "
-                "progress_base "
+                "progress_base, progress_head "
                 "FROM pr_review_progress WHERE platform=? AND owner=? AND repo=? AND pr_number=?",
                 (platform, owner, repo, pr_number),
             ).fetchone()
@@ -1848,7 +1860,7 @@ class AppDatabase:
             with self._pg_cursor() as cur:
                 cur.execute(
                     "SELECT total_paths, reviewed_paths, skipped_paths, chunk_index, "
-                    "EXTRACT(EPOCH FROM updated_at), progress_base "
+                    "EXTRACT(EPOCH FROM updated_at), progress_base, progress_head "
                     "FROM pr_review_progress WHERE platform=%s AND owner=%s AND repo=%s AND pr_number=%s",
                     (platform, owner, repo, pr_number),
                 )
@@ -1867,6 +1879,7 @@ class AppDatabase:
             chunk_index=int(row[3]),
             updated_at=float(row[4] or 0),
             base_branch=str(row[5] or ""),
+            head_sha=str(row[6] or ""),
         )
 
     def get_last_reviewed_sha(

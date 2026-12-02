@@ -790,6 +790,148 @@ class TestRetryFollowups:
         for call in provider.post_comment.await_args_list:
             assert "already been covered" not in call.args[1]
 
+    def test_review_rest_progress_records_its_head(self, app_db) -> None:  # noqa: ANN001
+        from mira.dashboard.db import PRReviewProgress
+
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=1,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+                head_sha="c" * 40,
+            )
+        )
+        kept = app_db.get_pr_review_progress("o", "r", 1, base_branch="main")
+        assert kept is not None and kept.head_sha == "c" * 40
+
+    async def _review_rest(self, app_db, progress_head: str, current_head: str):  # noqa: ANN001, ANN202
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/994",
+            number=994,
+            owner="o",
+            repo="r",
+            head_sha=current_head,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=994,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+                head_sha=progress_head,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = info
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 994, info.url, "review-rest", "alice", "mira")
+        replies = [call.args[1] for call in provider.post_comment.await_args_list]
+        return engine, replies
+
+    @pytest.mark.asyncio
+    async def test_review_rest_claims_coverage_only_for_the_same_head(self, app_db) -> None:  # noqa: ANN001
+        engine, replies = await self._review_rest(app_db, "a" * 40, "a" * 40)
+        engine.review_pr.assert_not_awaited()
+        assert any("already been covered" in r for r in replies)
+
+    @pytest.mark.asyncio
+    async def test_review_rest_after_a_push_reviews_in_full(self, app_db) -> None:  # noqa: ANN001
+        engine, replies = await self._review_rest(app_db, "a" * 40, "b" * 40)
+        engine.review_pr.assert_awaited_once()
+        assert all("already been covered" not in r for r in replies)
+
+    @pytest.mark.asyncio
+    async def test_review_rest_with_unknown_coverage_head_reviews_in_full(self, app_db) -> None:  # noqa: ANN001
+        engine, replies = await self._review_rest(app_db, "", "a" * 40)
+        engine.review_pr.assert_awaited_once()
+        assert all("already been covered" not in r for r in replies)
+
+    @pytest.mark.asyncio
+    async def test_resumed_review_rest_retargeted_mid_review_reviews_in_full(self, app_db) -> None:  # noqa: ANN001
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/995",
+            number=995,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=995,
+                total_paths=["a.py", "b.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=["b.py"],
+                base_branch="main",
+                head_sha="a" * 40,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = info
+        engines = [MagicMock(), MagicMock()]
+        engines[0].review_pr = AsyncMock(return_value=ReviewResult(superseded=True))
+        engines[1].review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=2))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", side_effect=engines),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 995, info.url, "review-rest", "alice", "mira")
+        # The resume is bound to the target its path list belongs to ...
+        assert engines[0]._review_only_paths == {"b.py"}
+        assert engines[0].expected_base_branch == "main"
+        # ... and a superseded resume falls through to a full review.
+        engines[1].review_pr.assert_awaited_once()
+        assert not isinstance(getattr(engines[1], "_review_only_paths", None), set)
+
+    def test_dependent_visibility_needs_every_platform_public(self) -> None:
+        from types import SimpleNamespace
+
+        from mira.core.engine import dependent_private_any_platform
+
+        db = MagicMock()
+        pub = SimpleNamespace(private=False)
+        db.get_repo_any_platform.return_value = [pub]
+        assert dependent_private_any_platform(db, "o/r") is False
+        # Same path on another platform marked private: not known public.
+        db.get_repo_any_platform.return_value = [pub, SimpleNamespace(private=True)]
+        assert dependent_private_any_platform(db, "o/r") is None
+        db.get_repo_any_platform.return_value = [pub, SimpleNamespace(private=None)]
+        assert dependent_private_any_platform(db, "o/r") is None
+        db.get_repo_any_platform.return_value = []
+        assert dependent_private_any_platform(db, "o/r") is None
+        assert dependent_private_any_platform(db, "no-slash") is None
+
     def test_engine_keys_every_progress_read_and_write_to_the_target(self) -> None:
         # Each engine call that reads or records review progress must pass
         # the current target branch, or a retarget reuses the old diff's state.

@@ -155,6 +155,8 @@ async def run_pr_review(
         )
         engine.expected_head_sha = expected_head_sha
         engine.expected_base_branch = expected_base_branch
+        # Use this attempt's verified visibility even if caching it fails.
+        engine.repo_private = is_private
         if full_diff:
             engine._force_full_diff = True  # type: ignore[attr-defined]
         if retry is not None:
@@ -375,10 +377,14 @@ async def run_pr_command(
 
     if is_review_rest and progress is not None and not progress.skipped_paths:
         pr_info_for_reply = await provider.get_pr_info(pr_url)
-        if pr_info_for_reply.base_branch != progress.base_branch:
-            # Retargeted since the progress was read: the coverage it records
-            # is of another diff, so review the current one instead.
-            logger.info("review-rest on %s: target changed; full review", pr_url)
+        if (
+            pr_info_for_reply.base_branch != progress.base_branch
+            or not progress.head_sha
+            or pr_info_for_reply.head_sha != progress.head_sha
+        ):
+            # Retargeted or pushed since the coverage was recorded (or its head
+            # is unknown): it is of another diff, so review the current one.
+            logger.info("review-rest on %s: PR changed since coverage; full review", pr_url)
             is_review_rest = False
             is_review = True
         else:
@@ -399,6 +405,9 @@ async def run_pr_command(
             security_llm=security_llm,
         )
         engine._review_only_paths = set(progress.skipped_paths)  # type: ignore[attr-defined]
+        # The path list belongs to this target: a retarget makes the engine
+        # return superseded instead of reviewing the new diff through it.
+        engine.expected_base_branch = progress.base_branch
         if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
             logger.info("Review already in progress for %s, skipping", pr_url)
             await _reply_to_command(provider, pr_url, _manual_review_reply(None, actor, ""))
@@ -422,10 +431,16 @@ async def run_pr_command(
                 ),
             )
             raise
-        await _reply_to_command(
-            provider, pr_url, _manual_review_reply(result, actor, f"@{bot_name}")
-        )
-    elif is_review:
+        if getattr(result, "superseded", False):
+            # Retargeted after the progress was read: drop the stale path list
+            # and review the current target in full.
+            logger.info("review-rest on %s: target changed mid-review; full review", pr_url)
+            is_review = True
+        else:
+            await _reply_to_command(
+                provider, pr_url, _manual_review_reply(result, actor, f"@{bot_name}")
+            )
+    if is_review:
         engine = ReviewEngine(
             config=config,
             llm=llm,
@@ -458,7 +473,7 @@ async def run_pr_command(
         await _reply_to_command(
             provider, pr_url, _manual_review_reply(result, actor, f"@{bot_name}")
         )
-    else:
+    elif not is_review_rest:
         pr_info = await provider.get_pr_info(pr_url)
         diff_text = await provider.get_pr_diff(pr_info)
         messages = build_conversation_prompt(

@@ -7,7 +7,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mira.core.git_snapshot import GitSnapshot
@@ -604,6 +604,22 @@ def filter_blast_radius_for_visibility(
     return [d for d in dependents if dependent_private(d["repo"]) is False]
 
 
+def dependent_private_any_platform(db: Any, name: str) -> bool | None:
+    """Visibility of a blast-radius dependent named "owner/repo".
+
+    The relationship edge does not say which platform the dependent is on, so
+    it is known public (False) only if every repo with that path, on any
+    platform, is known public. Anything else is unknown (None).
+    """
+    parts = name.split("/", 1)
+    if len(parts) != 2:
+        return None
+    recs = db.get_repo_any_platform(*parts)
+    if not recs or any(r.private is not False for r in recs):
+        return None
+    return False
+
+
 class ReviewEngine:
     """Orchestrates the full PR review pipeline."""
 
@@ -638,6 +654,9 @@ class ReviewEngine:
         self.expected_head_sha: str = ""
         # When set, also only against this target branch (GitLab retries).
         self.expected_base_branch: str = ""
+        # Visibility of the reviewed repo verified for this attempt; it beats
+        # the dashboard cache, whose write may have failed or be stale.
+        self.repo_private: bool | None = None
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
@@ -1510,14 +1529,17 @@ class ReviewEngine:
                             from mira.dashboard.api import _app_db
 
                             def _dep_private(name: str) -> bool | None:
-                                parts = name.split("/", 1)
-                                rec = _app_db.get_repo(*parts) if len(parts) == 2 else None
-                                return rec.private if rec else None
+                                return dependent_private_any_platform(_app_db, name)
 
-                            reviewed = _app_db.get_repo(pr_info.owner, pr_info.repo)
+                            reviewed_private = self.repo_private
+                            if reviewed_private is None:
+                                reviewed = _app_db.get_repo(
+                                    pr_info.owner, pr_info.repo, platform=pr_info.platform
+                                )
+                                reviewed_private = reviewed.private if reviewed else None
                             kept = filter_blast_radius_for_visibility(
                                 dependents,
-                                reviewed.private if reviewed else None,
+                                reviewed_private,
                                 _dep_private,
                             )
                             if len(kept) != len(dependents):
@@ -1756,6 +1778,7 @@ class ReviewEngine:
                         skipped_paths=sorted(new_skipped),
                         chunk_index=(prior.chunk_index + 1) if prior else 1,
                         base_branch=pr_info.base_branch,
+                        head_sha=pr_info.head_sha,
                     ),
                     platform=pr_info.platform,
                 )
@@ -1768,7 +1791,8 @@ class ReviewEngine:
         # nothing to compare against and falls back to a full review. Never
         # after an incomplete review: narrowing a later review to commits
         # since this head would skip the files that failed here.
-        if pr_info.head_sha and not result.failed_paths:
+        carried = self.retry_info.state.carried_failures if self.retry_info else []
+        if pr_info.head_sha and not result.failed_paths and not carried:
             try:
                 from mira.dashboard.api import _app_db
 

@@ -2241,6 +2241,41 @@ class TestIncrementalDiff:
         await engine.review_pr("https://github.com/o/r/pull/1")
         mock_db.set_last_reviewed_sha.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_carried_failures_are_not_anchored(self, monkeypatch):
+        """A retry that succeeds still leaves earlier non-retryable failures
+        unreviewed, so its head is no baseline either."""
+        from mira.core.engine import ReviewEngine
+        from mira.core.review_retry import RetryAttempt, RetryState
+        from mira.models import ChunkFailure, ReviewResult
+
+        mock_provider = self._provider_with_threads_and_compare(threads=[])
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="")
+        mock_db.get_repo = MagicMock(return_value=None)
+        mock_db.set_last_reviewed_sha = MagicMock()
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+
+        async def fake_internal(self, diff_text, **kwargs):
+            return ReviewResult(comments=[], summary="")
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        engine = ReviewEngine(
+            config=MiraConfig(),
+            llm=AsyncMock(),
+            provider=mock_provider,
+            bot_name="mira",
+        )
+        engine.retry_info = RetryAttempt(
+            number=2,
+            max_attempts=3,
+            state=RetryState(
+                carried_failures=[ChunkFailure(chunk_index=0, paths=["big.py"], reason="budget")]
+            ),
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        mock_db.set_last_reviewed_sha.assert_not_called()
+
 
 class TestSelfCritique:
     """Second-pass critique drops confidently-wrong findings before posting."""
