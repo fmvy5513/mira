@@ -26,16 +26,16 @@ def auth():  # noqa: ANN201
     return a
 
 
-def _payload(actor: str = "alice") -> dict:
+def _payload(actor: str = "alice", action: str = "open", head: str = HEAD) -> dict:
     return {
         "object_kind": "merge_request",
         "object_attributes": {
             "iid": 7,
-            "action": "open",
+            "action": action,
             "target_branch": "main",
             "url": URL,
             "title": "t",
-            "last_commit": {"id": HEAD},
+            "last_commit": {"id": head} if head else {},
         },
         "project": {"path_with_namespace": "g/p", "web_url": "https://gitlab.com/g/p"},
         "user": {"username": actor},
@@ -74,7 +74,7 @@ def _cfg(sync: bool = True, allowed=None, blocked=None) -> MiraConfig:  # noqa: 
     return cfg
 
 
-async def _run(auth, provider, review, cfg=None, policy=None, actor="alice") -> AsyncMock:  # noqa: ANN001
+async def _run(auth, provider, review, cfg=None, policy=None, actor="alice", **event) -> AsyncMock:  # noqa: ANN001
     sleep = AsyncMock()
     load = MagicMock(return_value=cfg or _cfg())
     strict = policy if policy is not None else MagicMock(return_value=None)
@@ -86,7 +86,7 @@ async def _run(auth, provider, review, cfg=None, policy=None, actor="alice") -> 
         patch(f"{RR}.load_config", new=load),
         patch(f"{RR}.repo_policy_json_strict", new=strict),
     ):
-        await gw.handle_merge_request(_payload(actor), auth, "mira-bot")
+        await gw.handle_merge_request(_payload(actor, **event), auth, "mira-bot")
     return sleep
 
 
@@ -235,6 +235,11 @@ async def test_moved_head_with_push_reviews_starts_a_fresh_full_review(auth):
     assert second["retry"].number == 1
     assert second["retry"].resume_paths is None
     assert second["retry"].state.carried_failures == []
+    assert second["full_diff"] is True
+    assert second["expected_base_branch"] == "main"
+    first = review.await_args_list[0].kwargs
+    assert first["full_diff"] is False
+    assert first["expected_base_branch"] == "main"
     assert review.await_args_list[1].args[5] is None
     provider.post_comment.assert_not_called()
 
@@ -258,6 +263,70 @@ async def test_moved_head_is_reported_when_the_push_is_not_ours(auth, cfg):
     await _run(auth, provider, review, cfg=cfg)
     assert review.await_count == 1
     assert "new commits" in _note(provider)
+
+
+def _superseded():  # noqa: ANN202
+    from mira.models import ReviewResult
+
+    return ReviewResult(summary="", skipped_reason="Superseded", superseded=True)
+
+
+@pytest.mark.asyncio
+async def test_engine_superseded_head_starts_a_fresh_review(auth):
+    provider = _provider(_info(head=NEW))
+    review = AsyncMock(side_effect=[_superseded(), None])
+    await _run(auth, provider, review, cfg=_cfg(sync=True))
+    assert review.await_count == 2
+    second = review.await_args_list[1].kwargs
+    assert second["expected_head_sha"] == NEW
+    assert second["full_diff"] is True
+    provider.post_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_engine_superseded_head_is_reported_without_push_reviews(auth):
+    provider = _provider(_info(head=NEW))
+    review = AsyncMock(return_value=_superseded())
+    await _run(auth, provider, review, cfg=_cfg(sync=False))
+    assert review.await_count == 1
+    assert "new commits" in _note(provider)
+
+
+@pytest.mark.asyncio
+async def test_engine_superseded_retarget_is_reported(auth):
+    provider = _provider(_info(base="release"))
+    review = AsyncMock(return_value=_superseded())
+    await _run(auth, provider, review)
+    assert review.await_count == 1
+    assert "target branch changed" in _note(provider)
+
+
+@pytest.mark.asyncio
+async def test_engine_superseded_then_closed_is_silent(auth):
+    provider = _provider(_info(state="closed", head=NEW))
+    review = AsyncMock(return_value=_superseded())
+    await _run(auth, provider, review)
+    assert review.await_count == 1
+    provider.post_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_push_triggered_retry_respects_disabled_push_reviews(auth):
+    provider = _provider()
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    await _run(auth, provider, review, cfg=_cfg(sync=False), action="update")
+    assert review.await_count == 1
+    provider.post_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_retry_without_event_head_is_reported_not_run_unbound(auth):
+    provider = _provider()
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    await _run(auth, provider, review, head="")
+    assert review.await_count == 1
+    assert review.await_args.kwargs["expected_head_sha"] == ""
+    assert "could not be verified" in _note(provider)
 
 
 @pytest.mark.asyncio

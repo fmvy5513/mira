@@ -597,6 +597,24 @@ class TestRetryFollowups:
         provider.start_check_run.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_attempt_for_a_retargeted_mr_reviews_nothing(self, provider: AsyncMock) -> None:
+        # Same head, different target: resume paths from the old diff must not run.
+        engine = _engine(provider)
+        engine.expected_base_branch = "not-" + provider.get_pr_info.return_value.base_branch
+        engine._review_pr = AsyncMock()  # type: ignore[method-assign]
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        engine._review_pr.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_matching_base_branch_reviews_normally(self, provider: AsyncMock) -> None:
+        engine = _engine(provider)
+        engine.expected_base_branch = provider.get_pr_info.return_value.base_branch
+        engine._review_pr = AsyncMock(return_value=ReviewResult())  # type: ignore[method-assign]
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        engine._review_pr.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_head_moved_during_diff_read_posts_nothing(self, provider: AsyncMock) -> None:
         import dataclasses
 

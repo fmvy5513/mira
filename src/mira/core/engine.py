@@ -631,6 +631,8 @@ class ReviewEngine:
         self.retry_info: RetryAttempt | None = None
         # When set, the attempt reviews only this head commit (webhook retries).
         self.expected_head_sha: str = ""
+        # When set, also only against this target branch (GitLab retries).
+        self.expected_base_branch: str = ""
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
@@ -1038,9 +1040,9 @@ class ReviewEngine:
             self.expected_head_sha
             and pr_info.head_sha
             and pr_info.head_sha != self.expected_head_sha
-        ):
-            # The head moved after this attempt was queued; the newer head gets
-            # its own review, so this one reviews nothing.
+        ) or (self.expected_base_branch and pr_info.base_branch != self.expected_base_branch):
+            # The head (or target) moved after this attempt was queued; the
+            # caller decides what the new revision gets, so this reviews nothing.
             logger.info("Review of %s superseded by a newer head commit", pr_url)
             held = self.retry_info.state.check_run_id if self.retry_info else None
             # The held check belongs to the commit this attempt was for, not to

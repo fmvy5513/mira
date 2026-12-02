@@ -139,6 +139,8 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
             target_branch=attrs.get("target_branch", "") or "",
             # The actor the dispatcher checked against the author filters.
             actor=payload.get("user", {}).get("username", "") or payload.get("user_username", ""),
+            # A push-triggered review stays gated on review_on_synchronize.
+            push_triggered=attrs.get("action") == "update",
         )
     except Exception as exc:
         logger.exception("Error handling GitLab merge_request event for %s/%s!%s", owner, repo, iid)

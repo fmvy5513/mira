@@ -111,6 +111,7 @@ async def run_pr_review(
     retry: RetryAttempt | None = None,
     expected_head_sha: str = "",
     full_diff: bool = False,
+    expected_base_branch: str = "",
 ) -> ReviewResult | None:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -153,6 +154,7 @@ async def run_pr_review(
             security_llm=security_llm,
         )
         engine.expected_head_sha = expected_head_sha
+        engine.expected_base_branch = expected_base_branch
         if full_diff:
             engine._force_full_diff = True  # type: ignore[attr-defined]
         if retry is not None:
