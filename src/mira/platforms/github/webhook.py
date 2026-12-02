@@ -758,15 +758,28 @@ async def handle_pull_request(
             if info is None:
                 return False
             # Automatic-review eligibility may have changed during the backoff.
-            cfg = load_config()
+            # Read strictly: an unreadable dashboard or per-repo policy is not
+            # permission to retry now; the job is deferred, not closed.
+            try:
+                cfg = load_config(require_dashboard=True)
+                branch_off = base_branch_is_filtered(
+                    repo_full,
+                    info.base_branch,
+                    cfg,
+                    repo_policy_json_strict(owner, repo, "github"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Policy unreadable before retrying %s: %s", pr_url, type(exc).__name__
+                )
+                policy_unknown[0] = True
+                return False
             # A recovered or swept job may not know its sender: with filters
             # set, an unknown sender is not authorized.
             filters = (cfg.filter.allowed_authors, cfg.filter.blocked_authors)
             if any(filters) and (not sender or author_is_filtered(sender, *filters)):
                 return False
-            if base_branch_is_filtered_for_repo(
-                owner, repo, info.base_branch, cfg, platform="github"
-            ):
+            if branch_off:
                 return False
             return not await _ignored(info)
 
@@ -813,6 +826,7 @@ async def handle_pull_request(
                 on_abandon=_abandon,
             )
 
+        policy_unknown = [False]
         result = await _run()
         deferred = False
         # Another review holds the PR's slot (a delayed delivery for an older
@@ -874,6 +888,9 @@ async def handle_pull_request(
             result = await _run()
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
+        if result is None and policy_unknown[0]:
+            # A retry was dropped only because the policy could not be read.
+            deferred = True
         if deferred and (owned or unclaimed):
             # Only the attempt this handler holds; lost ownership is the
             # winner's to close.

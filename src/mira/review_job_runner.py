@@ -205,13 +205,14 @@ async def recover_interrupted_jobs(
     handler: PayloadHandler | None = None,
     cutoff: float | None = None,
     defer_resume: bool = False,
-    only_ids: set[int] | None = None,
+    only_ids: dict[int, float] | None = None,
 ) -> dict[str, int]:
     """Resume or close the jobs a previous process left unfinished.
 
-    ``only_ids``: act on these rows only (jobs a live handler deferred for
-    want of a readable policy), leaving the closed-check retry and owed
-    closes to the regular passes.
+    ``only_ids`` (:func:`review_jobs.list_deferred`): act only on these
+    deferred rows, each only while still queued, deferred and at the listed
+    version; their own recorded checks are the only ones cancelled. The
+    closed-check retry and owed closes are left to the regular passes.
 
     ``defer_resume`` (the admin's policy cannot be read): checks are cleaned
     up but no job is resumed or closed; they are counted as ``deferred`` for
@@ -230,7 +231,8 @@ async def recover_interrupted_jobs(
     db = db or _db()
     stats = {"resumed": 0, "abandoned": 0, "checks_closed": 0, "deferred": 0}
     started = cutoff if cutoff is not None else time.time()
-    checks_before = min(started, review_jobs.PROCESS_STARTED)
+    # Targeted: no time-based cleanup (later checks may be a live claim's).
+    checks_before = 0.0 if only_ids is not None else min(started, review_jobs.PROCESS_STARTED)
     if only_ids is None:
         await _retry_open_checks(app_auth, bot_name, db, stats)
     if only_ids is not None:
@@ -249,7 +251,7 @@ async def recover_interrupted_jobs(
             for j in review_jobs.list_active(db)
             if j.created_at <= started
             and review_jobs.is_left(j, started)
-            and (only_ids is None or j.id in only_ids)
+            and (only_ids is None or review_jobs.is_deferred_as_listed(j, only_ids))
         ]
         wait = review_jobs.PROCESS_STARTED + review_jobs.TAKEOVER_GRACE_SECONDS - time.time()
         if wait > 0 and any(j.status == review_jobs.RUNNING for j in jobs):
@@ -261,7 +263,7 @@ async def recover_interrupted_jobs(
                 for j in review_jobs.list_active(db)
                 if j.created_at <= started
                 and review_jobs.is_left(j, started)
-                and (only_ids is None or j.id in only_ids)
+                and (only_ids is None or review_jobs.is_deferred_as_listed(j, only_ids))
             ]
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not list interrupted review jobs: %s", review_jobs.error_code(exc))
@@ -370,6 +372,8 @@ async def recover_interrupted_jobs(
             current = review_jobs.get_job(db, job.id)
             if current is None or not review_jobs.is_left(current, started):
                 return True
+            if only_ids is not None and not review_jobs.is_deferred_as_listed(current, only_ids):
+                return True  # claimed or changed since: not this pass's
             reviewed = _already_reviewed(current, db)
             policy = load_config(require_dashboard=True)
         except Exception as exc:  # noqa: BLE001
@@ -418,6 +422,10 @@ async def recover_interrupted_jobs(
                 )
                 stats["deferred"] += 1
                 continue
+            if only_ids is not None and ref is not None and ref.private is None:
+                # The live handler would not rerun on cached visibility.
+                stats["deferred"] += 1
+                continue
             # The row and the admin's filters as they are now: a webhook may
             # have taken it over meanwhile. Unreadable: the job is left as it
             # is for a later recovery pass, neither resumed nor abandoned.
@@ -425,6 +433,10 @@ async def recover_interrupted_jobs(
                 current = review_jobs.get_job(db, job.id)
                 if current is None or not review_jobs.is_left(current, started):
                     continue  # a live event's handler owns it
+                if only_ids is not None and not review_jobs.is_deferred_as_listed(
+                    current, only_ids
+                ):
+                    continue
                 policy = load_config(require_dashboard=True)
                 # The per-repo branch policy too: unreadable is not "none".
                 repo_policy = repo_policy_json_strict(job.owner, job.repo, "github")
@@ -902,6 +914,7 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
             # Rows whose claim and close both failed: closed once the job
             # database answers, so they stop blocking the sweep.
             review_jobs.retry_unclaimed_closes()
+            review_jobs.retry_deferrals()
             # Checks a failed cleanup left open are retried while running,
             # not only at the next restart. In the background: a slow backlog
             # must not delay the sweep; one retry pass at a time.
@@ -927,10 +940,17 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
             if policy is None:
                 continue
             cfg = policy
+            if not pending:
+                # Closes a targeted pass owed: startup recovery no longer
+                # runs to settle them.
+                with contextlib.suppress(Exception):
+                    _settle_owed_closes(_db(), {})
             # Jobs a live handler put back while the policy was unreadable.
+            ran_deferred = False
             try:
-                deferred = review_jobs.list_deferred_ids(_db())
+                deferred = review_jobs.list_deferred(_db())
                 if deferred:
+                    ran_deferred = True
                     await recover_interrupted_jobs(
                         app_auth,
                         bot_name,
@@ -942,6 +962,13 @@ async def run_forever(app_auth: Any, bot_name: str) -> None:
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Deferred job retry failed: %s", review_jobs.error_code(exc))
+            if ran_deferred:
+                # Those reviews may have run long: the sweep decides on the
+                # policy as it is after them.
+                policy = _strict_config()
+                if policy is None:
+                    continue
+                cfg = policy
             if not cfg.jobs.sweep_enabled:
                 continue
             try:

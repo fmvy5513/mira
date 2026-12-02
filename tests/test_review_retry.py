@@ -761,10 +761,12 @@ class TestRetryFollowups:
             patch("mira.platforms.github.webhook.run_pr_review", review),
             patch("mira.platforms.github.webhook.create_provider", return_value=gh),
             patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+            # The retry re-reads the policy strictly (dashboard + per-repo).
             patch(
-                "mira.platforms.github.webhook.base_branch_is_filtered_for_repo",
+                "mira.platforms.github.webhook.base_branch_is_filtered",
                 return_value=True,
             ),
+            patch("mira.platforms.github.webhook.repo_policy_json_strict", return_value=""),
             patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
         ):
             await handle_pull_request(_payload(), app_auth, "mira")
