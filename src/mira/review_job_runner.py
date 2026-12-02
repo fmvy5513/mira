@@ -49,8 +49,7 @@ def _provider(app_auth: Any, installation_id: int) -> Any:
     provider = create_provider(
         "github", partial(app_auth.get_installation_token, installation_id)
     )
-    app_id = getattr(app_auth, "app_id", None)
-    provider.app_id = app_id if isinstance(app_id, int) else None
+    provider.app_id_supplier = getattr(app_auth, "get_app_id", None)
     return provider
 
 
@@ -118,7 +117,11 @@ async def _close_checks(
         # left alone and the cleanup stays open for a later startup.
         runs, whole = await provider.list_check_run_starts(job.owner, job.repo, job.head_sha)
         run_ids = [rid for rid, start in runs if start + 1 <= started_before]
-        ambiguous = any(start <= started_before < start + 1 for _, start in runs)
+        # A run whose start GitHub does not give is not cancelled, but not
+        # forgotten either: it may be the dead process's.
+        ambiguous = any(
+            start <= started_before < start + 1 or start == float("inf") for _, start in runs
+        )
     except Exception as exc:  # noqa: BLE001 - best effort
         logger.warning(
             "Could not list check runs for %s/%s#%s: %s",

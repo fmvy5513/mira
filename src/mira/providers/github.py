@@ -263,8 +263,9 @@ class GitHubProvider(BaseProvider):
         if not token:
             raise ProviderError("GitHub token is required")
         self._token_supplier = _async_constant(token) if isinstance(token, str) else token
-        # Set by the caller: only check runs of this GitHub App are Mira's.
-        self.app_id: int | None = None
+        # Set by the caller: yields this GitHub App's id, since only its check
+        # runs are Mira's. Unset or unknown, check-run cleanup fails closed.
+        self.app_id_supplier: Callable[[], Awaitable[int | None]] | None = None
 
     async def _resolve_token(self) -> str:
         return await self._token_supplier()
@@ -700,11 +701,18 @@ class GitHubProvider(BaseProvider):
         """
         if not sha:
             return [], True
+        app_id = await self.app_id_supplier() if self.app_id_supplier else None
+        if app_id is None:
+            # Without it another app's check named "Mira" would be ours.
+            raise ProviderError("GitHub App id unknown: check runs not listed")
         token = await self._resolve_token()
         url = f"{_GITHUB_API_URL}/repos/{owner}/{repo}/commits/{sha}/check-runs"
-        params: dict[str, Any] = {"check_name": CHECK_RUN_NAME, "filter": "all", "per_page": 100}
-        if self.app_id is not None:
-            params["app_id"] = self.app_id
+        params: dict[str, Any] = {
+            "check_name": CHECK_RUN_NAME,
+            "filter": "all",
+            "per_page": 100,
+            "app_id": app_id,
+        }
         seen: dict[int, float] = {}
         whole = False
         for page in range(1, _CHECK_RUN_PAGES + 1):
@@ -721,8 +729,7 @@ class GitHubProvider(BaseProvider):
             for r in batch:
                 if "id" not in r or r.get("status") == "completed":
                     continue
-                app = (r.get("app") or {}).get("id")
-                if self.app_id is not None and app != self.app_id:
+                if (r.get("app") or {}).get("id") != app_id:
                     continue  # another app's check with the same name
                 seen[int(r["id"])] = _epoch(r.get("started_at"))
             if len(batch) < 100:

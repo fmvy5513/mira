@@ -1313,8 +1313,57 @@ async def test_check_run_listing_is_whole_scoped_and_stable(monkeypatch):
 
     monkeypatch.setattr(gh.httpx, "AsyncClient", Client)
     provider = gh.GitHubProvider("t")
-    provider.app_id = 7
+    with pytest.raises(gh.ProviderError):  # app id unknown: fail closed
+        await provider.list_check_run_starts("o", "r", "sha")
+    provider.app_id_supplier = AsyncMock(return_value=None)
+    with pytest.raises(gh.ProviderError):
+        await provider.list_check_run_starts("o", "r", "sha")
+    provider.app_id_supplier = AsyncMock(return_value=7)
     runs, whole = await provider.list_check_run_starts("o", "r", "sha")
     ids = {rid for rid, _ in runs}
     assert whole and 501 in ids and 500 not in ids and 502 not in ids and len(ids) == 101
     assert "status" not in seen_params[0] and seen_params[0]["app_id"] == 7
+
+
+class TestReviewRound12:
+    async def test_a_check_with_no_start_time_keeps_the_cleanup_open(
+        self, db, app_auth, monkeypatch
+    ):
+        jid = _job(db)
+        provider = FakeProvider(open_pr=_ref())
+        provider.start = float("inf")
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(resume_on_startup=False), db=db, handler=AsyncMock()
+        )
+        assert provider.finished == []
+        assert review_jobs.get_job(db, jid).check_open_before > 0
+
+    async def test_app_id_comes_from_github_not_the_configured_issuer(self, monkeypatch):
+        from mira.platforms.github import auth as gh_auth
+
+        class Resp:
+            status_code = 200
+
+            def json(self):
+                return {"id": 4242, "slug": "mira"}
+
+        class Client:
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, *a, **k):
+                return Resp()
+
+        monkeypatch.setattr(gh_auth.httpx, "AsyncClient", Client)
+        auth = gh_auth.GitHubAppAuth.__new__(gh_auth.GitHubAppAuth)
+        auth._app_id = "Iv1.abcdef"  # a client id
+        auth._resolved_app_id = None
+        monkeypatch.setattr(auth, "_generate_jwt", lambda: "jwt", raising=False)
+        assert await auth.get_app_id() == 4242

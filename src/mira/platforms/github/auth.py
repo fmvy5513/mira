@@ -42,12 +42,34 @@ class GitHubAppAuth:
         self._token_cache: dict[int, tuple[str, float]] = {}
         self._slug_fetched = False
         self._slug: str | None = None
+        self._resolved_app_id: int | None = None
 
-    @property
-    def app_id(self) -> int | None:
-        """The numeric GitHub App id, or None when it is not a number."""
-        raw = str(self._app_id).strip()
-        return int(raw) if raw.isdigit() else None
+    async def get_app_id(self) -> int | None:
+        """This App's numeric id, as ``GET /app`` reports it (cached).
+
+        The configured value may be a client id (``Iv1...``), which GitHub
+        accepts as the JWT issuer but which is not the id check runs carry.
+        ``None`` when it cannot be learned: callers must then fail closed.
+        """
+        if self._resolved_app_id is not None:
+            return self._resolved_app_id
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(
+                    f"{_GITHUB_API_URL}/app",
+                    headers={
+                        "Authorization": f"Bearer {self._generate_jwt()}",
+                        "Accept": "application/vnd.github+json",
+                    },
+                    timeout=10.0,
+                )
+            value = resp.json().get("id") if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Failed to fetch app id: %s", exc)
+            value = None
+        if isinstance(value, int) and not isinstance(value, bool):
+            self._resolved_app_id = value
+        return self._resolved_app_id
 
     async def get_token(self, scope: str | int | None = None) -> str:
         """PlatformAuth interface — GitHub mints a per-installation token."""
