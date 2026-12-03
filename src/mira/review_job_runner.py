@@ -43,8 +43,6 @@ logger = logging.getLogger(__name__)
 INTERRUPTED_TITLE = "Review interrupted"
 
 PayloadHandler = Callable[..., Awaitable[None]]
-# Review jobs whose review was not triggered by a push.
-_NOT_PUSH_SOURCES = frozenset({review_jobs.RETARGET_SOURCE, review_jobs.SWEEP_SOURCE})
 
 
 def _db() -> Any:
@@ -455,15 +453,17 @@ async def recover_interrupted_jobs(
                 # The per-repo branch policy too: unreadable is not "none".
                 repo_policy = repo_policy_json_strict(job.owner, job.repo, "github")
                 reviewed = _already_reviewed(current, db)
-                # With synchronize reviews off the sweep may only review a
-                # head an event accepted (the sweep's own rule, _skip_reason).
-                sync_off = (
-                    current.source == review_jobs.SWEEP_SOURCE
-                    and not policy.review.review_on_synchronize
-                    and not review_jobs.has_accepted_job_for_head(
-                        db, current.owner, current.repo, current.pr_number, current.head_sha
-                    )
-                )
+                # With synchronize reviews off a push review is not resumed,
+                # and the sweep may only review a head an event accepted (the
+                # sweep's own rule, _skip_reason). A retarget is never a push.
+                sync_off = False
+                if not policy.review.review_on_synchronize:
+                    if current.source == review_jobs.SWEEP_SOURCE:
+                        sync_off = not review_jobs.has_accepted_job_for_head(
+                            db, current.owner, current.repo, current.pr_number, current.head_sha
+                        )
+                    elif current.source != review_jobs.RETARGET_SOURCE:
+                        sync_off = bool(current.push_triggered)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Read failed, job %s deferred: %s", job.id, review_jobs.error_code(exc)
@@ -546,16 +546,16 @@ async def recover_interrupted_jobs(
             )
             logger.info("Resuming interrupted review %s/%s#%s", job.owner, job.repo, job.pr_number)
             handed_over = True
-            # The payload's action is synthetic ("synchronize"): a retarget or
-            # sweep review was never a push; any other job keeps the
-            # conservative reading (a push).
-            not_push = {"push_triggered": False} if requeued.source in _NOT_PUSH_SOURCES else {}
+            # The payload's action is synthetic ("synchronize"): pass the
+            # trigger the row stored (a retarget is never a push; rows from
+            # before the column read as a push).
+            push = bool(requeued.push_triggered) and not retarget
             if retarget:
                 await handler(
-                    payload, app_auth, bot_name, full_diff=True, job_id=job.id, **not_push
+                    payload, app_auth, bot_name, full_diff=True, job_id=job.id, push_triggered=push
                 )
             else:
-                await handler(payload, app_auth, bot_name, job_id=job.id, **not_push)
+                await handler(payload, app_auth, bot_name, job_id=job.id, push_triggered=push)
             stats["resumed"] += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -834,6 +834,11 @@ async def sweep_once(
             if reason:
                 stats["skipped"] += 1
                 continue
+            # A head no event accepted is reviewable only while synchronize
+            # reviews are on: its retries and outage replay re-check that.
+            push = not review_jobs.has_accepted_job_for_head(
+                db, rec.owner, rec.repo, ref.number, ref.head_sha
+            )
             job_id = review_jobs.record_job(
                 db,
                 owner=rec.owner,
@@ -843,6 +848,7 @@ async def sweep_once(
                 installation_id=rec.installation_id,
                 pr_title=ref.title,
                 source=review_jobs.SWEEP_SOURCE,
+                push_triggered=push,
             )
             if job_id is None:
                 continue
@@ -860,7 +866,7 @@ async def sweep_once(
                     app_auth,
                     bot_name,
                     job_id=job_id,
-                    push_triggered=False,
+                    push_triggered=push,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Sweep review failed: %s", review_jobs.error_code(exc))

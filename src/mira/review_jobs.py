@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     check_open_before DOUBLE PRECISION NOT NULL DEFAULT 0,
     check_run_id BIGINT NOT NULL DEFAULT 0,
-    open_check_runs TEXT NOT NULL DEFAULT ''
+    open_check_runs TEXT NOT NULL DEFAULT '',
+    push_triggered INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_review_jobs_pr ON review_jobs (platform, owner, repo, pr_number);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_jobs (status);
@@ -86,6 +87,10 @@ _ADD_CHECK_RUN = "ALTER TABLE review_jobs ADD COLUMN check_run_id BIGINT NOT NUL
 # apart from check_run_id, which a resumed attempt overwrites; cleared only
 # once a cleanup completes.
 _ADD_OPEN_RUNS = "ALTER TABLE review_jobs ADD COLUMN open_check_runs TEXT NOT NULL DEFAULT ''"
+# 1: the review stands for a push (gated on review_on_synchronize), so recovery
+# and outage replay re-check that setting. Rows from before the column read as
+# a push: the conservative reading.
+_ADD_PUSH = "ALTER TABLE review_jobs ADD COLUMN push_triggered INTEGER NOT NULL DEFAULT 1"
 # Not backfilled from check_run_id: that may be a resumed attempt's live check,
 # and both columns ship in the same release, so no stored cleanup predates it.
 # Moves an earlier build's 0/1 marker into the cutoff column, once: the old
@@ -110,7 +115,7 @@ class JobPersistError(Exception):
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, "
     "source, status, attempts, error_code, created_at, started_at, finished_at, sender, "
-    "updated_at, check_open_before, check_run_id, open_check_runs"
+    "updated_at, check_open_before, check_run_id, open_check_runs, push_triggered"
 )
 
 
@@ -163,6 +168,7 @@ class ReviewJob:
         "check_open_before",
         "check_run_id",
         "open_check_runs",
+        "push_triggered",
     )
 
     def __init__(self, row: Any) -> None:
@@ -195,6 +201,8 @@ def _ensure(db: Any) -> None:
             db._sqlite_conn.execute(_ADD_CHECK_RUN)
         if "open_check_runs" not in cols:
             db._sqlite_conn.execute(_ADD_OPEN_RUNS)
+        if "push_triggered" not in cols:
+            db._sqlite_conn.execute(_ADD_PUSH)
         if "check_open" in cols:
             db._sqlite_conn.execute(_COPY_OLD_CHECK_OPEN)
         db._sqlite_conn.commit()
@@ -207,6 +215,7 @@ def _ensure(db: Any) -> None:
             cur.execute(_ADD_CHECK_OPEN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_CHECK_RUN.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             cur.execute(_ADD_OPEN_RUNS.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
+            cur.execute(_ADD_PUSH.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS"))
             # The table the unqualified name resolves to, not any schema's.
             cur.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('review_jobs') "
@@ -264,14 +273,14 @@ def _insert(db: Any, params: tuple[Any, ...], supersede: list[int] | None = None
     _ensure(db)
     cols = (
         "platform, owner, repo, pr_number, head_sha, installation_id, pr_title, source, "
-        "status, attempts, created_at, updated_at, sender"
+        "status, attempts, created_at, updated_at, sender, push_triggered"
     )
     now = params[9]
     if _is_sqlite(db):
         conn = db._sqlite_conn
         try:
             cur = conn.execute(
-                f"INSERT INTO review_jobs ({cols}) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)", params
+                f"INSERT INTO review_jobs ({cols}) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?)", params
             )
             for old in supersede or ():
                 conn.execute(_SUPERSEDE_SQL, (SUPERSEDED, now, now, old))
@@ -289,7 +298,7 @@ def _insert(db: Any, params: tuple[Any, ...], supersede: list[int] | None = None
             + "status=%s, finished_at=%s, updated_at=%s "
             "WHERE id = ANY(%s) AND status IN ('queued','running')) "
             f"INSERT INTO review_jobs ({cols}) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s) RETURNING id",
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s,%s) RETURNING id",
             (SUPERSEDED, now, now, list(supersede or [])) + params,
         )
         row = cur.fetchone()
@@ -310,12 +319,14 @@ def record_job(
     platform: str = "github",
     sender: str = "",
     strict: bool = False,
+    push_triggered: bool = True,
 ) -> int | None:
     """Record an accepted review. Returns the job id, or ``None`` on failure.
 
     ``sender`` is the login of the event's sender, which the author filters
     apply to. ``strict`` raises :class:`JobPersistError` instead of returning
-    ``None`` when the database write fails.
+    ``None`` when the database write fails. ``push_triggered`` records whether
+    the review stands for a push, so recovery can re-check the push policy.
 
     An already-active job for the same SHA is reused (a webhook redelivery or
     a sweep must not stack a second row), with two exceptions:
@@ -357,8 +368,9 @@ def record_job(
             if job.source == SWEEP_SOURCE and source != SWEEP_SOURCE:
                 _run(
                     db,
-                    "UPDATE review_jobs SET source=?, sender=?, updated_at=? WHERE id=?",
-                    (source, sender, now, job.id),
+                    "UPDATE review_jobs SET source=?, sender=?, push_triggered=?, "
+                    "updated_at=? WHERE id=?",
+                    (source, sender, int(push_triggered), now, job.id),
                 )
             else:
                 _run(db, "UPDATE review_jobs SET updated_at=? WHERE id=?", (now, job.id))
@@ -379,6 +391,7 @@ def record_job(
                 now,
                 now,
                 sender,
+                int(push_triggered),
             ),
             supersede=replaced,
         )
@@ -746,6 +759,7 @@ def _record_from_payload(
         source=RETARGET_SOURCE if full_diff else "webhook",
         sender=(payload.get("sender") or {}).get("login", "") or "",
         strict=strict,
+        push_triggered=payload.get("action") == "synchronize",
     )
     return db, job_id
 
