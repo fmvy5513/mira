@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -68,13 +69,14 @@ _PUBLIC_DETAIL_VALUES = frozenset(
 )
 
 
-def _public_detail(detail: object) -> str | None:
-    """``code: x`` / ``type: x`` only when x is a known public identifier."""
-    if not isinstance(detail, str):
+def _public_detail(idents: object) -> str | None:
+    """``code: x`` or ``type: x`` for the first field whose value is a known public name."""
+    if not isinstance(idents, dict):
         return None
-    key, _, value = detail.partition(": ")
-    if key in ("code", "type") and value in _PUBLIC_DETAIL_VALUES:
-        return detail
+    for key in ("code", "type"):
+        value = idents.get(key)
+        if isinstance(value, str) and value in _PUBLIC_DETAIL_VALUES:
+            return f"{key}: {value}"
     return None
 
 
@@ -112,7 +114,7 @@ def describe_failure(exc: BaseException) -> tuple[int | None, str, str | None]:
     chain = _chain(exc)
     codes = {getattr(e, "code", None) for e in chain}
     detail = next(
-        (d for d in (_public_detail(getattr(e, "api_detail", None)) for e in chain) if d),
+        (d for d in (_public_detail(getattr(e, "api_idents", None)) for e in chain) if d),
         None,
     )
     if "completion_blocked" in codes:
@@ -203,7 +205,10 @@ def endpoint_key(role: str, api_style: str, model: str, base_url: str | None) ->
     if base_url:
         try:
             parts = urlsplit(base_url)
-            dest = f"{(parts.hostname or '').lower()}:{parts.port or ''}{parts.path.rstrip('/')}"
+            dest = (
+                f"{parts.scheme.lower()}://{(parts.hostname or '').lower()}"
+                f":{parts.port or ''}{parts.path.rstrip('/')}"
+            )
         except ValueError:
             dest = "?"
     return f"{role}|{api_style}|{model}|{dest}"
@@ -283,6 +288,17 @@ class HealthRegistry:
 registry = HealthRegistry()
 
 
+# Set by a provider that fails over to its legacy ``fallback_model`` inside one
+# call, so the wrapper can tell which model actually answered. A ContextVar:
+# one provider object serves many concurrent calls.
+_failed_over_from: ContextVar[BaseException | None] = ContextVar("_failed_over_from", default=None)
+
+
+def note_failover(primary_error: BaseException) -> None:
+    """Called by a provider the moment it turns to its ``fallback_model``."""
+    _failed_over_from.set(primary_error)
+
+
 class RecordingProvider:
     """Wraps the single provider of a deployment with no backups.
 
@@ -304,15 +320,18 @@ class RecordingProvider:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def _note(self, exc: BaseException | None) -> None:
+    def _note(self, exc: BaseException | None, *, fallback: bool = False) -> None:
         config = getattr(self._inner, "config", None)
         model = str(getattr(config, "model", "primary"))
+        if fallback:
+            model = str(getattr(config, "fallback_model", None) or model)
         api_style = str(getattr(config, "api_style", "") or "")
         base_url = getattr(config, "base_url", None)
+        role = "backup" if fallback else "primary"
         registry.record(
             "call",
-            endpoint_key("primary", api_style, model, base_url),
-            role="primary",
+            endpoint_key(role, api_style, model, base_url),
+            role=role,
             model=model,
             api_style=api_style,
             base_url=base_url,
@@ -320,12 +339,25 @@ class RecordingProvider:
         )
 
     async def _run(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        _failed_over_from.set(None)
         try:
             result = await getattr(self._inner, name)(*args, **kwargs)
         except Exception as exc:
-            self._note(exc)
+            primary_error = _failed_over_from.get()
+            if primary_error is not None:
+                # The fallback model was tried too and failed as well.
+                self._note(primary_error)
+                self._note(exc, fallback=True)
+            else:
+                self._note(exc)
             raise
-        self._note(None)
+        primary_error = _failed_over_from.get()
+        if primary_error is not None:
+            # The primary failed and the fallback model answered.
+            self._note(primary_error)
+            self._note(None, fallback=True)
+        else:
+            self._note(None)
         return result
 
     async def complete(self, *args: Any, **kwargs: Any) -> Any:

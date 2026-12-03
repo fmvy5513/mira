@@ -37,6 +37,8 @@ PROBE_TIMEOUT_SECONDS = 30
 PROBE_DEADLINE_SECONDS = 45
 DEFAULT_INTERVAL_HOURS = 24.0
 FIRST_PROBE_DELAY_SECONDS = 60.0
+# These providers ignore ``fallback_model``: nothing would ever fail over to it.
+_NO_FALLBACK_MODEL_PROVIDERS = {"codex-cli", "codex_cli", "codex"}
 INTERVAL_ENV = "MIRA_LLM_HEALTH_PROBE_HOURS"
 # An endpoint nobody configures or calls for this long leaves the report.
 STALE_AFTER = timedelta(days=7)
@@ -99,7 +101,11 @@ async def probe_all(config: LLMConfig) -> None:
             "",
         )
     ]
-    if config.fallback_model and config.fallback_model != config.model:
+    if (
+        config.fallback_model
+        and config.fallback_model != config.model
+        and config.provider not in _NO_FALLBACK_MODEL_PROVIDERS
+    ):
         # The single legacy fallback_model: same connection, other model. The
         # provider fails over to it by itself, so it needs its own probe.
         legacy = base.model_copy(update={"model": config.fallback_model})

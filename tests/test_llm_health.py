@@ -461,3 +461,74 @@ async def test_single_provider_records_real_calls(monkeypatch):
     assert registry.snapshot()[0]["last_call"]["ok"] is True
     monkeypatch.undo()
     assert isinstance(create_llm(LLMConfig()), LLMProvider)
+
+
+# ── Mira round 2 ──────────────────────────────────────────────────
+
+
+def test_http_and_https_destinations_are_separate_rows():
+    from mira.llm.health import endpoint_key
+
+    assert endpoint_key("backup", "chat", "m", "http://gw.example/v1") != endpoint_key(
+        "backup", "chat", "m", "https://gw.example/v1"
+    )
+    assert endpoint_key("backup", "chat", "m", "https://gw.example/v1/") == endpoint_key(
+        "backup", "chat", "m", "https://GW.example/v1"
+    )
+
+
+def test_allowlisted_code_survives_a_parameter_field():
+    body = json.dumps({"error": {"param": "temperature", "code": "unsupported_parameter"}})
+    summary = failure_summary(_err(400, body, NonRetriableLLMError))
+    assert "code: unsupported_parameter" in summary
+    assert "temperature" not in summary
+
+
+@pytest.mark.asyncio
+async def test_legacy_fallback_is_recorded_against_the_model_that_answered(monkeypatch):
+    import httpx as _httpx
+
+    from mira.llm.provider import LLMProvider
+
+    calls = []
+
+    async def fake_call(self, model, messages, json_mode, temperature=None, max_tokens=None, **k):
+        calls.append(model)
+        if model == "primary-m":
+            raise _err(500, "boom")
+        return "from-fallback"
+
+    monkeypatch.setattr(LLMProvider, "_call_llm", fake_call)
+    from mira.llm import create_llm
+
+    cfg = LLMConfig(
+        model="primary-m", fallback_model="legacy-m", base_url="https://gw.example.com/v1"
+    )
+    llm = create_llm(cfg)
+    assert await llm.complete([{"role": "user", "content": "x"}]) == "from-fallback"
+    assert calls[0] == "primary-m" and calls[-1] == "legacy-m"
+    rows = {r["model"]: r for r in registry.snapshot()}
+    assert rows["primary-m"]["last_call"]["ok"] is False
+    assert rows["primary-m"]["last_call"]["status"] == 500
+    assert rows["legacy-m"]["role"] == "backup"
+    assert rows["legacy-m"]["last_call"]["ok"] is True
+    del _httpx
+
+
+@pytest.mark.asyncio
+async def test_codex_cli_has_no_legacy_fallback_probe(monkeypatch):
+    import mira.llm as llm_pkg
+
+    models = []
+
+    class _P:
+        def __init__(self, model):
+            self.model = model
+
+        async def complete(self, *a, **k):
+            models.append(self.model)
+            return "x"
+
+    monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: _P(cfg.model))
+    await probe_all(LLMConfig(provider="codex-cli", model="p", fallback_model="legacy"))
+    assert models == ["p"]
