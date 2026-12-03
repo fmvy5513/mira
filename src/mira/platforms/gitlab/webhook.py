@@ -99,7 +99,10 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
     owner, repo = _split_project_path(project.get("path_with_namespace", ""))
     iid = attrs.get("iid")
     mr_url = attrs.get("url") or f"{project.get('web_url', '')}/-/merge_requests/{iid}"
-    is_private = project.get("visibility", "private") != "public"
+    # A missing field is unknown, not private: the retry reads the project's
+    # real visibility instead of trusting a default.
+    visibility = project.get("visibility")
+    is_private = None if visibility is None else visibility != "public"
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.

@@ -368,7 +368,9 @@ async def run_pr_command(
                 owner, repo, number, platform=platform, base_branch=pr_info_now.base_branch
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("review-rest on %s: progress unverifiable: %s", pr_url, exc)
+            logger.warning(
+                "review-rest on %s: progress unverifiable: %s", pr_url, type(exc).__name__
+            )
             progress = None
         if not progress or pr_info_now is None:
             # Nothing recorded for this target (e.g. the earlier attempt raised
@@ -391,12 +393,24 @@ async def run_pr_command(
             progress = None
 
     if is_review_rest and progress is not None and not progress.skipped_paths:
-        await provider.post_comment(
-            pr_info_now,
-            f"> @{actor}: nothing left to review — every file in this "
-            "PR has already been covered. 🎉",
-        )
-        return
+        # Re-read just before claiming coverage: the PR may have moved since
+        # the progress was looked up.
+        fresh = await provider.get_pr_info(pr_url)
+        if (
+            fresh.head_sha
+            and fresh.head_sha == progress.head_sha
+            and fresh.base_branch == progress.base_branch
+        ):
+            await provider.post_comment(
+                fresh,
+                f"> @{actor}: nothing left to review — every file in this "
+                "PR has already been covered. 🎉",
+            )
+            return
+        logger.info("review-rest on %s: PR changed before reply; full review", pr_url)
+        is_review_rest = False
+        progress = None
+        rest_fallback = True
 
     if is_review_rest and progress is not None:
         engine = ReviewEngine(

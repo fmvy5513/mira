@@ -39,7 +39,11 @@ def _payload(
             "title": "t",
             "last_commit": {"id": head} if head else {},
         },
-        "project": {"path_with_namespace": "g/p", "web_url": "https://gitlab.com/g/p"},
+        "project": {
+            "path_with_namespace": "g/p",
+            "web_url": "https://gitlab.com/g/p",
+            "visibility": "private",
+        },
         "user": {"username": actor},
     }
 

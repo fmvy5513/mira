@@ -624,26 +624,29 @@ def dependent_private_any_platform(db: Any, name: str) -> bool | None:
 def carried_progress(prior: Any, head_sha: str) -> tuple[set[str], set[str]]:
     """(reviewed, skipped) paths of ``prior`` that still hold at ``head_sha``.
 
-    Only progress recorded at this same head is carried: a file reviewed at
-    another head may have changed since.
+    Coverage is carried only from this same head: a file reviewed at another
+    head may have changed since. Unreviewed paths are always carried: an
+    incremental review of a later head cannot contain an unchanged skipped
+    file, and dropping it would report the PR as fully covered.
     """
-    if not prior or not prior.head_sha or prior.head_sha != head_sha:
+    if not prior:
         return set(), set()
-    return set(prior.reviewed_paths), set(prior.skipped_paths)
+    skipped = set(prior.skipped_paths)
+    if not prior.head_sha or prior.head_sha != head_sha:
+        return set(), skipped
+    return set(prior.reviewed_paths), skipped
 
 
 def reviewed_repo_private(attempt: bool | None, cached: bool | None) -> bool | None:
     """Visibility of the reviewed repo for the blast-radius filter.
 
     Public from either source wins. Private (which lets private dependents be
-    named) needs both to agree: the attempt's value can be a webhook default
-    or out of date. Anything else is unknown (None).
+    named) needs this attempt's own value: a cached private flag alone may be
+    out of date. Anything else is unknown (None).
     """
-    if attempt is None:
-        return cached
     if attempt is False or cached is False:
         return False
-    return True if cached is True else None
+    return True if attempt is True else None
 
 
 class ReviewEngine:
@@ -1090,11 +1093,11 @@ class ReviewEngine:
         pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
 
-        if (
-            self.expected_head_sha
-            and pr_info.head_sha
-            and pr_info.head_sha != self.expected_head_sha
-        ) or (self.expected_base_branch and pr_info.base_branch != self.expected_base_branch):
+        # An expected head that cannot be confirmed (no SHA read) is treated
+        # as moved: the attempt may be bound to state of that head.
+        if (self.expected_head_sha and pr_info.head_sha != self.expected_head_sha) or (
+            self.expected_base_branch and pr_info.base_branch != self.expected_base_branch
+        ):
             # The head (or target) moved after this attempt was queued; the
             # caller decides what the new revision gets, so this reviews nothing.
             logger.info("Review of %s superseded by a newer head commit", pr_url)
