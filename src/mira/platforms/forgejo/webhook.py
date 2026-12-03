@@ -137,7 +137,10 @@ async def handle_forgejo_pr(payload: dict[str, Any], auth: PlatformAuth, bot_nam
     if number is None:
         return
     pr_url = pr.get("html_url", "")
-    is_private = repo.get("private", True)
+    # A missing flag is unknown, not private: unknown names only
+    # known-public dependents in the walkthrough.
+    is_private = repo.get("private")
+    is_private = None if is_private is None else bool(is_private)
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.

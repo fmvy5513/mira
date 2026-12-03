@@ -392,7 +392,7 @@ async def test_unreadable_visibility_fails_the_attempt_and_is_reported(auth):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("visibility", "private"), [("public", False), ("internal", True), ("private", True)]
+    ("visibility", "private"), [("public", False), ("internal", False), ("private", True)]
 )
 async def test_provider_reads_project_visibility(visibility, private):
     from mira.providers.gitlab import GitLabProvider

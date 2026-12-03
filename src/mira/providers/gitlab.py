@@ -157,7 +157,9 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             raise ProviderError(f"Failed to fetch project visibility: {e}") from e
         if visibility not in {"public", "internal", "private"}:
             raise ProviderError("Failed to fetch project visibility: unknown value")
-        return visibility != "public"
+        # "internal" is readable by every instance user: not private for
+        # deciding what may be disclosed on the MR.
+        return visibility == "private"
 
     async def get_pr_labels(self, pr_url: str) -> list[str]:
         """The MR's current label names. Raises when they cannot be read."""

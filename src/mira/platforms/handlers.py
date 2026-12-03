@@ -395,16 +395,23 @@ async def run_pr_command(
     if is_review_rest and progress is not None and not progress.skipped_paths:
         # Re-read just before claiming coverage: the PR may have moved since
         # the progress was looked up.
-        fresh = await provider.get_pr_info(pr_url)
+        try:
+            fresh = await provider.get_pr_info(pr_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "review-rest on %s: coverage recheck failed: %s", pr_url, type(exc).__name__
+            )
+            fresh = None
         if (
-            fresh.head_sha
+            fresh is not None
+            and fresh.head_sha
             and fresh.head_sha == progress.head_sha
             and fresh.base_branch == progress.base_branch
         ):
             await provider.post_comment(
                 fresh,
                 f"> @{actor}: nothing left to review — every file in this "
-                "PR has already been covered. 🎉",
+                f"PR at commit `{fresh.head_sha[:12]}` has already been covered. 🎉",
             )
             return
         logger.info("review-rest on %s: PR changed before reply; full review", pr_url)

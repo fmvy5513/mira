@@ -1009,6 +1009,9 @@ class TestRetryFollowups:
         # but b.py is still unreviewed and stays outstanding.
         assert carried_progress(prior, "b" * 40) == (set(), {"b.py"})
         assert carried_progress(None, "a" * 40) == (set(), set())
+        # A skipped file reverted out of the PR has nothing left to review.
+        assert carried_progress(prior, "b" * 40, {"a.py"}) == (set(), set())
+        assert carried_progress(prior, "b" * 40, {"b.py"}) == (set(), {"b.py"})
         prior.head_sha = ""
         assert carried_progress(prior, "") == (set(), {"b.py"})
 
@@ -1093,6 +1096,51 @@ class TestRetryFollowups:
         result = await engine.review_pr("https://github.com/o/r/pull/1")
         assert result.superseded
         provider.get_pr_diff.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_coverage_recheck_falls_back_without_claiming(self, app_db) -> None:  # noqa: ANN001
+        import httpx
+
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/998",
+            number=998,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=998,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+                head_sha="a" * 40,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.side_effect = [info, httpx.ConnectTimeout(""), info, info, info]
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 998, info.url, "review-rest", "alice", "mira")
+        replies = [call.args[1] for call in provider.post_comment.await_args_list]
+        assert all("already been covered" not in r for r in replies)
+        engine.review_pr.assert_awaited_once()
 
     def test_engine_keys_every_progress_read_and_write_to_the_target(self) -> None:
         # Each engine call that reads or records review progress must pass

@@ -621,17 +621,23 @@ def dependent_private_any_platform(db: Any, name: str) -> bool | None:
     return False
 
 
-def carried_progress(prior: Any, head_sha: str) -> tuple[set[str], set[str]]:
+def carried_progress(
+    prior: Any, head_sha: str, pr_paths: set[str] | None = None
+) -> tuple[set[str], set[str]]:
     """(reviewed, skipped) paths of ``prior`` that still hold at ``head_sha``.
 
     Coverage is carried only from this same head: a file reviewed at another
     head may have changed since. Unreviewed paths are always carried: an
     incremental review of a later head cannot contain an unchanged skipped
-    file, and dropping it would report the PR as fully covered.
+    file, and dropping it would report the PR as fully covered. A path no
+    longer in the PR's diff (``pr_paths``, when known) has nothing left to
+    review and is dropped.
     """
     if not prior:
         return set(), set()
     skipped = set(prior.skipped_paths)
+    if pr_paths is not None:
+        skipped &= pr_paths
     if not prior.head_sha or prior.head_sha != head_sha:
         return set(), skipped
     return set(prior.reviewed_paths), skipped
@@ -1791,7 +1797,11 @@ class ReviewEngine:
                 )
                 # ... and so does progress for another head: a file reviewed
                 # there may have changed since, so its coverage is not carried.
-                prior_reviewed, prior_skipped = carried_progress(prior, pr_info.head_sha)
+                try:
+                    pr_paths: set[str] | None = {f.path for f in parse_diff(full_diff_text).files}
+                except Exception:  # noqa: BLE001 — unknown keeps every outstanding path
+                    pr_paths = None
+                prior_reviewed, prior_skipped = carried_progress(prior, pr_info.head_sha, pr_paths)
                 failed_paths = set(result.failed_paths)
                 new_reviewed = (prior_reviewed | set(result.reviewed_paths)) - failed_paths
                 # Failed paths are retryable exactly like size-skipped paths.
