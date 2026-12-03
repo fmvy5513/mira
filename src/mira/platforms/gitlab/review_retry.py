@@ -224,11 +224,11 @@ def mark_not_public(owner: str, repo: str) -> None:
 def _check_restart_allowed(restarts: int) -> None:
     """Raise unless a fresh review of a moved head may run."""
     cfg = load_config(require_dashboard=True)
-    if not cfg.review.review_on_synchronize:
-        # Pushes are not reviewed automatically: the new head is not ours.
-        raise RetryAbandoned(_CHANGED)
-    if any((cfg.filter.allowed_authors, cfg.filter.blocked_authors)):
-        # The pusher is unknown here, so the author filters cannot vouch for it.
-        raise RetryAbandoned(_CHANGED)
-    if restarts >= MAX_HEAD_RESTARTS:
+    # Pushes not reviewed automatically leave the new head unowned; an author
+    # filter cannot vouch for an unknown pusher; restarts are bounded.
+    if (
+        not cfg.review.review_on_synchronize
+        or any((cfg.filter.allowed_authors, cfg.filter.blocked_authors))
+        or restarts >= MAX_HEAD_RESTARTS
+    ):
         raise RetryAbandoned(_CHANGED)

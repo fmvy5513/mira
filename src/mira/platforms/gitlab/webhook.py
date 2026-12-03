@@ -35,6 +35,7 @@ from mira.platforms.mentions import (
     strip_mentions,
 )
 from mira.providers import create_provider
+from mira.providers.gitlab import gitlab_visibility_private
 
 logger = logging.getLogger(__name__)
 
@@ -105,13 +106,14 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
     mr_url = attrs.get("url") or f"{project.get('web_url', '')}/-/merge_requests/{iid}"
     # A missing field is unknown, not private: the retry reads the project's
     # real visibility instead of trusting a default.
-    # "internal" is unknown, not private: every instance user can read it,
-    # so private dependents must not be named on it, and it must not be
-    # cached as public either. Anything unrecognised is unknown too.
-    is_private = {"public": False, "private": True}.get(project.get("visibility"))
+    is_private = gitlab_visibility_private(project.get("visibility"))
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.
+    if project.get("visibility") == "internal":
+        # Before the pause/ignore exits: a skipped MR still proves the project
+        # is not public, and a stale "public" cache entry must not survive.
+        mark_not_public(owner, repo)
     names = mention_names(bot_name, await auth.get_bot_identity())
     description = attrs.get("description", "") or ""
     if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", description, re.IGNORECASE) for n in names):
@@ -127,8 +129,6 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
         # when we see an MR for it. Register it (idempotent; preserves status)
         # so it shows up in the dashboard, ready to index.
         _get_app_db().register_repo(owner, repo, platform="gitlab")
-        if project.get("visibility") == "internal":
-            mark_not_public(owner, repo)
         token = await auth.get_token()
         provider = create_provider("gitlab", token)
     except Exception:

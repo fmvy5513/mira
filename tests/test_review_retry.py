@@ -88,6 +88,20 @@ class TestClassification:
         assert retryable_paths(result) == frozenset()
         assert retryable_paths(_incomplete(["a.py"])) == frozenset({"a.py"})
 
+    def test_transient_security_only_failure_is_retried(self) -> None:
+        result = ReviewResult(
+            security_failures=[ChunkFailure(0, ["a.py"], "structured output failed")],
+            total_chunks=1,
+        )
+        assert retryable_paths(result) == frozenset({"a.py"})
+        permanent = ReviewResult(
+            security_failures=[
+                ChunkFailure(0, ["a.py"], "Review chunk budget exceeded; this fragment ...")
+            ],
+            total_chunks=1,
+        )
+        assert retryable_paths(permanent) == frozenset()
+
     def test_safe_reason_never_echoes_exception_text(self) -> None:
         for exc in (
             RuntimeError(SECRET),

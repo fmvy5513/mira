@@ -657,18 +657,11 @@ class AppDatabase:
                     "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
                     "last_reviewed_sha TEXT NOT NULL DEFAULT ''"
                 )
-                cur.execute(
-                    "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
-                    "reviewed_base TEXT NOT NULL DEFAULT ''"
-                )
-                cur.execute(
-                    "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
-                    "progress_base TEXT NOT NULL DEFAULT ''"
-                )
-                cur.execute(
-                    "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
-                    "progress_head TEXT NOT NULL DEFAULT ''"
-                )
+                for col in ("reviewed_base", "progress_base", "progress_head"):
+                    cur.execute(
+                        "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
+                        f"{col} TEXT NOT NULL DEFAULT ''"
+                    )
                 cur.execute(
                     "ALTER TABLE pr_reviewers ADD COLUMN IF NOT EXISTS "
                     "bare_approval INTEGER NOT NULL DEFAULT 0"

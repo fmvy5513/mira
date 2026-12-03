@@ -141,16 +141,24 @@ def retryable_paths(result: object) -> frozenset[str]:
     """Paths a returned-but-incomplete review can resume (empty = not retryable)."""
     from mira.models import ReviewResult
 
-    if not isinstance(result, ReviewResult) or not result.failed_chunks:
+    if not isinstance(result, ReviewResult):
         return frozenset()
-    transient = [
-        f
-        for f in result.failed_chunks
-        if not (f.reason or "").startswith(_PERMANENT_CHUNK_REASON_PREFIXES)
-    ]
-    paths = {p for f in transient for p in f.paths if p}
+
+    def transient(failures: list[ChunkFailure]) -> set[str]:
+        return {
+            p
+            for f in failures
+            if not (f.reason or "").startswith(_PERMANENT_CHUNK_REASON_PREFIXES)
+            for p in f.paths
+            if p
+        }
+
+    paths = transient(result.failed_chunks)
     if result.failed_paths:
         paths &= set(result.failed_paths)
+    # A transiently failed security pass is retried on its paths too: a
+    # review that only lost its security pass is not complete.
+    paths |= transient(result.security_failures)
     return frozenset(paths)
 
 

@@ -86,6 +86,16 @@ def _build_unified_diff(changes: list[dict[str, Any]]) -> str:
     return "".join(p if p.endswith("\n") else p + "\n" for p in parts)
 
 
+def gitlab_visibility_private(visibility: object) -> bool | None:
+    """GitLab project visibility as a private flag.
+
+    ``internal`` is unknown, not private: every instance user can read it, so
+    private dependents must not be named on it, and it must not be cached as
+    public either. Anything unrecognised is unknown too.
+    """
+    return {"public": False, "private": True}.get(visibility)  # type: ignore[call-overload]
+
+
 class GitLabProvider(DeliveryReviewMixin, BaseProvider):
     """GitLab code hosting provider (REST v4)."""
 
@@ -161,7 +171,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             raise ProviderError(f"Failed to fetch project visibility: {e}") from e
         if visibility not in {"public", "internal", "private"}:
             raise ProviderError("Failed to fetch project visibility: unknown value")
-        return {"public": False, "private": True}.get(visibility)
+        return gitlab_visibility_private(visibility)
 
     async def get_pr_labels(self, pr_url: str) -> list[str]:
         """The MR's current label names. Raises when they cannot be read."""
@@ -282,10 +292,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             if not isinstance(sha, str) or not sha or not isinstance(target, str) or not target:
                 # Unknown is not "moved": report an unverifiable diff instead.
                 raise ProviderError("MR revision could not be verified during diff retrieval")
-            if (
-                current.get("sha") != pr_info.head_sha
-                or current.get("target_branch") != pr_info.base_branch
-            ):
+            if sha != pr_info.head_sha or target != pr_info.base_branch:
                 raise RevisionChanged("MR source or target changed during diff retrieval")
             if version_refs is not None:
                 # A retarget keeps the source SHA, so the version picked by
@@ -293,7 +300,10 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
                 # diff the MR currently shows.
                 refs = current.get("diff_refs")
                 if not isinstance(refs, dict) or not refs.get("base_sha"):
-                    raise ProviderError("MR revision could not be verified during diff retrieval")
+                    # Not populated yet for the current target: transient.
+                    raise ProviderError(
+                        "MR diff version check failed: the current diff refs are not available yet"
+                    )
                 if (refs.get("base_sha"), refs.get("start_sha")) != version_refs:
                     # The source SHA did not move: GitLab has not finished
                     # collecting the current target's diff yet. Transient

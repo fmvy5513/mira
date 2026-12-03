@@ -198,6 +198,22 @@ async def test_paused_label_skips_review(gitlab_auth):
 
 
 @pytest.mark.asyncio
+async def test_paused_internal_mr_still_marks_project_not_public(gitlab_auth):
+    from mira.platforms.gitlab import webhook as gw
+
+    payload = _mr_payload(action="open")
+    payload["labels"] = [{"title": "mira-paused"}]
+    payload["project"]["visibility"] = "internal"
+    with (
+        patch("mira.platforms.handlers.run_pr_review", new=AsyncMock()) as rpr,
+        patch("mira.platforms.gitlab.webhook.mark_not_public") as mark,
+    ):
+        await gw.handle_merge_request(payload, gitlab_auth, "mira-bot")
+    rpr.assert_not_called()
+    mark.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_ignore_in_description_skips_review(gitlab_auth):
     from mira.platforms.gitlab import webhook as gw
 

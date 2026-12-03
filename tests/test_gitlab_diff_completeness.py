@@ -83,7 +83,7 @@ def provider_for(
             value = {
                 "sha": HEAD if first else final_head,
                 "target_branch": "main" if first else final_target,
-                "diff_refs": {"base_sha": refs[0], "start_sha": refs[1]},
+                "diff_refs": {"base_sha": refs[0], "start_sha": refs[1]} if refs else None,
             }
         else:
             raise AssertionError(url)
@@ -165,6 +165,18 @@ async def test_old_target_version_at_the_same_source_sha_is_rejected():
     from mira.core.review_retry import is_transient_error
 
     provider, _ = provider_for(final_refs=("c" * 40, "c" * 40))
+    with pytest.raises(ProviderError) as info:
+        await provider.get_pr_diff(pr())
+    assert not isinstance(info.value, RevisionChanged)
+    assert is_transient_error(info.value)
+
+
+@pytest.mark.asyncio
+async def test_absent_current_diff_refs_are_transient():
+    # GitLab has not populated the current diff refs yet: retried, not failed.
+    from mira.core.review_retry import is_transient_error
+
+    provider, _ = provider_for(final_refs=None)
     with pytest.raises(ProviderError) as info:
         await provider.get_pr_diff(pr())
     assert not isinstance(info.value, RevisionChanged)
