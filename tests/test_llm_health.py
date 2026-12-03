@@ -340,7 +340,7 @@ async def test_probe_round_error_log_is_sanitized_and_resolver_is_off_loop(caplo
         import time
 
         time.sleep(0.3)
-        raise ValueError("bad yaml near SECRET-CONFIG-TEXT")
+        raise ValueError("bad yaml near LEAKED-CONFIG-TEXT")
 
     ticks = 0
 
@@ -358,7 +358,7 @@ async def test_probe_round_error_log_is_sanitized_and_resolver_is_off_loop(caplo
     t.cancel()
     assert ticks >= 8  # the loop stayed responsive while the resolver slept
     assert "ValueError" in caplog.text
-    assert "LEAKED" not in caplog.text
+    assert "LEAKED-CONFIG-TEXT" not in caplog.text and "bad yaml" not in caplog.text
     assert not any(r.exc_info for r in caplog.records)
 
 
@@ -741,3 +741,15 @@ def test_secret_path_segment_is_not_in_the_registry_key():
     assert key == endpoint_key(
         "backup", "chat", "m", "https://GW.example/t/tenant-token-abc123/v1/"
     )
+
+
+def test_bedrock_inference_timeout_408_is_a_timeout():
+    from mira.llm.bedrock import BedrockProvider
+
+    class ClientError(Exception):
+        response = {"ResponseMetadata": {"HTTPStatusCode": 408}}
+
+    provider = BedrockProvider.__new__(BedrockProvider)
+    with pytest.raises(LLMError) as info:
+        provider._handle_api_error(ClientError("ModelTimeoutException"), "m")
+    assert describe_failure(info.value)[:2] == (408, "timeout")

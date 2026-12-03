@@ -105,6 +105,8 @@ def _category_for_status(status: int, hint: str | None) -> str:
         return "auth"
     if status == 429:
         return "rate_limit"
+    if status == 408:
+        return "timeout"
     if status >= 500:
         return "server_error"
     return "bad_request"
