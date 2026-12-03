@@ -1,0 +1,226 @@
+"""What went wrong with a model endpoint, and what each endpoint last did.
+
+Two jobs, kept together because they share one vocabulary:
+
+* ``describe_failure`` / ``failure_summary`` turn an exception into an HTTP
+  status and a coarse category (``quota``, ``rate_limit``, ``auth``,
+  ``bad_request``, ``server_error``, ``timeout``, ``network``, ``unknown``).
+  Logs say *that*, never the provider's error text: that text carries response
+  bodies and model output, which belong to the reviewed code.
+* ``registry`` keeps, per configured endpoint, the outcome of its last real
+  call and of its last scheduled probe. It lives in memory: a probe refills it
+  within a minute of a restart, it needs no migration on either database
+  backend, and nothing in it is worth keeping across a deploy.
+
+Nothing here stores a key, a credential in a URL or an error body.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+CATEGORIES = (
+    "quota",
+    "rate_limit",
+    "auth",
+    "bad_request",
+    "server_error",
+    "timeout",
+    "network",
+    "refused",
+    "unknown",
+)
+
+
+def _chain(exc: BaseException) -> list[BaseException]:
+    seen: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and current not in seen and len(seen) < 10:
+        seen.append(current)
+        current = current.__cause__ or current.__context__
+    return seen
+
+
+def _category_for_status(status: int, hint: str | None) -> str:
+    if hint in ("quota", "rate_limit", "auth"):
+        # The body is more specific than the code: gateways answer an
+        # exhausted quota with 402, 403, 429 or even 500.
+        return hint
+    if status == 402:
+        return "quota"
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "rate_limit"
+    if status >= 500:
+        return "server_error"
+    return "bad_request"
+
+
+def describe_failure(exc: BaseException) -> tuple[int | None, str, str | None]:
+    """``(http_status, category, detail)`` for an error, read through its causes.
+
+    ``detail`` is the bounded ``param: x`` / ``code: x`` / ``type: x``
+    identifier the error already vetted (``LLMError.api_detail``), or None.
+    """
+    chain = _chain(exc)
+    codes = {getattr(e, "code", None) for e in chain}
+    detail = next(
+        (d for d in (getattr(e, "api_detail", None) for e in chain) if isinstance(d, str) and d),
+        None,
+    )
+    if "completion_blocked" in codes:
+        return None, "refused", detail
+    if "fallback_key_missing" in codes:
+        return None, "auth", detail
+    for e in chain:
+        status = getattr(e, "status", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status, _category_for_status(status, getattr(e, "body_hint", None)), detail
+    if any(
+        isinstance(e, (httpx.TimeoutException, TimeoutError, asyncio.TimeoutError)) for e in chain
+    ):
+        return None, "timeout", detail
+    if any(
+        isinstance(e, (httpx.NetworkError, httpx.TransportError, ConnectionError)) for e in chain
+    ):
+        return None, "network", detail
+    return None, "unknown", detail
+
+
+def failure_summary(exc: BaseException) -> str:
+    """What a failover log line may say about an error.
+
+    The error type and code, the HTTP status and a category. Never the error
+    text itself: provider errors carry response bodies and model output.
+    """
+    code = getattr(exc, "code", None)
+    name = f"{type(exc).__name__}({code})" if code else type(exc).__name__
+    status, category, detail = describe_failure(exc)
+    parts = [name]
+    if status is not None:
+        parts.append(f"status={status}")
+    parts.append(f"category={category}")
+    if detail:
+        parts.append(detail)
+    return " ".join(parts)
+
+
+@dataclass
+class Outcome:
+    ok: bool
+    at: str
+    status: int | None = None
+    category: str | None = None
+    detail: str | None = None
+    latency_ms: int | None = None
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def outcome_from_exception(exc: BaseException, latency_ms: int | None = None) -> Outcome:
+    status, category, detail = describe_failure(exc)
+    return Outcome(
+        ok=False, at=_now(), status=status, category=category, detail=detail, latency_ms=latency_ms
+    )
+
+
+def ok_outcome(latency_ms: int | None = None) -> Outcome:
+    return Outcome(ok=True, at=_now(), latency_ms=latency_ms)
+
+
+def _host(base_url: str | None) -> str | None:
+    """The host of an endpoint URL: no scheme, path, query or credentials."""
+    if not base_url:
+        return None
+    try:
+        return urlsplit(base_url).hostname
+    except ValueError:
+        return None
+
+
+def primary_key() -> str:
+    return "primary"
+
+
+def backup_key(api_style: str, model: str, base_url: str | None) -> str:
+    return f"{api_style}:{model}@{_host(base_url) or ''}"
+
+
+class HealthRegistry:
+    """Per-endpoint last real call and last probe. Safe from any thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rows: dict[str, dict[str, Any]] = {}
+
+    def _row(self, key: str, role: str, model: str, api_style: str, base_url: str | None) -> dict:
+        row = self._rows.setdefault(key, {"last_call": None, "last_probe": None})
+        # The primary's model can change from the dashboard: keep the latest.
+        row.update(role=role, model=model, api_style=api_style, host=_host(base_url))
+        return row
+
+    def record(
+        self,
+        kind: str,
+        key: str,
+        *,
+        role: str,
+        model: str,
+        api_style: str,
+        base_url: str | None,
+        outcome: Outcome,
+    ) -> None:
+        """Store ``outcome`` as the endpoint's last ``call`` or ``probe``.
+
+        Never raises: bookkeeping must not break a review.
+        """
+        try:
+            with self._lock:
+                self._row(key, role, model, api_style, base_url)[f"last_{kind}"] = outcome
+        except Exception:
+            logger.debug("Could not record LLM health", exc_info=True)
+
+    def retain(self, keys: set[str]) -> None:
+        """Forget endpoints no longer configured."""
+        with self._lock:
+            for key in [k for k in self._rows if k not in keys]:
+                del self._rows[key]
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = [(k, dict(v)) for k, v in self._rows.items()]
+        out: list[dict[str, Any]] = []
+        for _key, row in rows:
+            out.append(
+                {
+                    "role": row["role"],
+                    "model": row["model"],
+                    "api_style": row["api_style"],
+                    "host": row["host"],
+                    "last_call": asdict(row["last_call"]) if row["last_call"] else None,
+                    "last_probe": asdict(row["last_probe"]) if row["last_probe"] else None,
+                }
+            )
+        # The primary first, then backups in the order they were first seen.
+        out.sort(key=lambda r: 0 if r["role"] == "primary" else 1)
+        return out
+
+    def clear(self) -> None:
+        with self._lock:
+            self._rows.clear()
+
+
+registry = HealthRegistry()

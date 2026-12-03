@@ -14,6 +14,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm import provider_profiles as profiles
+from mira.llm.health import failure_summary
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 
 logger = logging.getLogger(__name__)
@@ -615,7 +616,7 @@ class OpenAICompatibleProvider:
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     self.config.model,
-                    primary_err,
+                    failure_summary(primary_err),
                     self.config.fallback_model,
                 )
                 try:
@@ -668,7 +669,7 @@ class OpenAICompatibleProvider:
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     self.config.model,
-                    primary_err,
+                    failure_summary(primary_err),
                     self.config.fallback_model,
                 )
                 try:
@@ -720,7 +721,7 @@ class OpenAICompatibleProvider:
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     self.config.model,
-                    primary_err,
+                    failure_summary(primary_err),
                     self.config.fallback_model,
                 )
                 try:

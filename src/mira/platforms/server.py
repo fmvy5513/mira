@@ -40,6 +40,14 @@ def _json_status(status: str) -> Response:
     )
 
 
+async def _run_llm_health_probe() -> None:
+    from mira.config import load_config
+    from mira.dashboard.models_config import llm_config_for
+    from mira.llm.health_probe import run_forever
+
+    await run_forever(lambda: llm_config_for("review", load_config().llm))
+
+
 def create_app(
     app_auth: GitHubAppAuth | None = None,
     webhook_secret: str | None = None,
@@ -142,7 +150,20 @@ def create_app(
                 )
             )
 
+        # Daily tiny request to every configured model endpoint; the results
+        # are read at GET /api/llm-health. Never touches /health.
+        probe_task = asyncio.create_task(_run_llm_health_probe())
+        probe_task.add_done_callback(
+            lambda t: (
+                logger.warning("LLM health probe stopped: %s", t.exception())
+                if not t.cancelled() and t.exception()
+                else None
+            )
+        )
+
         yield
+        if not probe_task.done():
+            probe_task.cancel()
         if jobs_task is not None and not jobs_task.done():
             jobs_task.cancel()
         if backfill_task is not None and not backfill_task.done():
