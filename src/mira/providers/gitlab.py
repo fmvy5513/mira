@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from mira.exceptions import ProviderError
+from mira.exceptions import ProviderError, RevisionChanged
 from mira.http_timeout import http_timeout
 from mira.models import (
     BotThreadRecord,
@@ -32,6 +32,8 @@ from mira.providers.formatting import format_comment_body, format_key_issues
 from mira.providers.gitlab_delivery import DeliveryReviewMixin
 
 logger = logging.getLogger(__name__)
+
+_MR_STATES = {"opened": "open", "locked": "closed"}
 
 # https://gitlab.com/group/sub/project/-/merge_requests/123  or  group/project!123
 _MR_URL_PATTERN = re.compile(
@@ -83,6 +85,31 @@ def _build_unified_diff(changes: list[dict[str, Any]]) -> str:
         parts.append(f"+++ {new}")
         parts.append(diff if diff.endswith("\n") else diff + "\n")
     return "".join(p if p.endswith("\n") else p + "\n" for p in parts)
+
+
+# GitLab's numeric ``visibility_level`` (some webhook payloads carry only this).
+_VISIBILITY_LEVELS = {0: "private", 10: "internal", 20: "public"}
+
+
+def gitlab_visibility(project: dict) -> str | None:
+    """The project's visibility name, from ``visibility`` or ``visibility_level``."""
+    name = project.get("visibility")
+    if isinstance(name, str):
+        return name
+    level = project.get("visibility_level")
+    if isinstance(level, int) and not isinstance(level, bool):
+        return _VISIBILITY_LEVELS.get(level)
+    return None
+
+
+def gitlab_visibility_private(visibility: object) -> bool | None:
+    """GitLab project visibility as a private flag.
+
+    ``internal`` is unknown, not private: every instance user can read it, so
+    private dependents must not be named on it, and it must not be cached as
+    public either. Anything unrecognised is unknown too.
+    """
+    return {"public": False, "private": True}.get(visibility)  # type: ignore[call-overload]
 
 
 class GitLabProvider(DeliveryReviewMixin, BaseProvider):
@@ -154,6 +181,41 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
     # ── PR (MR) read ────────────────────────────────────────────────
 
+    async def get_project_private(self, owner: str, repo: str) -> bool | None:
+        """Whether the project is private, read now. Raises when unreadable.
+
+        ``internal`` is ``None``: it is not private for what may be named on
+        its MR, and must not be cached as public either.
+        """
+        pid = quote(f"{owner}/{repo}", safe="")
+        try:
+            visibility = (
+                (await self._request("GET", f"{self._api}/projects/{pid}")).json().get("visibility")
+            )
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to fetch project visibility: {e}") from e
+        if visibility not in {"public", "internal", "private"}:
+            raise ProviderError("Failed to fetch project visibility: unknown value")
+        return gitlab_visibility_private(visibility)
+
+    async def get_pr_labels(self, pr_url: str) -> list[str]:
+        """The MR's current label names. Raises when they cannot be read."""
+        owner, repo, iid = parse_mr_url(pr_url)
+        pid = quote(f"{owner}/{repo}", safe="")
+        try:
+            resp = await self._request("GET", f"{self._api}/projects/{pid}/merge_requests/{iid}")
+            labels = resp.json().get("labels") or []
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to fetch MR labels: {e}") from e
+        return [
+            str(lbl.get("name") or lbl.get("title") or "") if isinstance(lbl, dict) else str(lbl)
+            for lbl in labels
+        ]
+
     async def get_pr_info(self, pr_url: str) -> PRInfo:
         owner, repo, iid = parse_mr_url(pr_url)
         pid = quote(f"{owner}/{repo}", safe="")
@@ -182,6 +244,9 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             author=username if isinstance(username, str) else "",
             author_avatar_url=avatar_url if isinstance(avatar_url, str) else "",
             platform="gitlab",
+            # GitLab says "opened"/"locked"; callers compare against the
+            # GitHub vocabulary ("open", "closed", "merged").
+            pr_state=_MR_STATES.get(mr.get("state") or "", mr.get("state") or ""),
         )
 
     async def get_repo_permission(
@@ -246,13 +311,33 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             raise ProviderError("MR review requires an exact source SHA")
         mr_url = self._mr(pr_info)
 
-        async def require_current_revision() -> None:
+        async def require_current_revision(
+            version_refs: tuple[str, str] | None = None,
+        ) -> None:
             current = (await self._request("GET", mr_url)).json()
-            if (
-                current.get("sha") != pr_info.head_sha
-                or current.get("target_branch") != pr_info.base_branch
-            ):
-                raise ProviderError("MR source or target changed during diff retrieval")
+            sha, target = current.get("sha"), current.get("target_branch")
+            if not isinstance(sha, str) or not sha or not isinstance(target, str) or not target:
+                # Unknown is not "moved": report an unverifiable diff instead.
+                raise ProviderError("MR revision could not be verified during diff retrieval")
+            if sha != pr_info.head_sha or target != pr_info.base_branch:
+                raise RevisionChanged("MR source or target changed during diff retrieval")
+            if version_refs is not None:
+                # A retarget keeps the source SHA, so the version picked by
+                # that SHA can still be the old target's diff: it must be the
+                # diff the MR currently shows.
+                refs = current.get("diff_refs")
+                if not isinstance(refs, dict) or not refs.get("base_sha"):
+                    # Not populated yet for the current target: transient.
+                    raise ProviderError(
+                        "MR diff version check failed: the current diff refs are not available yet"
+                    )
+                if (refs.get("base_sha"), refs.get("start_sha")) != version_refs:
+                    # The source SHA did not move: GitLab has not finished
+                    # collecting the current target's diff yet. Transient
+                    # (retried), not a new-commits supersede.
+                    raise ProviderError(
+                        "MR diff version check failed: the current target diff is not collected yet"
+                    )
 
         await require_current_revision()
         version = None
@@ -272,10 +357,14 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             )
             if version is not None or len(entries) < 100:
                 break
-        if version is None or not str(version.get("id", "")).isdigit():
+        # The head was just confirmed current: a missing or still-preparing
+        # version is transient (retried).
+        self._require_collected_version(version, None, pr_info.head_sha)
+        if not str(version.get("id", "")).isdigit():
             raise ProviderError("The exact input diff version is unavailable")
         data = (await self._request("GET", f"{mr_url}/versions/{int(version['id'])}")).json()
         changes = data.get("diffs")
+        self._require_collected_version(version, data, pr_info.head_sha)
         if (
             data.get("head_commit_sha") != pr_info.head_sha
             or data.get("state") != "collected"
@@ -303,7 +392,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         ):
             raise ProviderError("The exact input diff version has invalid revision references")
         partition = await self._partition_review_changes(pr_info, changes, data["base_commit_sha"])
-        await require_current_revision()
+        await require_current_revision((data["base_commit_sha"], data["start_commit_sha"]))
         return {
             "changes": changes,
             **partition,

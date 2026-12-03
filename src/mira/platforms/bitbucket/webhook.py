@@ -191,7 +191,9 @@ async def handle_bitbucket_pr(payload: dict[str, Any], auth: PlatformAuth, bot_n
             repo_name,
             number,
             _pr_url(payload),
-            repo.get("is_private", True),
+            # Missing is unknown, not private (see the Forgejo handler).
+            # Only a JSON boolean counts (see the Forgejo handler).
+            repo.get("is_private") if isinstance(repo.get("is_private"), bool) else None,
             bot_name,
             platform="bitbucket",
             pr_title=pr.get("title", "") or "",

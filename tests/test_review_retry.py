@@ -88,6 +88,25 @@ class TestClassification:
         assert retryable_paths(result) == frozenset()
         assert retryable_paths(_incomplete(["a.py"])) == frozenset({"a.py"})
 
+    def test_transient_security_only_failure_is_retried(self) -> None:
+        result = ReviewResult(
+            security_failures=[ChunkFailure(0, ["a.py"], "structured output failed")],
+            total_chunks=1,
+        )
+        assert retryable_paths(result) == frozenset({"a.py"})
+        permanent = ReviewResult(
+            security_failures=[
+                ChunkFailure(0, ["a.py"], "Security diff hunk exceeds the review token budget")
+            ],
+            total_chunks=1,
+        )
+        assert retryable_paths(permanent) == frozenset()
+        refused = ReviewResult(
+            security_failures=[ChunkFailure(0, ["a.py"], "security pass blocked")],
+            total_chunks=1,
+        )
+        assert retryable_paths(refused) == frozenset()
+
     def test_safe_reason_never_echoes_exception_text(self) -> None:
         for exc in (
             RuntimeError(SECRET),
@@ -390,6 +409,21 @@ class TestManualReviewReply:
         assert "already reviewed" in body and "abc1234" in body
 
     @pytest.mark.asyncio
+    async def test_manual_review_stopped_by_a_revision_change_offers_a_rerun(
+        self, provider: AsyncMock
+    ) -> None:
+        # The real engine turns GitLab's mid-read RevisionChanged into a
+        # superseded result; the sender must hear that nothing was reviewed.
+        from mira.exceptions import RevisionChanged
+
+        provider.get_pr_diff.side_effect = RevisionChanged("MR source or target changed")
+        result = await _engine(provider).review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        text = _manual_review_reply(result, "alice", "@mira")
+        assert "@alice" in text and "`@mira review`" in text
+        assert "no review was needed" not in text
+
+    @pytest.mark.asyncio
     async def test_manual_review_failure_replies_without_raw_error(self) -> None:
         provider = AsyncMock()
         provider.get_pr_info.return_value = MagicMock()
@@ -568,6 +602,32 @@ class TestRetryFollowups:
         assert _finish_args(provider)[1] == "Code Review Incomplete"
 
     @pytest.mark.asyncio
+    async def test_permanent_security_failures_survive_a_partial_retry(
+        self, provider: AsyncMock
+    ) -> None:
+        refused = ChunkFailure(0, ["b.py"], "security pass blocked")
+        mixed = ReviewResult(
+            failed_chunks=[ChunkFailure(0, ["a.py"], "structured output failed")],
+            failed_paths=["a.py"],
+            security_failures=[refused],
+            total_chunks=1,
+        )
+
+        async def attempt(info: RetryAttempt) -> ReviewResult:
+            if info.number == 1:
+                return mixed
+            assert info.resume_paths == frozenset({"a.py"})
+            engine = _engine(provider, info)
+            engine._review_pr = AsyncMock(return_value=ReviewResult(total_chunks=1))  # type: ignore[method-assign]
+            return await engine.review_pr("https://github.com/o/r/pull/1")
+
+        result = await run_with_retry(
+            attempt, policy=_policy(), still_current=_always_current, sleep=_no_sleep
+        )
+        assert result is not None
+        assert result.security_failures == [refused]
+
+    @pytest.mark.asyncio
     async def test_abandoned_retry_runs_cleanup_callback(self) -> None:
         closed: list[int | None] = []
 
@@ -595,6 +655,564 @@ class TestRetryFollowups:
         assert result.superseded
         engine._review_pr.assert_not_awaited()
         provider.start_check_run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_attempt_for_a_retargeted_mr_reviews_nothing(self, provider: AsyncMock) -> None:
+        # Same head, different target: resume paths from the old diff must not run.
+        engine = _engine(provider)
+        engine.expected_base_branch = "not-" + provider.get_pr_info.return_value.base_branch
+        engine._review_pr = AsyncMock()  # type: ignore[method-assign]
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        engine._review_pr.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_matching_base_branch_reviews_normally(self, provider: AsyncMock) -> None:
+        engine = _engine(provider)
+        engine.expected_base_branch = provider.get_pr_info.return_value.base_branch
+        engine._review_pr = AsyncMock(return_value=ReviewResult())  # type: ignore[method-assign]
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        engine._review_pr.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_provider_revision_change_is_superseded_not_failed(
+        self, provider: AsyncMock
+    ) -> None:
+        # GitLab's diff reader reports a push or retarget mid-read itself.
+        from mira.exceptions import RevisionChanged
+
+        provider.get_pr_diff.side_effect = RevisionChanged("MR source or target changed")
+        engine = _engine(provider)
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        provider.post_review.assert_not_awaited()
+
+    @pytest.fixture
+    def app_db(self, tmp_path, monkeypatch):  # noqa: ANN001, ANN201
+        from mira.dashboard import api
+        from mira.dashboard.db import AppDatabase
+
+        monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        db = AppDatabase(url="", admin_password="admin")
+        monkeypatch.setattr(api, "_app_db", db)
+        return db
+
+    def test_baseline_is_keyed_to_the_target_branch(self, app_db) -> None:  # noqa: ANN001
+        app_db.set_last_reviewed_sha("o", "r", 1, "a" * 40, base_branch="main")
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="main") == "a" * 40
+        # Commit A was reviewed against main; after a retarget it is no
+        # baseline, so the next review is the full new-target diff.
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="release") == ""
+        # Callers that do not ask about the target are unchanged.
+        assert app_db.get_last_reviewed_sha("o", "r", 1) == "a" * 40
+
+    def test_legacy_baseline_without_a_target_is_not_trusted(self, app_db) -> None:  # noqa: ANN001
+        app_db.set_last_reviewed_sha("o", "r", 1, "a" * 40)
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="main") == ""
+
+    def test_review_rest_progress_is_keyed_to_the_target_branch(self, app_db) -> None:  # noqa: ANN001
+        from mira.dashboard.db import PRReviewProgress
+
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=1,
+                total_paths=["a.py", "b.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=["b.py"],
+                base_branch="main",
+            )
+        )
+        kept = app_db.get_pr_review_progress("o", "r", 1, base_branch="main")
+        assert kept is not None and kept.skipped_paths == ["b.py"] and kept.base_branch == "main"
+        assert app_db.get_pr_review_progress("o", "r", 1, base_branch="release") is None
+        assert app_db.get_pr_review_progress("o", "r", 1) is not None
+
+    @pytest.mark.asyncio
+    async def test_superseded_attempts_delete_no_progress(
+        self, provider: AsyncMock, app_db
+    ) -> None:  # noqa: ANN001
+        # A source-only push or a dry run must not lose saved progress; the
+        # target key, not a delete, is what keeps a retarget from reusing it.
+        from mira.exceptions import RevisionChanged
+
+        info = provider.get_pr_info.return_value
+        app_db.set_last_reviewed_sha(
+            info.owner, info.repo, info.number, "a" * 40, base_branch=info.base_branch
+        )
+        provider.get_pr_diff.side_effect = RevisionChanged("MR source or target changed")
+        result = await _engine(provider).review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        assert (
+            app_db.get_last_reviewed_sha(
+                info.owner, info.repo, info.number, base_branch=info.base_branch
+            )
+            == "a" * 40
+        )
+
+    def test_sha_and_progress_targets_are_independent(self, app_db) -> None:  # noqa: ANN001
+        # A write of one half must never relabel the other half's target.
+        from mira.dashboard.db import PRReviewProgress
+
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=1,
+                total_paths=["a.py"],
+                reviewed_paths=[],
+                skipped_paths=["a.py"],
+                base_branch="main",
+            )
+        )
+        app_db.set_last_reviewed_sha("o", "r", 1, "b" * 40, base_branch="release")
+        assert app_db.get_pr_review_progress("o", "r", 1, base_branch="release") is None
+        assert app_db.get_pr_review_progress("o", "r", 1, base_branch="main") is not None
+        assert app_db.get_last_reviewed_sha("o", "r", 1, base_branch="release") == "b" * 40
+
+        app_db.set_last_reviewed_sha("o", "r", 2, "a" * 40, base_branch="main")
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=2,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="release",
+            )
+        )
+        assert app_db.get_last_reviewed_sha("o", "r", 2, base_branch="release") == ""
+        assert app_db.get_last_reviewed_sha("o", "r", 2, base_branch="main") == "a" * 40
+
+    @pytest.mark.asyncio
+    async def test_review_rest_does_not_claim_coverage_after_a_retarget(self, app_db) -> None:  # noqa: ANN001
+        import dataclasses
+
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/993",
+            number=993,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=993,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+            )
+        )
+        provider = AsyncMock()
+        # Progress verified against main, then the PR is retargeted.
+        provider.get_pr_info.side_effect = [info, dataclasses.replace(info, base_branch="release")]
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 993, info.url, "review-rest", "alice", "mira")
+        engine.review_pr.assert_awaited_once()
+        assert not hasattr(engine, "_review_only_paths") or not isinstance(
+            engine._review_only_paths, set
+        )
+        for call in provider.post_comment.await_args_list:
+            assert "already been covered" not in call.args[1]
+
+    def test_review_rest_progress_records_its_head(self, app_db) -> None:  # noqa: ANN001
+        from mira.dashboard.db import PRReviewProgress
+
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=1,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+                head_sha="c" * 40,
+            )
+        )
+        kept = app_db.get_pr_review_progress("o", "r", 1, base_branch="main")
+        assert kept is not None and kept.head_sha == "c" * 40
+
+    async def _review_rest(self, app_db, progress_head: str, current_head: str):  # noqa: ANN001, ANN202
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/994",
+            number=994,
+            owner="o",
+            repo="r",
+            head_sha=current_head,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=994,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+                head_sha=progress_head,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = info
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 994, info.url, "review-rest", "alice", "mira")
+        replies = [call.args[1] for call in provider.post_comment.await_args_list]
+        return engine, replies
+
+    @pytest.mark.asyncio
+    async def test_review_rest_claims_coverage_only_for_the_same_head(self, app_db) -> None:  # noqa: ANN001
+        engine, replies = await self._review_rest(app_db, "a" * 40, "a" * 40)
+        engine.review_pr.assert_not_awaited()
+        assert any("already been covered" in r for r in replies)
+
+    @pytest.mark.asyncio
+    async def test_review_rest_after_a_push_reviews_in_full(self, app_db) -> None:  # noqa: ANN001
+        engine, replies = await self._review_rest(app_db, "a" * 40, "b" * 40)
+        engine.review_pr.assert_awaited_once()
+        assert all("already been covered" not in r for r in replies)
+
+    @pytest.mark.asyncio
+    async def test_review_rest_with_unknown_coverage_head_reviews_in_full(self, app_db) -> None:  # noqa: ANN001
+        engine, replies = await self._review_rest(app_db, "", "a" * 40)
+        engine.review_pr.assert_awaited_once()
+        assert all("already been covered" not in r for r in replies)
+
+    @pytest.mark.asyncio
+    async def test_resumed_review_rest_retargeted_mid_review_reviews_in_full(self, app_db) -> None:  # noqa: ANN001
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/995",
+            number=995,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=995,
+                total_paths=["a.py", "b.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=["b.py"],
+                base_branch="main",
+                head_sha="a" * 40,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = info
+        engines = [MagicMock(), MagicMock()]
+        engines[0].review_pr = AsyncMock(return_value=ReviewResult(superseded=True))
+        engines[1].review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=2))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", side_effect=engines),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 995, info.url, "review-rest", "alice", "mira")
+        # The resume is bound to the target its path list belongs to ...
+        assert engines[0]._review_only_paths == {"b.py"}
+        assert engines[0].expected_base_branch == "main"
+        assert engines[0].expected_head_sha == "a" * 40
+        # ... and a superseded resume falls through to a full review.
+        engines[1].review_pr.assert_awaited_once()
+        assert not isinstance(getattr(engines[1], "_review_only_paths", None), set)
+
+    def test_dependent_visibility_needs_every_platform_public(self) -> None:
+        from types import SimpleNamespace
+
+        from mira.core.engine import dependent_private_any_platform
+
+        db = MagicMock()
+        pub = SimpleNamespace(private=False)
+        db.get_repo_any_platform.return_value = [pub]
+        assert dependent_private_any_platform(db, "o/r") is False
+        # Same path on another platform marked private: not known public.
+        db.get_repo_any_platform.return_value = [pub, SimpleNamespace(private=True)]
+        assert dependent_private_any_platform(db, "o/r") is None
+        db.get_repo_any_platform.return_value = [pub, SimpleNamespace(private=None)]
+        assert dependent_private_any_platform(db, "o/r") is None
+        db.get_repo_any_platform.return_value = []
+        assert dependent_private_any_platform(db, "o/r") is None
+        assert dependent_private_any_platform(db, "no-slash") is None
+
+    async def _stale_review_rest(self, app_db, allowed: list[bool]):  # noqa: ANN001, ANN202
+        """review-rest with a path list saved at head A while the PR is at B."""
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/996",
+            number=996,
+            owner="o",
+            repo="r",
+            head_sha="b" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=996,
+                total_paths=["a.py", "b.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=["b.py"],
+                base_branch="main",
+                head_sha="a" * 40,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = info
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=2))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(side_effect=allowed)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine) as built,
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 996, info.url, "review-rest", "alice", "mira")
+        return engine, built, provider
+
+    @pytest.mark.asyncio
+    async def test_stale_path_list_is_dropped_for_a_forced_full_review(self, app_db) -> None:  # noqa: ANN001
+        engine, built, _ = await self._stale_review_rest(app_db, [True, True])
+        engine.review_pr.assert_awaited_once()
+        # The list saved at the older head is not applied to the newer one,
+        # and the fallback cannot narrow to an incremental compare.
+        assert not isinstance(engine._review_only_paths, set)
+        assert engine._force_full_diff is True
+
+    @pytest.mark.asyncio
+    async def test_fallback_to_full_review_needs_the_review_permission(self, app_db) -> None:  # noqa: ANN001
+        engine, built, provider = await self._stale_review_rest(app_db, [True, False])
+        built.assert_not_called()
+        engine.review_pr.assert_not_awaited()
+        assert any("not allowed" in call.args[1] for call in provider.post_comment.await_args_list)
+
+    def test_progress_is_carried_only_within_one_head(self) -> None:
+        from mira.core.engine import carried_progress
+        from mira.dashboard.db import PRReviewProgress
+
+        prior = PRReviewProgress(
+            owner="o",
+            repo="r",
+            pr_number=1,
+            total_paths=["a.py", "b.py"],
+            reviewed_paths=["a.py"],
+            skipped_paths=["b.py"],
+            base_branch="main",
+            head_sha="a" * 40,
+        )
+        assert carried_progress(prior, "a" * 40) == ({"a.py"}, {"b.py"})
+        # a.py may have changed since head A: its coverage is not relabelled,
+        # but b.py is still unreviewed and stays outstanding.
+        assert carried_progress(prior, "b" * 40) == (set(), {"b.py"})
+        assert carried_progress(None, "a" * 40) == (set(), set())
+        # A skipped file reverted out of the PR has nothing left to review.
+        assert carried_progress(prior, "b" * 40, {"a.py"}) == (set(), set())
+        assert carried_progress(prior, "b" * 40, {"b.py"}) == (set(), {"b.py"})
+        prior.head_sha = ""
+        assert carried_progress(prior, "") == (set(), {"b.py"})
+
+    def test_private_visibility_needs_both_sources(self) -> None:
+        from mira.core.engine import reviewed_repo_private
+
+        assert reviewed_repo_private(False, True) is False
+        assert reviewed_repo_private(True, False) is False
+        assert reviewed_repo_private(True, True) is True
+        assert reviewed_repo_private(True, None) is True
+        # A cached private flag alone (e.g. a manual review) may be stale.
+        assert reviewed_repo_private(None, True) is None
+        assert reviewed_repo_private(None, False) is False
+        assert reviewed_repo_private(None, None) is None
+
+    def test_dependent_lookup_splits_nested_groups_at_the_last_slash(self) -> None:
+        from types import SimpleNamespace
+
+        from mira.core.engine import dependent_private_any_platform
+
+        db = MagicMock()
+        db.get_repo_any_platform.return_value = [SimpleNamespace(private=False)]
+        assert dependent_private_any_platform(db, "group/sub/project") is False
+        db.get_repo_any_platform.assert_called_once_with("group/sub", "project")
+
+    @pytest.mark.asyncio
+    async def test_coverage_is_not_claimed_when_the_pr_moves_before_the_reply(self, app_db) -> None:  # noqa: ANN001
+        import dataclasses
+
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/997",
+            number=997,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=997,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+                head_sha="a" * 40,
+            )
+        )
+        provider = AsyncMock()
+        moved = dataclasses.replace(info, head_sha="b" * 40)
+        provider.get_pr_info.side_effect = [info, moved, moved, moved, moved]
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 997, info.url, "review-rest", "alice", "mira")
+        replies = [call.args[1] for call in provider.post_comment.await_args_list]
+        assert all("already been covered" not in r for r in replies)
+        engine.review_pr.assert_awaited_once()
+        assert engine._force_full_diff is True
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_expected_head_is_superseded(self, provider: AsyncMock) -> None:
+        import dataclasses
+
+        provider.get_pr_info.return_value = dataclasses.replace(
+            provider.get_pr_info.return_value, head_sha=""
+        )
+        engine = _engine(provider)
+        engine.expected_head_sha = "a" * 40
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        provider.get_pr_diff.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_coverage_recheck_falls_back_without_claiming(self, app_db) -> None:  # noqa: ANN001
+        import httpx
+
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/998",
+            number=998,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=998,
+                total_paths=["a.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=[],
+                base_branch="main",
+                head_sha="a" * 40,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.side_effect = [info, httpx.ConnectTimeout(""), info, info, info]
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=1))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine),
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 998, info.url, "review-rest", "alice", "mira")
+        replies = [call.args[1] for call in provider.post_comment.await_args_list]
+        assert all("already been covered" not in r for r in replies)
+        engine.review_pr.assert_awaited_once()
+
+    def test_engine_keys_every_progress_read_and_write_to_the_target(self) -> None:
+        # Each engine call that reads or records review progress must pass
+        # the current target branch, or a retarget reuses the old diff's state.
+        import ast
+        import inspect
+
+        import mira.core.engine as engine_module
+
+        names = {"get_last_reviewed_sha", "get_pr_review_progress", "set_last_reviewed_sha"}
+        calls = [
+            node
+            for node in ast.walk(ast.parse(inspect.getsource(engine_module)))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in names
+        ]
+        assert len(calls) == 4
+        for call in calls:
+            assert "base_branch" in {kw.arg for kw in call.keywords}, call.func.attr
+
+    @pytest.mark.asyncio
+    async def test_other_provider_errors_still_fail(self, provider: AsyncMock) -> None:
+        provider.get_pr_diff.side_effect = ProviderError("Failed to fetch complete MR diff: x")
+        engine = _engine(provider)
+        with pytest.raises(ProviderError):
+            await engine.review_pr("https://github.com/o/r/pull/1")
 
     @pytest.mark.asyncio
     async def test_head_moved_during_diff_read_posts_nothing(self, provider: AsyncMock) -> None:

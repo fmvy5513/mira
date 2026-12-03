@@ -2202,9 +2202,139 @@ class TestIncrementalDiff:
         )
         await engine.review_pr("https://github.com/o/r/pull/1")
 
+        pr_info = mock_provider.get_pr_info.return_value
+        # Keyed to the target branch: after a retarget it is no baseline.
         mock_db.set_last_reviewed_sha.assert_called_once_with(
-            "o", "r", 1, "HEAD_SHA", platform="github"
+            "o", "r", 1, "HEAD_SHA", platform="github", base_branch=pr_info.base_branch
         )
+
+    @pytest.mark.asyncio
+    async def test_incomplete_review_is_not_anchored(self, monkeypatch):
+        """A review with failed files is no baseline: a later review narrowed
+        to commits since this head would skip those files."""
+        from mira.core.engine import ReviewEngine
+
+        mock_provider = self._provider_with_threads_and_compare(threads=[])
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="")
+        mock_db.get_repo = MagicMock(return_value=None)
+        mock_db.set_last_reviewed_sha = MagicMock()
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+
+        async def fake_internal(self, diff_text, **kwargs):
+            from mira.models import ChunkFailure, ReviewResult
+
+            return ReviewResult(
+                comments=[],
+                summary="",
+                failed_chunks=[ChunkFailure(chunk_index=0, paths=["a.py"], reason="timeout")],
+                failed_paths=["a.py"],
+            )
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        engine = ReviewEngine(
+            config=MiraConfig(),
+            llm=AsyncMock(),
+            provider=mock_provider,
+            bot_name="mira",
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        mock_db.set_last_reviewed_sha.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_carried_failures_are_not_anchored(self, monkeypatch):
+        """A retry that succeeds still leaves earlier non-retryable failures
+        unreviewed, so its head is no baseline either."""
+        from mira.core.engine import ReviewEngine
+        from mira.core.review_retry import RetryAttempt, RetryState
+        from mira.models import ChunkFailure, ReviewResult
+
+        mock_provider = self._provider_with_threads_and_compare(threads=[])
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="")
+        mock_db.get_repo = MagicMock(return_value=None)
+        mock_db.set_last_reviewed_sha = MagicMock()
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+
+        async def fake_internal(self, diff_text, **kwargs):
+            return ReviewResult(comments=[], summary="")
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        engine = ReviewEngine(
+            config=MiraConfig(),
+            llm=AsyncMock(),
+            provider=mock_provider,
+            bot_name="mira",
+        )
+        engine.retry_info = RetryAttempt(
+            number=2,
+            max_attempts=3,
+            state=RetryState(
+                carried_failures=[ChunkFailure(chunk_index=0, paths=["big.py"], reason="budget")]
+            ),
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        mock_db.set_last_reviewed_sha.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_carried_security_failures_reach_the_walkthrough(self, monkeypatch):
+        """A retry's walkthrough reports an earlier attempt's refused security pass."""
+        from mira.core.engine import ReviewEngine
+        from mira.core.review_retry import RetryAttempt, RetryState
+        from mira.models import ChunkFailure, ReviewResult
+
+        mock_provider = self._provider_with_threads_and_compare(threads=[])
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="")
+        mock_db.get_repo = MagicMock(return_value=None)
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+        walkthrough = MagicMock()
+        walkthrough.to_markdown.return_value = "walkthrough"
+        monkeypatch.setattr("mira.core.engine._clamp_confidence_to_findings", MagicMock())
+
+        async def fake_internal(self, diff_text, **kwargs):
+            return ReviewResult(comments=[], summary="", walkthrough=walkthrough)
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        engine = ReviewEngine(
+            config=MiraConfig(),
+            llm=AsyncMock(),
+            provider=mock_provider,
+            bot_name="mira",
+        )
+        refused = ChunkFailure(chunk_index=0, paths=["b.py"], reason="security pass blocked")
+        engine.retry_info = RetryAttempt(
+            number=2, max_attempts=3, state=RetryState(carried_security_failures=[refused])
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        assert walkthrough.to_markdown.call_args.kwargs["security_failures"] == [refused]
+
+    @pytest.mark.asyncio
+    async def test_failed_security_pass_is_not_anchored(self, monkeypatch):
+        """Files the security pass missed must be revisited on the next push."""
+        from mira.core.engine import ReviewEngine
+        from mira.models import ChunkFailure, ReviewResult
+
+        mock_provider = self._provider_with_threads_and_compare(threads=[])
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="")
+        mock_db.get_repo = MagicMock(return_value=None)
+        mock_db.set_last_reviewed_sha = MagicMock()
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+
+        async def fake_internal(self, diff_text, **kwargs):
+            return ReviewResult(
+                comments=[],
+                summary="",
+                security_failures=[ChunkFailure(chunk_index=0, paths=["a.py"], reason="timeout")],
+            )
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        engine = ReviewEngine(
+            config=MiraConfig(), llm=AsyncMock(), provider=mock_provider, bot_name="mira"
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        mock_db.set_last_reviewed_sha.assert_not_called()
 
 
 class TestSelfCritique:

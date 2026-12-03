@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -198,6 +198,32 @@ async def test_paused_label_skips_review(gitlab_auth):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("visibility", ["internal", "private", 0, 10])
+@pytest.mark.parametrize("action", ["close", "update"])
+async def test_filtered_internal_mr_event_still_marks_project_not_public(
+    gitlab_auth, action, visibility
+):
+    # Every event marks an internal project, before any filter or early exit.
+    from mira.platforms.gitlab import webhook as gw
+
+    payload = _mr_payload(action=action)
+    if isinstance(visibility, int):
+        # Some payloads carry only the numeric level.
+        del payload["project"]["visibility"]
+        payload["project"]["visibility_level"] = visibility
+    else:
+        payload["project"]["visibility"] = visibility
+    tasks = MagicMock()
+    with patch("mira.platforms.gitlab.webhook.mark_not_public") as mark:
+        status = await gw.dispatch_gitlab_event(
+            "Merge Request Hook", payload, gitlab_auth, "mira-bot", tasks
+        )
+    assert status == "ignored"
+    tasks.add_task.assert_not_called()
+    mark.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_ignore_in_description_skips_review(gitlab_auth):
     from mira.platforms.gitlab import webhook as gw
 
@@ -206,6 +232,40 @@ async def test_ignore_in_description_skips_review(gitlab_auth):
     with patch("mira.platforms.handlers.run_pr_review", new=AsyncMock()) as rpr:
         await gw.handle_merge_request(payload, gitlab_auth, "mira-bot")
     rpr.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visibility", "expected"), [("internal", None), ("public", None), ("private", None)]
+)
+async def test_internal_visibility_is_unknown(gitlab_auth, visibility, expected):
+    from mira.platforms.gitlab import webhook as gw
+
+    payload = _mr_payload(action="open")
+    payload["project"]["visibility"] = visibility
+    with (
+        patch("mira.platforms.index_handlers._get_app_db"),
+        patch("mira.platforms.gitlab.webhook.create_provider", return_value=AsyncMock()),
+        patch("mira.platforms.gitlab.webhook.run_gitlab_mr_review", new=AsyncMock()) as run,
+    ):
+        await gw.handle_merge_request(payload, gitlab_auth, "mira-bot")
+    assert run.await_args.kwargs["is_private"] is expected
+
+
+@pytest.mark.asyncio
+async def test_missing_visibility_is_unknown_not_private(gitlab_auth):
+    from mira.platforms.gitlab import webhook as gw
+
+    payload = _mr_payload(action="open")
+    del payload["project"]["visibility"]
+    with (
+        patch("mira.platforms.index_handlers._get_app_db"),
+        patch("mira.platforms.gitlab.webhook.create_provider", return_value=AsyncMock()),
+        patch("mira.platforms.gitlab.webhook.run_gitlab_mr_review", new=AsyncMock()) as run,
+    ):
+        await gw.handle_merge_request(payload, gitlab_auth, "mira-bot")
+    run.assert_awaited_once()
+    assert run.await_args.kwargs["is_private"] is None
 
 
 @pytest.mark.asyncio

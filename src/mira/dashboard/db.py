@@ -108,6 +108,14 @@ CREATE TABLE IF NOT EXISTS pr_review_progress (
     -- as the base for an incremental diff so unchanged files aren't
     -- re-flagged after a new push.
     last_reviewed_sha TEXT NOT NULL DEFAULT '',
+    -- Target branch last_reviewed_sha was recorded against, and the one the
+    -- path lists were. Separate, because the two are written separately: a
+    -- write of one must never relabel the other. A row for a different (or
+    -- unknown) target describes another diff and is ignored.
+    reviewed_base TEXT NOT NULL DEFAULT '',
+    progress_base TEXT NOT NULL DEFAULT '',
+    -- Head SHA the path lists were recorded at (a coverage claim needs it).
+    progress_head TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (platform, owner, repo, pr_number)
 );
@@ -278,6 +286,9 @@ CREATE TABLE IF NOT EXISTS pr_review_progress (
     skipped_paths TEXT NOT NULL DEFAULT '[]',
     chunk_index INTEGER NOT NULL DEFAULT 0,
     last_reviewed_sha TEXT NOT NULL DEFAULT '',
+    reviewed_base TEXT NOT NULL DEFAULT '',
+    progress_base TEXT NOT NULL DEFAULT '',
+    progress_head TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (platform, owner, repo, pr_number)
 );
@@ -398,6 +409,8 @@ class PRReviewProgress:
     skipped_paths: list[str]  # paths intentionally not reviewed (low priority)
     chunk_index: int = 0  # how many review passes have run for this PR
     updated_at: float = 0.0
+    base_branch: str = ""  # target branch the paths above were recorded against
+    head_sha: str = ""  # head the paths above were recorded at
 
     @property
     def is_complete(self) -> bool:
@@ -568,6 +581,11 @@ class AppDatabase:
             self._sqlite_conn.execute(
                 "ALTER TABLE pr_review_progress ADD COLUMN last_reviewed_sha TEXT NOT NULL DEFAULT ''"
             )
+        for col in ("reviewed_base", "progress_base", "progress_head"):
+            if progress_cols and col not in progress_cols:
+                self._sqlite_conn.execute(
+                    f"ALTER TABLE pr_review_progress ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
+                )
         # bare_approval (rubber-stamp flag) added to pr_reviewers post-launch.
         reviewer_cols = {
             r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(pr_reviewers)").fetchall()
@@ -639,6 +657,11 @@ class AppDatabase:
                     "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
                     "last_reviewed_sha TEXT NOT NULL DEFAULT ''"
                 )
+                for col in ("reviewed_base", "progress_base", "progress_head"):
+                    cur.execute(
+                        "ALTER TABLE pr_review_progress ADD COLUMN IF NOT EXISTS "
+                        f"{col} TEXT NOT NULL DEFAULT ''"
+                    )
                 cur.execute(
                     "ALTER TABLE pr_reviewers ADD COLUMN IF NOT EXISTS "
                     "bare_approval INTEGER NOT NULL DEFAULT 0"
@@ -1754,13 +1777,15 @@ class AppDatabase:
             self._sqlite_conn.execute(
                 "INSERT INTO pr_review_progress "
                 "(platform, owner, repo, pr_number, total_paths, reviewed_paths, "
-                "skipped_paths, chunk_index, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "skipped_paths, chunk_index, progress_base, progress_head, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(platform, owner, repo, pr_number) DO UPDATE SET "
                 "total_paths=excluded.total_paths, "
                 "reviewed_paths=excluded.reviewed_paths, "
                 "skipped_paths=excluded.skipped_paths, "
                 "chunk_index=excluded.chunk_index, "
+                "progress_base=excluded.progress_base, "
+                "progress_head=excluded.progress_head, "
                 "updated_at=excluded.updated_at",
                 (
                     platform,
@@ -1771,6 +1796,8 @@ class AppDatabase:
                     reviewed,
                     skipped,
                     progress.chunk_index,
+                    progress.base_branch,
+                    progress.head_sha,
                     now,
                 ),
             )
@@ -1780,13 +1807,15 @@ class AppDatabase:
                 cur.execute(
                     "INSERT INTO pr_review_progress "
                     "(platform, owner, repo, pr_number, total_paths, reviewed_paths, "
-                    "skipped_paths, chunk_index, updated_at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
+                    "skipped_paths, chunk_index, progress_base, progress_head, updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
                     "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
                     "total_paths=EXCLUDED.total_paths, "
                     "reviewed_paths=EXCLUDED.reviewed_paths, "
                     "skipped_paths=EXCLUDED.skipped_paths, "
                     "chunk_index=EXCLUDED.chunk_index, "
+                    "progress_base=EXCLUDED.progress_base, "
+                    "progress_head=EXCLUDED.progress_head, "
                     "updated_at=NOW()",
                     (
                         platform,
@@ -1797,6 +1826,8 @@ class AppDatabase:
                         reviewed,
                         skipped,
                         progress.chunk_index,
+                        progress.base_branch,
+                        progress.head_sha,
                     ),
                 )
 
@@ -1806,11 +1837,15 @@ class AppDatabase:
         repo: str,
         pr_number: int,
         platform: str = "github",
+        base_branch: str | None = None,
     ) -> PRReviewProgress | None:
+        """``base_branch``: when given, progress recorded against a different
+        (or unknown) target branch describes another diff and reads as none."""
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
-                "SELECT total_paths, reviewed_paths, skipped_paths, chunk_index, updated_at "
+                "SELECT total_paths, reviewed_paths, skipped_paths, chunk_index, updated_at, "
+                "progress_base, progress_head "
                 "FROM pr_review_progress WHERE platform=? AND owner=? AND repo=? AND pr_number=?",
                 (platform, owner, repo, pr_number),
             ).fetchone()
@@ -1818,12 +1853,14 @@ class AppDatabase:
             with self._pg_cursor() as cur:
                 cur.execute(
                     "SELECT total_paths, reviewed_paths, skipped_paths, chunk_index, "
-                    "EXTRACT(EPOCH FROM updated_at) "
+                    "EXTRACT(EPOCH FROM updated_at), progress_base, progress_head "
                     "FROM pr_review_progress WHERE platform=%s AND owner=%s AND repo=%s AND pr_number=%s",
                     (platform, owner, repo, pr_number),
                 )
                 row = cur.fetchone()
         if not row:
+            return None
+        if base_branch is not None and (row[5] or "") != base_branch:
             return None
         return PRReviewProgress(
             owner=owner,
@@ -1834,6 +1871,8 @@ class AppDatabase:
             skipped_paths=json.loads(row[2]),
             chunk_index=int(row[3]),
             updated_at=float(row[4] or 0),
+            base_branch=str(row[5] or ""),
+            head_sha=str(row[6] or ""),
         )
 
     def get_last_reviewed_sha(
@@ -1842,8 +1881,12 @@ class AppDatabase:
         repo: str,
         pr_number: int,
         platform: str = "github",
+        base_branch: str | None = None,
     ) -> str:
         """Return the head SHA at the time of the last review on this PR.
+
+        ``base_branch``: when given, a SHA recorded against a different (or
+        unknown) target branch is not a baseline for this diff: returns "".
 
         Empty string if there is no prior review (first round, or progress
         row never written) — callers should treat empty as "no previous SHA,
@@ -1852,19 +1895,23 @@ class AppDatabase:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
-                "SELECT last_reviewed_sha FROM pr_review_progress "
+                "SELECT last_reviewed_sha, reviewed_base FROM pr_review_progress "
                 "WHERE platform=? AND owner=? AND repo=? AND pr_number=?",
                 (platform, owner, repo, pr_number),
             ).fetchone()
         else:
             with self._pg_cursor() as cur:
                 cur.execute(
-                    "SELECT last_reviewed_sha FROM pr_review_progress "
+                    "SELECT last_reviewed_sha, reviewed_base FROM pr_review_progress "
                     "WHERE platform=%s AND owner=%s AND repo=%s AND pr_number=%s",
                     (platform, owner, repo, pr_number),
                 )
                 row = cur.fetchone()
-        return str(row[0]) if row and row[0] else ""
+        if not row or not row[0]:
+            return ""
+        if base_branch is not None and (row[1] or "") != base_branch:
+            return ""
+        return str(row[0])
 
     def set_last_reviewed_sha(
         self,
@@ -1873,9 +1920,11 @@ class AppDatabase:
         pr_number: int,
         sha: str,
         platform: str = "github",
+        base_branch: str = "",
     ) -> None:
         """Record the head SHA we just reviewed against. Round 2+ uses this
-        as the base for the incremental diff.
+        as the base for the incremental diff, only while the target branch is
+        still ``base_branch``.
         """
         if not sha:
             return
@@ -1884,24 +1933,27 @@ class AppDatabase:
             assert self._sqlite_conn is not None
             self._sqlite_conn.execute(
                 "INSERT INTO pr_review_progress "
-                "(platform, owner, repo, pr_number, last_reviewed_sha, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
+                "(platform, owner, repo, pr_number, last_reviewed_sha, reviewed_base, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(platform, owner, repo, pr_number) DO UPDATE SET "
                 "last_reviewed_sha=excluded.last_reviewed_sha, "
+                "reviewed_base=excluded.reviewed_base, "
                 "updated_at=excluded.updated_at",
-                (platform, owner, repo, pr_number, sha, now),
+                (platform, owner, repo, pr_number, sha, base_branch, now),
             )
             self._sqlite_conn.commit()
         else:
             with self._pg_cursor() as cur:
                 cur.execute(
                     "INSERT INTO pr_review_progress "
-                    "(platform, owner, repo, pr_number, last_reviewed_sha, updated_at) "
-                    "VALUES (%s, %s, %s, %s, %s, NOW()) "
+                    "(platform, owner, repo, pr_number, last_reviewed_sha, reviewed_base, "
+                    "updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, NOW()) "
                     "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
                     "last_reviewed_sha=EXCLUDED.last_reviewed_sha, "
+                    "reviewed_base=EXCLUDED.reviewed_base, "
                     "updated_at=NOW()",
-                    (platform, owner, repo, pr_number, sha),
+                    (platform, owner, repo, pr_number, sha, base_branch),
                 )
             self._pg_commit()
 
@@ -1921,6 +1973,7 @@ class AppDatabase:
                     "DELETE FROM pr_review_progress WHERE platform=%s AND owner=%s AND repo=%s AND pr_number=%s",
                     (platform, owner, repo, pr_number),
                 )
+            self._pg_commit()
 
     # ── Contributors ──
 
