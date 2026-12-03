@@ -788,7 +788,7 @@ def _next_page_url(current: str, headers: Any) -> str | None:
         # the Link (per_page, ref, ...) is the server echoing filters, and must neither
         # count as "a usable next page" nor replace the caller's own.
         cursor = (
-            {k: v for k, v in params.multi_items() if k in _CONTINUATION_PARAMS}
+            {k: v for k, v in params.multi_items() if k in _CONTINUATION_PARAMS and v != ""}
             if params is not None
             else {}
         )

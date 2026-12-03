@@ -70,10 +70,13 @@ _MAX_DENIAL_ENTRIES = 256
 _PROCESS_SALT = os.urandom(16)
 
 
-def _denial_key(owner: str, credential: Any) -> tuple[Any, ...]:
-    """Cooldown key: owner + credential. App permissions are per installation, so
-    every repo under one installation shares the denial; no repo in the key."""
-    return (owner, credential)
+def _denial_key(owner: str, repo: str, credential: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Cooldown key. App permissions are per installation, so every repo under one
+    installation shares the denial (owner + credential). Any other credential (a PAT
+    may write to one repo and not another) stays scoped to the repository."""
+    if credential and credential[0] == "installation":
+        return (owner, credential)
+    return (owner, repo, credential)
 
 
 def _token_fingerprint(token: str) -> str:
@@ -81,11 +84,11 @@ def _token_fingerprint(token: str) -> str:
     return hashlib.sha256(_PROCESS_SALT + token.encode()).hexdigest()[:24]
 
 
-def _prune_denials(now: float) -> None:
+def _prune_denials(now: float, keep: Any = None) -> None:
     for k in [k for k, until in _resolve_denied_until.items() if until <= now]:
         del _resolve_denied_until[k]
-    while len(_resolve_denied_until) >= _MAX_DENIAL_ENTRIES:
-        del _resolve_denied_until[min(_resolve_denied_until, key=_resolve_denied_until.get)]
+    while len(_resolve_denied_until) >= _MAX_DENIAL_ENTRIES and keep not in _resolve_denied_until:
+        del _resolve_denied_until[min(_resolve_denied_until, key=_resolve_denied_until.__getitem__)]
 
 
 def resolve_threads_denied(key: Any) -> bool:
@@ -101,7 +104,7 @@ def resolve_threads_denied(key: Any) -> bool:
 
 def _note_resolve_denied(key: Any, label: str) -> None:
     first = not resolve_threads_denied(key)
-    _prune_denials(time.monotonic())
+    _prune_denials(time.monotonic(), keep=key)
     _resolve_denied_until[key] = time.monotonic() + RESOLVE_DENIED_COOLDOWN_SECONDS
     if first:
         logger.warning(
@@ -1297,7 +1300,7 @@ class GitHubProvider(BaseProvider):
         if credential is None:
             credential = _credential_identity(self._token_supplier)
             self._credential_id = credential
-        return _denial_key(pr_info.owner, credential)
+        return _denial_key(pr_info.owner, pr_info.repo, credential)
 
     def resolve_threads_denied(self, pr_info: PRInfo) -> bool:
         return resolve_threads_denied(self._denial_key(pr_info))

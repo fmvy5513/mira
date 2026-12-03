@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -260,10 +261,28 @@ class TestLinkVersusXNextPage:
             _Resp([{"id": 2}], {"x-next-page": ""}),
         ]
         with patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, calls)):
-            out = await GitLabProvider("t")._paginate("http://gl/api/v4/x?per_page=50")
+            out = await GitLabProvider("t")._paginate("http://gl/api/v4/x")
         assert out == [{"id": 1}, {"id": 2}]
-        assert httpx.URL(calls[1][0]).params["page"] == "2"
-        assert httpx.URL(calls[1][0]).params["per_page"] == "50"
+        assert httpx.URL(calls[1][0]).params.get_list("page") == ["2"]
+        assert httpx.URL(calls[1][0]).params.get_list("per_page") == ["100"]
+
+    @pytest.mark.asyncio
+    async def test_empty_continuation_value_falls_back_to_x_next_page(self):
+        calls: list = []
+        responses = [
+            _Resp(
+                [{"id": 1}],
+                {
+                    "link": '<https://pub/api/v4/x?page=&per_page=100>; rel="next"',
+                    "x-next-page": "2",
+                },
+            ),
+            _Resp([{"id": 2}], {"x-next-page": ""}),
+        ]
+        with patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, calls)):
+            out = await GitLabProvider("t")._paginate("http://gl/api/v4/x")
+        assert out == [{"id": 1}, {"id": 2}]
+        assert httpx.URL(calls[1][0]).params.get_list("page") == ["2"]
 
     @pytest.mark.asyncio
     async def test_link_cannot_replace_callers_filters(self):
@@ -276,11 +295,11 @@ class TestLinkVersusXNextPage:
             _Resp([]),
         ]
         with patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, calls)):
-            await GitLabProvider("t")._paginate("http://gl/api/v4/x?ref=main&per_page=100")
+            await GitLabProvider("t")._paginate("http://gl/api/v4/x?ref=main")
         params = httpx.URL(calls[1][0]).params
-        assert params["page_token"] == "abc"
-        assert params["ref"] == "main"
-        assert params["per_page"] == "100"
+        assert params.get_list("page_token") == ["abc"]
+        assert params.get_list("ref") == ["main"]
+        assert params.get_list("per_page") == ["100"]
 
 
 class TestRepoTreeKeepsConfiguredHost:
@@ -459,6 +478,22 @@ class TestResolveForbiddenOnce:
         assert b.resolve_threads_denied(_pr()) is True
         assert c.resolve_threads_denied(_pr()) is False
         assert "tok-A" not in repr(list(gh._resolve_denied_until))
+
+    def test_non_installation_credential_denial_stays_per_repo(self):
+        p = GitHubProvider("tok-A")
+        gh._note_resolve_denied(p._denial_key(_pr()), "o1/r")
+        sibling = _pr()
+        sibling.repo = "other"
+        assert p.resolve_threads_denied(_pr()) is True
+        assert p.resolve_threads_denied(sibling) is False
+
+    def test_refreshing_an_existing_key_at_capacity_evicts_nothing_else(self):
+        for i in range(gh._MAX_DENIAL_ENTRIES):
+            gh._resolve_denied_until[("o", ("k", i))] = time.monotonic() + 100 + i
+        first = ("o", ("k", 0))
+        gh._note_resolve_denied(("o", ("k", 5)), "o")
+        assert first in gh._resolve_denied_until
+        assert len(gh._resolve_denied_until) == gh._MAX_DENIAL_ENTRIES
 
     def test_opaque_supplier_is_scoped_to_its_provider(self):
         async def _tok():
