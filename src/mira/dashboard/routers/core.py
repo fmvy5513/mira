@@ -37,6 +37,23 @@ def get_version() -> dict[str, str]:
     }
 
 
+@router.get("/api/llm-health")
+def get_llm_health() -> dict:
+    """Last probe and last real call of every model endpoint (primary, backups).
+
+    Behind the dashboard login like every /api route. Each outcome is a
+    success flag, an HTTP status, a category (quota, rate_limit, auth,
+    bad_request, server_error, timeout, network, refused, unknown) and a time:
+    never a key, a URL with credentials or an error body. This is separate from
+    the server's /health, which says only that Mira itself is alive: a model
+    outage must not make the container restart.
+    """
+    from mira.llm.health import registry
+    from mira.llm.health_probe import probe_interval_hours
+
+    return {"probe_interval_hours": probe_interval_hours(), "endpoints": registry.snapshot()}
+
+
 @router.get("/api/indexing/status", response_model=list[IndexStatusModel])
 def get_indexing_status() -> list[IndexStatusModel]:
     """Get current indexing status for all repos."""

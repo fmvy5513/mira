@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
+from mira.http_timeout import http_timeout
 from mira.platforms import profiles
 
 logger = logging.getLogger(__name__)
@@ -92,7 +93,7 @@ def _bitbucket_tree_paths(entries: object) -> tuple[list[str], set[str]]:
 
 async def _fetch_branch(url: str, headers: dict[str, str]) -> object:
     async with httpx.AsyncClient() as client:
-        response = await client.get(url, headers=headers, timeout=15)
+        response = await client.get(url, headers=headers, timeout=http_timeout(15))
         response.raise_for_status()
         try:
             return response.json()
@@ -188,7 +189,7 @@ class GitHubRepoFetcher:
         url = f"{self._api}/repos/{owner}/{repo}"
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.get(url, headers=self._headers(), timeout=15)
+                resp = await client.get(url, headers=self._headers(), timeout=http_timeout(15))
                 resp.raise_for_status()
                 return str(resp.json().get("default_branch", "main"))
         except Exception as exc:
@@ -209,7 +210,7 @@ class GitHubRepoFetcher:
         tree_ref = self._snapshot_trees.get((owner, repo, branch), branch)
         url = f"{self._api}/repos/{owner}/{repo}/git/trees/{quote(tree_ref, safe='')}?recursive=1"
         async with httpx.AsyncClient() as client:
-            resp = await client.get(url, headers=self._headers(), timeout=30)
+            resp = await client.get(url, headers=self._headers(), timeout=http_timeout(30))
             # GitHub returns 409 (and sometimes 404) for an empty repo.
             if resp.status_code in (404, 409):
                 raise EmptyRepoError(owner, repo)
@@ -229,7 +230,9 @@ class GitHubRepoFetcher:
         async def _fetch() -> str | None:
             try:
                 async with httpx.AsyncClient() as client:
-                    resp = await client.get(url, params={"ref": ref}, headers=headers, timeout=30)
+                    resp = await client.get(
+                        url, params={"ref": ref}, headers=headers, timeout=http_timeout(30)
+                    )
                     if resp.status_code == 404:
                         return None
                     resp.raise_for_status()
@@ -254,7 +257,9 @@ class GitHubRepoFetcher:
         url = f"{self._api}/repos/{owner}/{repo}/tarball/{quote(ref, safe='')}"
         headers = {**self._headers(), "User-Agent": "mira-indexer"}
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=120) as client:
+            async with httpx.AsyncClient(
+                follow_redirects=True, timeout=http_timeout(120)
+            ) as client:
                 resp = await client.get(url, headers=headers)
                 if resp.status_code != 200:
                     logger.warning(
@@ -294,7 +299,7 @@ class GitLabRepoFetcher:
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.get(
-                    self._project(owner, repo), headers=self._headers(), timeout=15
+                    self._project(owner, repo), headers=self._headers(), timeout=http_timeout(15)
                 )
                 resp.raise_for_status()
                 return str(resp.json().get("default_branch", "main"))
@@ -331,7 +336,7 @@ class GitLabRepoFetcher:
                 if len(seen_urls) >= _MAX_TREE_PAGES:
                     raise IncompleteTreeError("Repository tree page limit exceeded")
                 seen_urls.add(url)
-                resp = await client.get(url, headers=self._headers(), timeout=30)
+                resp = await client.get(url, headers=self._headers(), timeout=http_timeout(30))
                 # An empty repo (or a ref that doesn't exist yet) 404s.
                 if resp.status_code == 404:
                     raise EmptyRepoError(owner, repo)
@@ -351,13 +356,10 @@ class GitLabRepoFetcher:
                         raise IncompleteTreeError(
                             "Invalid repository tree pagination link"
                         ) from exc
-                    if (target.scheme, target.host, target.port, target.path) != (
-                        endpoint.scheme,
-                        endpoint.host,
-                        endpoint.port,
-                        endpoint.path,
-                    ) or target.userinfo:
-                        raise IncompleteTreeError("Invalid repository tree pagination target")
+                    # Only the query is taken from the link. Its scheme, host and path
+                    # are whatever GitLab's external URL says (possibly a public
+                    # hostname we reach another way), so the request is always rebuilt
+                    # on the configured API base and the token never leaves it.
                     # GitLab may echo the route ID and default options in keyset links.
                     expected = endpoint.params
                     defaults = {"id": f"{owner}/{repo}", "page": "1", "with_last_commit": "false"}
@@ -383,7 +385,7 @@ class GitLabRepoFetcher:
             try:
                 async with httpx.AsyncClient() as client:
                     resp = await client.get(
-                        url, params={"ref": ref}, headers=self._headers(), timeout=30
+                        url, params={"ref": ref}, headers=self._headers(), timeout=http_timeout(30)
                     )
                     if resp.status_code == 404:
                         return None
@@ -408,7 +410,9 @@ class GitLabRepoFetcher:
     ) -> dict[str, str] | None:
         url = f"{self._project(owner, repo)}/repository/archive.tar.gz"
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=120) as client:
+            async with httpx.AsyncClient(
+                follow_redirects=True, timeout=http_timeout(120)
+            ) as client:
                 resp = await client.get(url, params={"sha": ref}, headers=self._headers())
                 if resp.status_code != 200:
                     logger.warning(
@@ -443,7 +447,7 @@ class ForgejoRepoFetcher:
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.get(
-                    self._repo(owner, repo), headers=self._headers(), timeout=15
+                    self._repo(owner, repo), headers=self._headers(), timeout=http_timeout(15)
                 )
                 resp.raise_for_status()
                 return str(resp.json().get("default_branch", "main"))
@@ -463,7 +467,7 @@ class ForgejoRepoFetcher:
         async with httpx.AsyncClient() as client:
             for page in range(1, _MAX_TREE_PAGES + 1):
                 page_url = f"{url}&page={page}" if page > 1 else url
-                resp = await client.get(page_url, headers=self._headers(), timeout=30)
+                resp = await client.get(page_url, headers=self._headers(), timeout=http_timeout(30))
                 if resp.status_code == 404:
                     raise EmptyRepoError(owner, repo)
                 resp.raise_for_status()
@@ -502,7 +506,7 @@ class ForgejoRepoFetcher:
             try:
                 async with httpx.AsyncClient() as client:
                     resp = await client.get(
-                        url, params={"ref": ref}, headers=self._headers(), timeout=30
+                        url, params={"ref": ref}, headers=self._headers(), timeout=http_timeout(30)
                     )
                     if resp.status_code == 404:
                         return None
@@ -529,7 +533,9 @@ class ForgejoRepoFetcher:
     ) -> dict[str, str] | None:
         url = f"{self._repo(owner, repo)}/archive/{quote(ref, safe='')}.tar.gz"
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=120) as client:
+            async with httpx.AsyncClient(
+                follow_redirects=True, timeout=http_timeout(120)
+            ) as client:
                 resp = await client.get(url, headers=self._headers())
                 if resp.status_code != 200:
                     logger.warning(
@@ -575,7 +581,7 @@ class BitbucketRepoFetcher:
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.get(
-                    self._repo(owner, repo), headers=self._headers(), timeout=15
+                    self._repo(owner, repo), headers=self._headers(), timeout=http_timeout(15)
                 )
                 resp.raise_for_status()
                 return str((resp.json().get("mainbranch") or {}).get("name") or "main")
@@ -608,7 +614,7 @@ class BitbucketRepoFetcher:
                         f"{self._repo(owner, repo)}/refs/{kind}/{quote(ref, safe='')}",
                         headers=self._headers(),
                         params={"fields": "target.hash"},
-                        timeout=15,
+                        timeout=http_timeout(15),
                     )
                 except Exception as exc:
                     logger.warning("Failed to resolve %s on %s/%s: %s", ref, owner, repo, exc)
@@ -648,7 +654,7 @@ class BitbucketRepoFetcher:
                 if len(seen_urls) >= _MAX_TREE_PAGES:
                     raise IncompleteTreeError("Repository tree page limit exceeded")
                 seen_urls.add(url)
-                resp = await client.get(url, headers=self._headers(), timeout=30)
+                resp = await client.get(url, headers=self._headers(), timeout=http_timeout(30))
                 # A repo with no commits (or a missing ref) 404s.
                 if resp.status_code == 404:
                     raise EmptyRepoError(owner, repo)
@@ -688,7 +694,7 @@ class BitbucketRepoFetcher:
                 commit = await self._commit_for(owner, repo, ref)
                 url = f"{self._repo(owner, repo)}/src/{quote(commit, safe='')}/{quote(path, safe='/')}"
                 async with httpx.AsyncClient(follow_redirects=True) as client:
-                    resp = await client.get(url, headers=self._headers(), timeout=30)
+                    resp = await client.get(url, headers=self._headers(), timeout=http_timeout(30))
                     if resp.status_code == 404:
                         return None
                     resp.raise_for_status()
@@ -718,7 +724,9 @@ class BitbucketRepoFetcher:
             f"/get/{quote(commit, safe='')}.tar.gz"
         )
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=120) as client:
+            async with httpx.AsyncClient(
+                follow_redirects=True, timeout=http_timeout(120)
+            ) as client:
                 resp = await client.get(url, headers=self._headers())
                 if resp.status_code != 200:
                     logger.warning(

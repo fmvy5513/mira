@@ -22,6 +22,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
+from mira.http_timeout import http_timeout
 from mira.llm.base import _retriable, _strip_model_prefix, raise_if_http_refusal
 from mira.llm.endpoint_guard import guarded
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
@@ -333,7 +334,7 @@ class AnthropicProvider:
 
     async def _post(self, body: dict) -> dict:
         async with guarded(
-            httpx.AsyncClient(timeout=self.config.request_timeout),
+            httpx.AsyncClient(timeout=http_timeout(self.config.request_timeout)),
             direct=self.config.direct_connect is True,
         ) as client:
             resp = await client.post(

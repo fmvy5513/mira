@@ -23,6 +23,12 @@ from typing import Any, TypeVar
 from mira.config import FallbackModelConfig, LLMConfig
 from mira.exceptions import LLMError, StructuredOutputError
 from mira.llm.base import LLMProviderProtocol
+from mira.llm.health import (
+    FailoverLedger,
+    failure_summary,
+    record_provider_call,
+    track_call,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,16 +60,6 @@ def backup_llm_config(base: LLMConfig, backup: FallbackModelConfig) -> LLMConfig
             "direct_connect": backup.direct_connect,
         }
     )
-
-
-def failure_summary(exc: BaseException) -> str:
-    """What a failover log line may say about an error.
-
-    Never the error text itself: provider errors carry response bodies and
-    model output, which belong to the reviewed code, not to the logs.
-    """
-    code = getattr(exc, "code", None)
-    return f"{type(exc).__name__}({code})" if code else type(exc).__name__
 
 
 class UnavailableProvider:
@@ -140,6 +136,31 @@ class FallbackChainProvider:
         self.supports_json_mode = getattr(primary, "supports_json_mode", False)
         self.supports_tool_calling = True
 
+    def _note_call(self, index: int, ledger: FailoverLedger, exc: BaseException | None) -> None:
+        """File the outcome of one call to endpoint ``index``."""
+        _label, backup, provider = self._entries[index]
+        if backup is None:
+            config = getattr(provider, "config", None)
+            record_provider_call(
+                role="primary",
+                model=str(getattr(config, "model", "primary")),
+                api_style=str(getattr(config, "api_style", "") or ""),
+                base_url=getattr(config, "base_url", None),
+                fallback_model=getattr(config, "fallback_model", None),
+                ledger=ledger,
+                exc=exc,
+            )
+        else:
+            record_provider_call(
+                role="backup",
+                model=backup.model,
+                api_style=backup.api_style,
+                base_url=backup.base_url,
+                fallback_model=None,
+                ledger=ledger,
+                exc=exc,
+            )
+
     # Attributes callers read off a provider (``config`` for the indexer) come
     # from the primary: it is the configured model of record.
     def __getattr__(self, name: str) -> Any:
@@ -178,6 +199,7 @@ class FallbackChainProvider:
         structured: StructuredOutputError | None = None
         for position, index in enumerate(order):
             label, backup, provider = self._entries[index]
+            ledger = FailoverLedger()
             try:
                 if (
                     backup is not None
@@ -191,14 +213,20 @@ class FallbackChainProvider:
                     raise LLMError(
                         "fallback_key_missing", model=backup.model, api_key_env=backup.api_key_env
                     )
-                return await call(provider)
+                with track_call() as ledger:
+                    result = await call(provider)
+                    self._note_call(index, ledger, None)
+                    return result
             except Exception as exc:
                 # A content-policy refusal is the answer to this request: a
                 # backup must not answer what the primary's policy denied,
                 # and the endpoint stays usable for the next call.
                 if getattr(exc, "code", None) == "completion_blocked":
+                    # Recorded as it happened (a refusal), without failover.
+                    self._note_call(index, ledger, exc)
                     raise
                 last = exc
+                self._note_call(index, ledger, exc)
                 # Prose instead of a tool call is about this request, not an
                 # outage: the endpoint stays usable for the next call.
                 if isinstance(exc, StructuredOutputError):
@@ -211,6 +239,12 @@ class FallbackChainProvider:
                         label,
                         failure_summary(exc),
                         self._entries[order[position + 1]][0],
+                    )
+                elif not isinstance(exc, StructuredOutputError):
+                    logger.warning(
+                        "LLM endpoint %s failed (%s); no endpoint left to try",
+                        label,
+                        failure_summary(exc),
                     )
         assert last is not None
         # A model that answered in prose says more than a later backup that
