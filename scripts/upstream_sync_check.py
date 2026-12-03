@@ -13,11 +13,11 @@ Exit codes: 0 up to date or merges cleanly, 1 conflicts, 2 setup error.
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
@@ -30,7 +30,8 @@ def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
     return out.stdout.strip()
 
 
-_RUN_REFS = f"refs/sync-check/{os.getpid()}"
+# Unique per run, also across machines sharing one git directory.
+_RUN_REFS = f"refs/sync-check/{uuid.uuid4().hex}"
 
 
 def fetch(remote: str, branch: str, name: str) -> str:
@@ -134,13 +135,15 @@ def run(opts: argparse.Namespace) -> int:
         print(f"\nTrial merge CONFLICTS ({len(conflicts)}):")
         for path in conflicts:
             print(f"  {path}")
-        print(
-            f"\nResolve on a branch: git checkout -b sync/upstream-<date> {opts.base_remote}/"
-            f"{opts.base} && git merge {opts.remote}/{opts.branch}  (see FORK.md)"
-        )
-        return 1
-    print("\nTrial merge is clean. Merge on a branch and run the full suite (see FORK.md).")
-    return 0
+    else:
+        print("\nTrial merge is clean.")
+    # The exact commits the trial used, so the real merge is the one tested.
+    print(
+        "\nReal merge, on the commits tested above (see FORK.md):\n"
+        f"  git checkout -b sync/upstream-<date> {base_sha}\n"
+        f"  git merge {theirs_sha}"
+    )
+    return 1 if conflicts else 0
 
 
 if __name__ == "__main__":

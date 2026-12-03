@@ -55,12 +55,14 @@ These upstream files have the most fork changes. A change to them needs the most
    - It changes nothing in your checkout and commits nothing.
    - Exit codes: 0 means up to date or clean, 1 means conflicts, 2 means a setup error.
    - Add the remote once: `git remote add upstream https://github.com/miracodeai/mira.git`.
-2. Merge on a branch, never directly into `rhet-production`:
+2. Merge on a branch, never directly into `rhet-production`. Use the two commit SHAs the check printed, not branch names, so the merge is exactly the one the trial tested:
 
    ```
-   git checkout -b sync/upstream-YYYYMMDD origin/rhet-production
-   git merge upstream/main
+   git checkout -b sync/upstream-YYYYMMDD <base sha from the check>
+   git merge <upstream sha from the check>
    ```
+
+   If `rhet-production` moved after the check ran, run the check again first.
 
 3. Resolve each conflict like this:
    - Keep upstream's code.
