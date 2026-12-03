@@ -99,6 +99,12 @@ def _help_message(bot_name: str) -> str:
     )
 
 
+def _reviewed_head(engine: Any) -> str:
+    """The head SHA the engine actually reviewed (read when the review began)."""
+    head = getattr(getattr(engine, "_pr_info", None), "head_sha", "")
+    return head if isinstance(head, str) else ""
+
+
 async def run_pr_review(
     provider: Any,
     owner: str,
@@ -139,6 +145,7 @@ async def run_pr_review(
         return None
 
     # Any failure after the claim (setup included) must release the slot.
+    engine = None
     try:
         config = load_config()
         from mira.dashboard.models_config import llm_config_for
@@ -197,9 +204,10 @@ async def run_pr_review(
                 number=number,
                 pr_url=pr_url,
                 pr_title=pr_title,
-                head_sha=expected_head_sha,
+                head_sha=expected_head_sha or _reviewed_head(engine),
                 installation_id=installation_id,
                 error_class=outage,
+                full_diff=full_diff,
             )
         raise
 
@@ -222,9 +230,10 @@ async def run_pr_review(
             number=number,
             pr_url=pr_url,
             pr_title=pr_title,
-            head_sha=expected_head_sha,
+            head_sha=expected_head_sha or _reviewed_head(engine),
             installation_id=installation_id,
             error_class=result_outage,
+            full_diff=full_diff,
         )
     elif llm_outage.result_proves_model_up(result):
         await llm_outage.on_review_ok(platform, owner, repo, number)
@@ -420,6 +429,9 @@ async def run_pr_command(
         try:
             result = await engine.review_pr(pr_url)
             review_tracker.complete(repo_full, number)
+            # A review the model answered ends an outage and clears a parked retry.
+            if llm_outage.result_proves_model_up(result):
+                await llm_outage.on_review_ok(platform, owner, repo, number)
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
             await _reply_to_command(
@@ -453,6 +465,9 @@ async def run_pr_command(
         try:
             result = await engine.review_pr(pr_url)
             review_tracker.complete(repo_full, number)
+            # A review the model answered ends an outage and clears a parked retry.
+            if llm_outage.result_proves_model_up(result):
+                await llm_outage.on_review_ok(platform, owner, repo, number)
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
             await _reply_to_command(

@@ -436,8 +436,10 @@ class TestWorker:
         hook = AsyncMock(side_effect=[RuntimeError("x"), True])
         stats = await lo.tick(db, _hooks(redispatch=hook), cfg=CFG, probe=_probe((True, "")))
         assert hook.await_count == 2
-        assert stats["retried"] == 1 and stats["dropped"] == 1
-        assert lo.count_deferrals(db) == 0
+        assert stats["retried"] == 1
+        # The one that could not start stays parked for the next tick.
+        assert [d.pr_number for d in lo.list_deferrals(db)] == [1]
+        assert lo.list_deferrals(db)[0].head_sha == "a" * 40
 
     async def test_recovery_alert_without_waiting_reviews(self, db):
         kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 1}
@@ -521,7 +523,7 @@ class TestPlatformHooks:
             pr_state="open",
         )
         provider.get_pr_info = AsyncMock(return_value=info)
-        review = AsyncMock(return_value=None)
+        review = AsyncMock(return_value=MagicMock())
         with (
             patch("mira.providers.create_provider", return_value=provider),
             patch("mira.platforms.handlers.run_pr_review", review),
@@ -668,3 +670,187 @@ def test_probe_reports_error_class_only():
 
 def _unused(_: Any) -> None:  # pragma: no cover - keeps the typing import used
     pass
+
+
+# ── review round 1 fixes ────────────────────────────────────────────────
+
+
+class TestClaimAndFlags:
+    def test_two_workers_cannot_claim_the_same_row(self, db):
+        _defer(db)
+        (d,) = lo.list_deferrals(db)
+        assert lo.claim_deferral(db, d, "w1")
+        assert not lo.claim_deferral(db, d, "w2")
+        lo.release_deferral(db, d, "w1")
+        assert lo.claim_deferral(db, d, "w2")
+
+    def test_stale_claim_can_be_taken_over(self, db):
+        _defer(db)
+        (d,) = lo.list_deferrals(db)
+        assert lo.claim_deferral(db, d, "w1", now=1000.0)
+        assert lo.claim_deferral(db, d, "w2", now=1000.0 + lo.CLAIM_TTL_SECONDS + 1)
+
+    def test_full_diff_round_trip(self, db):
+        _defer(db, full_diff=True)
+        assert lo.list_deferrals(db)[0].full_diff is True
+        _defer(db, full_diff=False)
+        assert lo.list_deferrals(db)[0].full_diff is False
+
+    def test_has_deferral_matches_the_head(self, db):
+        _defer(db)
+        assert lo.has_deferral(db, "o", "r", 1, "a" * 40)
+        assert not lo.has_deferral(db, "o", "r", 1, "b" * 40)
+
+    async def test_busy_slot_keeps_the_row(self, db):
+        _defer(db)
+        hook = AsyncMock(side_effect=RuntimeError("review slot busy"))
+        await lo.tick(db, _hooks(redispatch=hook), cfg=CFG, probe=_probe((True, "")))
+        assert lo.count_deferrals(db) == 1
+
+
+async def test_probe_reaches_a_healthy_backup_after_a_hung_primary():
+    import asyncio
+
+    async def hang(*a, **k):
+        await asyncio.sleep(10)
+
+    hung = MagicMock()
+    hung.complete = hang
+    healthy = MagicMock()
+    healthy.complete = AsyncMock(return_value="ok")
+    base = MagicMock()
+    base.fallbacks = [object()]
+    with (
+        patch("mira.dashboard.models_config.llm_config_for", return_value=base),
+        patch("mira.llm.create_llm", return_value=hung),
+        patch("mira.llm.fallback_chain.create_backup", return_value=healthy),
+    ):
+        assert await lo.probe_model_service(timeout=0.05) == (True, "")
+
+
+class TestHooksRound1:
+    def _entry(self, **kw):
+        base = {
+            "id": 1,
+            "platform": "github",
+            "owner": "o",
+            "repo": "r",
+            "pr_number": 5,
+            "head_sha": "a" * 40,
+            "installation_id": 7,
+            "pr_title": "t",
+            "pr_url": "https://example.test/o/r/pull/5",
+            "error_class": "all_models_failed",
+            "epoch": 0,
+            "created_at": 0.0,
+            "expires_at": 1.0,
+        }
+        base.update(kw)
+        return lo.Deferral(**base)
+
+    async def test_expiry_notice_skipped_when_head_moved(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(return_value=MagicMock(pr_state="open", head_sha="b" * 40))
+        provider.post_comment = AsyncMock()
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            await hooks["gitlab"].expire(self._entry(platform="gitlab"))
+        provider.post_comment.assert_not_awaited()
+
+    async def test_gitlab_busy_slot_raises_and_branch_policy_drops(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        provider = MagicMock()
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="u",
+            number=5,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+            pr_state="open",
+        )
+        provider.get_pr_info = AsyncMock(return_value=info)
+        entry = self._entry(platform="gitlab")
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock(return_value=None)),
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            with pytest.raises(RuntimeError):
+                await hooks["gitlab"].redispatch(entry)
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch(
+                "mira.platforms.base_branch_policy.base_branch_is_filtered_for_repo",
+                return_value=True,
+            ),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock()) as review,
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            assert await hooks["gitlab"].redispatch(entry) is False
+        review.assert_not_awaited()
+
+    async def test_github_replay_keeps_full_diff(self):
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(return_value=MagicMock(head_sha="a" * 40))
+        auth = MagicMock()
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        handler = AsyncMock()
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch("mira.review_job_runner._policy_reason", return_value=None),
+            patch("mira.review_job_runner.build_payload", return_value={}),
+            patch("mira.review_job_runner._visibility", return_value=False),
+            patch.object(lo, "_app_db", return_value=MagicMock()),
+            patch("mira.platforms.github.webhook.handle_pull_request", handler),
+        ):
+            hooks = lo.build_hooks(app_auth=auth, bot_name="mira")
+            await hooks["github"].redispatch(self._entry(full_diff=True))
+            await hooks["github"].redispatch(self._entry())
+        assert handler.await_args_list[0].kwargs == {"full_diff": True}
+        assert handler.await_args_list[1].kwargs == {}
+
+
+def test_gitlab_state_words():
+    from mira.providers.gitlab import _gitlab_pr_state
+
+    assert _gitlab_pr_state("opened") == "open"
+    assert _gitlab_pr_state("merged") == "merged"
+    assert _gitlab_pr_state("locked") == "closed"
+    assert _gitlab_pr_state(None) == ""
+
+
+def test_sweep_skips_a_parked_head(db):
+    from mira import review_job_runner as runner
+    from mira.models import OpenPRRef
+
+    _defer(db, number=3)
+    ref = OpenPRRef(
+        number=3,
+        title="t",
+        url="u",
+        body="",
+        head_sha="a" * 40,
+        head_ref="f",
+        base_ref="main",
+        author="someone",
+        labels_known=True,
+    )
+    assert runner._skip_reason(ref, "o", "r", MiraConfig(), ["mira"], "mira", db) == "model-outage"
+
+
+async def test_agentic_loop_carries_the_outage_code():
+    from mira.core.passes import agentic_review_loop
+
+    llm = MagicMock()
+    llm.complete_agentic = AsyncMock(side_effect=_all_failed())
+    result = await agentic_review_loop(llm, [{"role": "user", "content": "x"}], MagicMock())
+    assert not result.raw_arguments
+    assert result.error_code == "all_models_failed"

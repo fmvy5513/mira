@@ -84,6 +84,13 @@ def _build_unified_diff(changes: list[dict[str, Any]]) -> str:
     return "".join(p if p.endswith("\n") else p + "\n" for p in parts)
 
 
+def _gitlab_pr_state(state: object) -> str:
+    """GitLab's MR state in the ``open`` / ``closed`` / ``merged`` words PRInfo uses."""
+    return {"opened": "open", "closed": "closed", "locked": "closed", "merged": "merged"}.get(
+        state if isinstance(state, str) else "", ""
+    )
+
+
 class GitLabProvider(DeliveryReviewMixin, BaseProvider):
     """GitLab code hosting provider (REST v4)."""
 
@@ -170,6 +177,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             author=username if isinstance(username, str) else "",
             author_avatar_url=avatar_url if isinstance(avatar_url, str) else "",
             platform="gitlab",
+            pr_state=_gitlab_pr_state(mr.get("state")),
         )
 
     async def get_repo_permission(

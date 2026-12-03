@@ -323,6 +323,12 @@ def _skip_reason(
         return "synchronize-off"
     if review_jobs.has_active_job(db, owner, repo, ref.number, ref.head_sha):
         return "job-active"
+    # Parked after a model outage: the recovery worker re-runs it once the
+    # model answers; sweeping it now would only fail again.
+    from mira import llm_outage
+
+    if llm_outage.has_deferral(db, owner, repo, ref.number, ref.head_sha):
+        return "model-outage"
     if (
         review_jobs.failed_attempts(db, owner, repo, ref.number, ref.head_sha)
         >= cfg.jobs.sweep_max_failures

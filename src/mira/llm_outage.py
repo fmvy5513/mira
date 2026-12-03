@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -55,6 +56,9 @@ CREATE TABLE IF NOT EXISTS review_deferrals (
     pr_url TEXT NOT NULL DEFAULT '',
     error_class TEXT NOT NULL DEFAULT '',
     epoch INTEGER NOT NULL DEFAULT 0,
+    full_diff INTEGER NOT NULL DEFAULT 0,
+    claimed_by TEXT NOT NULL DEFAULT '',
+    claimed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     expires_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
@@ -66,8 +70,11 @@ _PG_DDL = _SQLITE_DDL.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMA
 
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, pr_url, "
-    "error_class, epoch, created_at, expires_at"
+    "error_class, epoch, created_at, expires_at, full_diff"
 )
+
+# A claim older than this is a worker that died: another may take the row.
+CLAIM_TTL_SECONDS = 1800.0
 
 
 @dataclass(frozen=True)
@@ -87,6 +94,7 @@ class Deferral:
     epoch: int
     created_at: float
     expires_at: float
+    full_diff: bool = False
 
 
 # ── classification ──────────────────────────────────────────────────────
@@ -173,6 +181,7 @@ def defer_review(
     pr_title: str = "",
     pr_url: str = "",
     error_class: str = "",
+    full_diff: bool = False,
     max_wait_seconds: float = 86400.0,
     now: float | None = None,
 ) -> bool:
@@ -189,12 +198,13 @@ def defer_review(
         _run(
             db,
             "INSERT INTO review_deferrals (platform, owner, repo, pr_number, head_sha, "
-            "installation_id, pr_title, pr_url, error_class, epoch, created_at, expires_at, "
-            "updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?) "
+            "installation_id, pr_title, pr_url, error_class, epoch, full_diff, created_at, "
+            "expires_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?) "
             "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
             "head_sha=excluded.head_sha, installation_id=excluded.installation_id, "
             "pr_title=excluded.pr_title, pr_url=excluded.pr_url, "
             "error_class=excluded.error_class, "
+            "full_diff=excluded.full_diff, claimed_by='', claimed_at=0, "
             "epoch=review_deferrals.epoch + 1, "
             "created_at=CASE WHEN review_deferrals.head_sha=excluded.head_sha "
             "THEN review_deferrals.created_at ELSE excluded.created_at END, "
@@ -211,6 +221,7 @@ def defer_review(
                 (pr_title or "")[:300],
                 pr_url,
                 error_class[:64],
+                1 if full_diff else 0,
                 t,
                 t + max_wait_seconds,
                 t,
@@ -224,7 +235,7 @@ def defer_review(
 
 def list_deferrals(db: Any) -> list[Deferral]:
     rows = _run(db, f"SELECT {_COLS} FROM review_deferrals ORDER BY id", fetch=True)
-    return [Deferral(*r) for r in rows]
+    return [Deferral(*r[:-1], bool(r[-1])) for r in rows]
 
 
 def count_deferrals(db: Any) -> int:
@@ -242,6 +253,50 @@ def remove_deferral(db: Any, deferral_id: int, epoch: int | None = None) -> None
         _run(db, "DELETE FROM review_deferrals WHERE id=?", (deferral_id,))
     else:
         _run(db, "DELETE FROM review_deferrals WHERE id=? AND epoch=?", (deferral_id, epoch))
+
+
+def claim_deferral(db: Any, entry: Deferral, token: str, now: float | None = None) -> bool:
+    """Take a parked review for this worker. False when another worker holds it
+    (or it was parked again since it was read)."""
+    t = time.time() if now is None else now
+    _run(
+        db,
+        "UPDATE review_deferrals SET claimed_by=?, claimed_at=? WHERE id=? AND epoch=? "
+        "AND (claimed_by='' OR claimed_at < ?)",
+        (token, t, entry.id, entry.epoch, t - CLAIM_TTL_SECONDS),
+    )
+    rows = _run(
+        db,
+        "SELECT claimed_by FROM review_deferrals WHERE id=? AND epoch=?",
+        (entry.id, entry.epoch),
+        fetch=True,
+    )
+    return bool(rows) and rows[0][0] == token
+
+
+def release_deferral(db: Any, entry: Deferral, token: str) -> None:
+    """Give a claimed review back (it could not be started)."""
+    _run(
+        db,
+        "UPDATE review_deferrals SET claimed_by='', claimed_at=0 "
+        "WHERE id=? AND epoch=? AND claimed_by=?",
+        (entry.id, entry.epoch, token),
+    )
+
+
+def has_deferral(db: Any, owner: str, repo: str, pr_number: int, head_sha: str) -> bool:
+    """True when this head of the PR waits for a retry after a model outage."""
+    try:
+        rows = _run(
+            db,
+            "SELECT 1 FROM review_deferrals WHERE owner=? AND repo=? AND pr_number=? "
+            "AND head_sha=? LIMIT 1",
+            (owner, repo, int(pr_number), head_sha),
+            fetch=True,
+        )
+        return bool(rows)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def clear_for_pr(db: Any, platform: str, owner: str, repo: str, pr_number: int) -> None:
@@ -371,6 +426,7 @@ async def on_review_outage(
     head_sha: str = "",
     installation_id: int = 0,
     error_class: str,
+    full_diff: bool = False,
     cfg: OutageConfig | None = None,
     db: Any = None,
 ) -> None:
@@ -397,6 +453,7 @@ async def on_review_outage(
             pr_title=pr_title,
             pr_url=pr_url,
             error_class=error_class,
+            full_diff=full_diff,
             max_wait_seconds=cfg.max_wait_hours * 3600,
         )
         payload = note_failure(
@@ -447,28 +504,48 @@ class PlatformHooks:
     expire: Expire  # tell the PR the review will not be retried
 
 
-async def probe_model_service(timeout: float = 60.0) -> tuple[bool, str]:
-    """One tiny completion through the review endpoint chain.
+async def _probe_one(llm: Any, timeout: float) -> None:
+    await asyncio.wait_for(
+        llm.complete(
+            [{"role": "user", "content": "Reply with the word ok."}],
+            json_mode=False,
+            max_tokens=16,
+        ),
+        timeout,
+    )
 
-    Returns ``(ok, error_class)``; the error class is a code or class name,
-    never the error text.
+
+async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
+    """One tiny completion against each configured review endpoint in turn.
+
+    The service is up when any endpoint answers (a review would reach it
+    through the backup chain). Each endpoint gets its own time limit, so a
+    hung primary cannot hide a healthy backup. Returns ``(ok, error_class)``;
+    the error class is a code or class name, never the error text.
     """
+    last = ""
     try:
         from mira.dashboard.models_config import llm_config_for
         from mira.llm import create_llm
+        from mira.llm.fallback_chain import create_backup
 
-        llm = create_llm(llm_config_for("review", load_config().llm))
-        await asyncio.wait_for(
-            llm.complete(
-                [{"role": "user", "content": "Reply with the word ok."}],
-                json_mode=False,
-                max_tokens=16,
-            ),
-            timeout,
-        )
-        return True, ""
+        base = llm_config_for("review", load_config().llm)
+        endpoints: list[Callable[[], Any]] = [
+            lambda: create_llm(base.model_copy(update={"fallbacks": []}))
+        ]
+        endpoints += [
+            (lambda b=b: create_backup(base, b))  # type: ignore[misc]
+            for b in base.fallbacks
+        ]
     except Exception as exc:  # noqa: BLE001
         return False, str(getattr(exc, "code", "") or type(exc).__name__)[:64]
+    for build in endpoints:
+        try:
+            await _probe_one(build(), timeout)
+            return True, ""
+        except Exception as exc:  # noqa: BLE001
+            last = str(getattr(exc, "code", "") or type(exc).__name__)[:64]
+    return False, last or "all_models_failed"
 
 
 async def tick(
@@ -527,20 +604,30 @@ async def tick(
 
         await _dispatch(LLM_RECOVERED, recovered)
 
+    token = uuid.uuid4().hex
     for entry in live:
+        # Claim first: a second worker on the same database must not start the
+        # same review.
+        if not claim_deferral(db, entry, token):
+            continue
         hook = hooks.get(entry.platform)
         started = False
         try:
             if hook is not None:
                 started = await hook.redispatch(entry)
         except Exception as exc:  # noqa: BLE001 - one PR must not stop the rest
+            # Not known to be finished with: keep the row (the platform may
+            # have had a hiccup) and try again at the next tick, until it expires.
             logger.warning(
-                "Deferred review of %s/%s#%s failed to start: %s",
+                "Deferred review of %s/%s#%s could not be started: %s",
                 entry.owner,
                 entry.repo,
                 entry.pr_number,
                 type(exc).__name__,
             )
+            release_deferral(db, entry, token)
+            stats["waiting"] += 1
+            continue
         # Each parked review runs once: the row goes now. If the review failed
         # on the model again it parked itself again (epoch changed), the row
         # stays, and the model service is down: stop here.
@@ -600,6 +687,9 @@ async def _post_notice(provider: Any, entry: Deferral, bot_name: str) -> None:
     info = await provider.get_pr_info(entry.pr_url)
     if info.pr_state in {"closed", "merged"}:
         return
+    # A newer push has its own review: this notice would be about a past head.
+    if info.head_sha and info.head_sha != entry.head_sha:
+        return
     await provider.post_comment(info, _expired_notice(entry, bot_name, hours))
 
 
@@ -636,7 +726,10 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
             entry.installation_id,
             runner._visibility(ref, db, entry.owner, entry.repo),
         )
-        await handle_pull_request(payload, app_auth, bot_name)
+        if entry.full_diff:
+            await handle_pull_request(payload, app_auth, bot_name, full_diff=True)
+        else:
+            await handle_pull_request(payload, app_auth, bot_name)
         return True
 
     async def expire(entry: Deferral) -> None:
@@ -648,6 +741,7 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
 def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
     import re
 
+    from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
     from mira.platforms.mentions import mention_names
     from mira.providers import create_provider
 
@@ -670,7 +764,11 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
         body = info.description or ""
         if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names):
             return False
-        await run_pr_review(
+        if base_branch_is_filtered_for_repo(
+            entry.owner, entry.repo, info.base_branch, load_config(), platform="gitlab"
+        ):
+            return False
+        result = await run_pr_review(
             provider,
             entry.owner,
             entry.repo,
@@ -682,6 +780,9 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             pr_title=entry.pr_title,
             expected_head_sha=entry.head_sha,
         )
+        if result is None:
+            # Another review holds the PR's slot: not started, try again later.
+            raise RuntimeError("review slot busy")
         return True
 
     async def expire(entry: Deferral) -> None:

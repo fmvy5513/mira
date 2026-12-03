@@ -150,15 +150,16 @@ def create_app(
         outage_hooks = build_outage_hooks(
             app_auth=app_auth, gitlab_auth=gitlab_auth, bot_name=bot_name
         )
-        if outage_hooks:
-            outage_task = asyncio.create_task(run_outage_worker(outage_hooks))
-            outage_task.add_done_callback(
-                lambda t: (
-                    logger.warning("LLM outage worker crashed: %s", t.exception())
-                    if not t.cancelled() and t.exception()
-                    else None
-                )
+        # Also with no hooks (Forgejo/Bitbucket only): the probe and the alerts
+        # still work, there is just nothing to re-run.
+        outage_task = asyncio.create_task(run_outage_worker(outage_hooks))
+        outage_task.add_done_callback(
+            lambda t: (
+                logger.warning("LLM outage worker crashed: %s", t.exception())
+                if not t.cancelled() and t.exception()
+                else None
             )
+        )
 
         yield
         if outage_task is not None and not outage_task.done():

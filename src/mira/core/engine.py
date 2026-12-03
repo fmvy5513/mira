@@ -2144,6 +2144,7 @@ class ReviewEngine:
                     )
                 )
             raw_response = ""
+            loop_error_code = ""
             hops: int | None = None
             async with semaphore:
                 logger.info(
@@ -2205,6 +2206,7 @@ class ReviewEngine:
                             raw_response = loop_result
                         else:
                             raw_response = loop_result.raw_arguments
+                            loop_error_code = getattr(loop_result, "error_code", "") or ""
                             hops = loop_result.hops or None
                             audit.append(
                                 {
@@ -2238,6 +2240,7 @@ class ReviewEngine:
                                 chunk,
                                 "structured output failed",
                                 hops=hops,
+                                code=loop_error_code,
                             )
                         )
 
