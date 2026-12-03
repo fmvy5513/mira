@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -121,7 +123,9 @@ def describe_failure(exc: BaseException) -> tuple[int | None, str, str | None]:
         return None, "refused", detail
     from mira.exceptions import StructuredOutputError
 
-    if any(isinstance(e, StructuredOutputError) for e in chain):
+    # The error itself, not its implicit context: an error raised while
+    # handling a prose answer is not prose.
+    if isinstance(exc, StructuredOutputError):
         return None, "bad_output", detail
     if "fallback_key_missing" in codes:
         return None, "auth", detail
@@ -288,15 +292,81 @@ class HealthRegistry:
 registry = HealthRegistry()
 
 
-# Set by a provider that fails over to its legacy ``fallback_model`` inside one
-# call, so the wrapper can tell which model actually answered. A ContextVar:
-# one provider object serves many concurrent calls.
-_failed_over_from: ContextVar[BaseException | None] = ContextVar("_failed_over_from", default=None)
+class FailoverLedger:
+    """What one provider call learned about its legacy ``fallback_model``.
+
+    Holds finished outcomes only (status, category), never an exception, so
+    nothing keeps a traceback or a provider response alive.
+    """
+
+    def __init__(self) -> None:
+        self.primary: Outcome | None = None
+        self.fallback: Outcome | None = None
+
+
+_ledger: ContextVar[FailoverLedger | None] = ContextVar("_failover_ledger", default=None)
+
+
+@contextmanager
+def track_call() -> Iterator[FailoverLedger]:
+    """Open a ledger for one provider call; restored on exit.
+
+    A provider that fails over to its ``fallback_model`` writes into it. With
+    no recorder active the notes below do nothing, so unwrapped providers
+    leave no state behind.
+    """
+    ledger = FailoverLedger()
+    token = _ledger.set(ledger)
+    try:
+        yield ledger
+    finally:
+        _ledger.reset(token)
 
 
 def note_failover(primary_error: BaseException) -> None:
     """Called by a provider the moment it turns to its ``fallback_model``."""
-    _failed_over_from.set(primary_error)
+    ledger = _ledger.get()
+    if ledger is not None:
+        ledger.primary = outcome_from_exception(primary_error)
+
+
+def note_fallback_failure(fallback_error: BaseException) -> None:
+    """Called when the ``fallback_model`` attempt itself failed."""
+    ledger = _ledger.get()
+    if ledger is not None:
+        ledger.fallback = outcome_from_exception(fallback_error)
+
+
+def record_provider_call(
+    *,
+    role: str,
+    model: str,
+    api_style: str,
+    base_url: str | None,
+    fallback_model: str | None,
+    ledger: FailoverLedger,
+    exc: BaseException | None,
+) -> None:
+    """File one finished call: the primary's outcome and, after a failover, the
+    legacy fallback model's own."""
+    own = ok_outcome() if exc is None else outcome_from_exception(exc)
+
+    def put(r: str, m: str, outcome: Outcome) -> None:
+        registry.record(
+            "call",
+            endpoint_key(r, api_style, m, base_url),
+            role=r,
+            model=m,
+            api_style=api_style,
+            base_url=base_url,
+            outcome=outcome,
+        )
+
+    if ledger.primary is not None and fallback_model:
+        put(role, model, ledger.primary)
+        put("backup", fallback_model, ledger.fallback or own)
+    else:
+        put(role, model, own)
 
 
 class RecordingProvider:
@@ -320,45 +390,27 @@ class RecordingProvider:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def _note(self, exc: BaseException | None, *, fallback: bool = False) -> None:
+    def _record(self, ledger: FailoverLedger, exc: BaseException | None) -> None:
         config = getattr(self._inner, "config", None)
-        model = str(getattr(config, "model", "primary"))
-        if fallback:
-            model = str(getattr(config, "fallback_model", None) or model)
-        api_style = str(getattr(config, "api_style", "") or "")
-        base_url = getattr(config, "base_url", None)
-        role = "backup" if fallback else "primary"
-        registry.record(
-            "call",
-            endpoint_key(role, api_style, model, base_url),
-            role=role,
-            model=model,
-            api_style=api_style,
-            base_url=base_url,
-            outcome=ok_outcome() if exc is None else outcome_from_exception(exc),
+        record_provider_call(
+            role="primary",
+            model=str(getattr(config, "model", "primary")),
+            api_style=str(getattr(config, "api_style", "") or ""),
+            base_url=getattr(config, "base_url", None),
+            fallback_model=getattr(config, "fallback_model", None),
+            ledger=ledger,
+            exc=exc,
         )
 
     async def _run(self, name: str, *args: Any, **kwargs: Any) -> Any:
-        _failed_over_from.set(None)
-        try:
-            result = await getattr(self._inner, name)(*args, **kwargs)
-        except Exception as exc:
-            primary_error = _failed_over_from.get()
-            if primary_error is not None:
-                # The fallback model was tried too and failed as well.
-                self._note(primary_error)
-                self._note(exc, fallback=True)
-            else:
-                self._note(exc)
-            raise
-        primary_error = _failed_over_from.get()
-        if primary_error is not None:
-            # The primary failed and the fallback model answered.
-            self._note(primary_error)
-            self._note(None, fallback=True)
-        else:
-            self._note(None)
-        return result
+        with track_call() as ledger:
+            try:
+                result = await getattr(self._inner, name)(*args, **kwargs)
+            except Exception as exc:
+                self._record(ledger, exc)
+                raise
+            self._record(ledger, None)
+            return result
 
     async def complete(self, *args: Any, **kwargs: Any) -> Any:
         return await self._run("complete", *args, **kwargs)

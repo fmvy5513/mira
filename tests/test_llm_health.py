@@ -532,3 +532,113 @@ async def test_codex_cli_has_no_legacy_fallback_probe(monkeypatch):
     monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: _P(cfg.model))
     await probe_all(LLMConfig(provider="codex-cli", model="p", fallback_model="legacy"))
     assert models == ["p"]
+
+
+# ── Mira round 3: failover attribution ────────────────────────────
+
+
+def _legacy_cfg(**kw):
+    return LLMConfig(
+        model="primary-m", fallback_model="legacy-m", base_url="https://gw.example.com/v1", **kw
+    )
+
+
+@pytest.mark.asyncio
+async def test_chain_with_backups_also_attributes_legacy_failover(monkeypatch):
+    from mira.llm.provider import LLMProvider
+
+    async def fake_call(self, model, *a, **k):
+        if model == "primary-m":
+            raise _err(500, "boom")
+        return "from-legacy"
+
+    monkeypatch.setattr(LLMProvider, "_call_llm", fake_call)
+    chain = FallbackChainProvider(LLMProvider(_legacy_cfg()), [(_backup("b"), _Fake("b", []))])
+    assert await chain.complete([{"role": "user", "content": "x"}]) == "from-legacy"
+    rows = {r["model"]: r for r in registry.snapshot()}
+    assert rows["primary-m"]["last_call"]["ok"] is False
+    assert rows["primary-m"]["last_call"]["status"] == 500
+    assert rows["legacy-m"]["last_call"]["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_legacy_model_gets_its_own_error_not_the_combined_one(monkeypatch):
+    from mira.exceptions import StructuredOutputError
+    from mira.llm.provider import LLMProvider
+
+    async def fake_tools(self, model, *a, **k):
+        if model == "primary-m":
+            raise StructuredOutputError("structured_output", model=model, tool="t", excerpt="prose")
+        raise _err(500, "boom")
+
+    monkeypatch.setattr(LLMProvider, "_call_llm_with_tools", fake_tools)
+    from mira.llm import create_llm
+
+    llm = create_llm(_legacy_cfg())
+    with pytest.raises(LLMError):
+        await llm.complete_with_tools([{"role": "user", "content": "x"}], [{"type": "function"}])
+    rows = {r["model"]: r for r in registry.snapshot()}
+    assert rows["primary-m"]["last_call"]["category"] == "bad_output"
+    assert rows["legacy-m"]["last_call"]["category"] == "server_error"
+    assert rows["legacy-m"]["last_call"]["status"] == 500
+
+
+@pytest.mark.asyncio
+async def test_failover_state_does_not_outlive_the_call(monkeypatch):
+    from mira.llm.health import _ledger
+    from mira.llm.provider import LLMProvider
+
+    async def fake_call(self, model, *a, **k):
+        if model == "primary-m":
+            raise _err(500, "boom")
+        return "ok"
+
+    monkeypatch.setattr(LLMProvider, "_call_llm", fake_call)
+    from mira.llm import create_llm
+
+    llm = create_llm(_legacy_cfg())
+    await llm.complete([{"role": "user", "content": "x"}])
+    assert _ledger.get() is None
+    # An unwrapped provider writes nothing anywhere.
+    await LLMProvider(_legacy_cfg()).complete([{"role": "user", "content": "x"}])
+    assert _ledger.get() is None
+
+
+@pytest.mark.asyncio
+async def test_bedrock_forced_tool_failover_is_sanitized_and_attributed(caplog):
+    from unittest.mock import MagicMock, patch
+
+    from mira.llm.bedrock import BedrockProvider
+
+    with patch("boto3.Session") as session:
+        session.return_value = MagicMock()
+        cfg = LLMConfig(
+            provider="bedrock", model="bm-primary", fallback_model="bm-legacy", region="us-east-1"
+        )
+        provider = BedrockProvider(cfg)
+
+    async def fake_converse(model, *a, **k):
+        if model == "bm-primary":
+            raise RuntimeError("SENTINEL-RAW-ERROR")
+        return {
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"toolUse": {"name": "submit_review", "input": {"a": 1}}}],
+                }
+            }
+        }
+
+    provider._call_converse = fake_converse
+    from mira.llm.health import RecordingProvider
+
+    wrapped = RecordingProvider(provider)
+    tools = [{"type": "function", "function": {"name": "submit_review", "parameters": {}}}]
+    with caplog.at_level(logging.WARNING):
+        await wrapped.complete_with_tools(
+            [{"role": "user", "content": "x"}], tools, force_tool="submit_review"
+        )
+    assert "SENTINEL-RAW-ERROR" not in caplog.text
+    rows = {r["model"]: r for r in registry.snapshot()}
+    assert rows["bm-primary"]["last_call"]["ok"] is False
+    assert rows["bm-legacy"]["last_call"]["ok"] is True

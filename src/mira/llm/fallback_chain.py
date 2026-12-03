@@ -24,11 +24,10 @@ from mira.config import FallbackModelConfig, LLMConfig
 from mira.exceptions import LLMError, StructuredOutputError
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.health import (
-    endpoint_key,
+    FailoverLedger,
     failure_summary,
-    ok_outcome,
-    outcome_from_exception,
-    registry,
+    record_provider_call,
+    track_call,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,39 +136,30 @@ class FallbackChainProvider:
         self.supports_json_mode = getattr(primary, "supports_json_mode", False)
         self.supports_tool_calling = True
 
-    def _endpoint_info(self, index: int) -> dict[str, Any]:
-        """The identity the health registry files this endpoint's outcomes under."""
+    def _note_call(self, index: int, ledger: FailoverLedger, exc: BaseException | None) -> None:
+        """File the outcome of one call to endpoint ``index``."""
         _label, backup, provider = self._entries[index]
         if backup is None:
             config = getattr(provider, "config", None)
-            role = "primary"
-            model = str(getattr(config, "model", "primary"))
-            api_style = str(getattr(config, "api_style", "") or "")
-            base_url = getattr(config, "base_url", None)
-        else:
-            role, model, api_style, base_url = (
-                "backup",
-                backup.model,
-                backup.api_style,
-                backup.base_url,
+            record_provider_call(
+                role="primary",
+                model=str(getattr(config, "model", "primary")),
+                api_style=str(getattr(config, "api_style", "") or ""),
+                base_url=getattr(config, "base_url", None),
+                fallback_model=getattr(config, "fallback_model", None),
+                ledger=ledger,
+                exc=exc,
             )
-        return {
-            "key": endpoint_key(role, api_style, model, base_url),
-            "role": role,
-            "model": model,
-            "api_style": api_style,
-            "base_url": base_url,
-        }
-
-    def _note_call(self, index: int, exc: BaseException | None) -> None:
-        info = self._endpoint_info(index)
-        outcome = ok_outcome() if exc is None else outcome_from_exception(exc)
-        registry.record(
-            "call",
-            info.pop("key"),
-            outcome=outcome,
-            **info,
-        )
+        else:
+            record_provider_call(
+                role="backup",
+                model=backup.model,
+                api_style=backup.api_style,
+                base_url=backup.base_url,
+                fallback_model=None,
+                ledger=ledger,
+                exc=exc,
+            )
 
     # Attributes callers read off a provider (``config`` for the indexer) come
     # from the primary: it is the configured model of record.
@@ -209,6 +199,7 @@ class FallbackChainProvider:
         structured: StructuredOutputError | None = None
         for position, index in enumerate(order):
             label, backup, provider = self._entries[index]
+            ledger = FailoverLedger()
             try:
                 if (
                     backup is not None
@@ -222,19 +213,20 @@ class FallbackChainProvider:
                     raise LLMError(
                         "fallback_key_missing", model=backup.model, api_key_env=backup.api_key_env
                     )
-                result = await call(provider)
-                self._note_call(index, None)
-                return result
+                with track_call() as ledger:
+                    result = await call(provider)
+                    self._note_call(index, ledger, None)
+                    return result
             except Exception as exc:
                 # A content-policy refusal is the answer to this request: a
                 # backup must not answer what the primary's policy denied,
                 # and the endpoint stays usable for the next call.
                 if getattr(exc, "code", None) == "completion_blocked":
                     # Recorded as it happened (a refusal), without failover.
-                    self._note_call(index, exc)
+                    self._note_call(index, ledger, exc)
                     raise
                 last = exc
-                self._note_call(index, exc)
+                self._note_call(index, ledger, exc)
                 # Prose instead of a tool call is about this request, not an
                 # outage: the endpoint stays usable for the next call.
                 if isinstance(exc, StructuredOutputError):
