@@ -1,0 +1,80 @@
+# This fork and upstream
+
+This repository is a fork of [miracodeai/mira](https://github.com/miracodeai/mira).
+The production branch is `rhet-production`, and it is deployed on Coolify.
+This file says how to keep the fork mergeable with upstream.
+
+## How far the fork has moved
+
+| | |
+|---|---|
+| Last upstream commit merged | `3070ce1` (upstream PR #464) |
+| Fork-only commits since then | 49 (as of 2026-12-03) |
+| `src/` files changed | 53 (13 new, 40 modified), about +9,000 / −460 lines |
+
+Run `python scripts/upstream_sync_check.py` for the current numbers.
+
+## Rules for fork changes
+
+1. **Put new behaviour in a new module.** A file upstream does not have cannot conflict with upstream. These modules are fork-only today:
+   - `core/review_retry.py`: automatic retry of transient failures.
+   - `review_jobs.py`, `review_job_runner.py` and `review_job_deferrals.py`: the durable review queue.
+   - `llm/fallback_chain.py`, `llm/anthropic.py`, `llm/endpoint_guard.py`, `llm/health.py` and `llm/health_probe.py`: model fallback and health.
+   - `dashboard/backup_probe.py` and `dashboard/backup_models_list.py`: the backup model.
+   - `providers/gitlab_delivery.py` and `platforms/gitlab/push_review.py`: GitLab delivery.
+2. **Keep the hook in an upstream file small.** A call into a fork module is a short hunk that is easy to merge again. Logic written inline in an upstream function is not.
+3. **Do not reformat or reorder code in upstream files.** Run `ruff format` on the lines you change only, and keep the import order as upstream has it. An unrelated hunk makes conflicts that have nothing to do with the change.
+4. **Add database columns at the end, with `ADD COLUMN IF NOT EXISTS`.** Do not change an upstream column or index. Upstream changes these tables too.
+5. **Name a pure fix that upstream can use.** Send it upstream as its own PR. Once upstream merges it, the next sync removes the fork's copy.
+
+These upstream files have the most fork changes. A change to them needs the most care:
+
+- `core/engine.py`
+- `platforms/handlers.py`
+- `platforms/github/webhook.py`
+- `dashboard/routers/admin.py`
+- `dashboard/models_config.py`
+- `dashboard/db.py`
+- `config.py`
+- `llm/utils.py`
+- `llm/base.py`
+- `providers/gitlab.py`
+- `providers/github.py`
+
+## Taking an upstream release
+
+1. Run the trial merge:
+
+   ```
+   python scripts/upstream_sync_check.py
+   ```
+
+   - It fetches `upstream/main` and merges it into a temporary detached worktree.
+   - It lists the files both sides changed and the files that conflict.
+   - It changes nothing in your checkout and commits nothing.
+   - Exit codes: 0 means up to date or clean, 1 means conflicts, 2 means a setup error.
+   - Add the remote once: `git remote add upstream https://github.com/miracodeai/mira.git`.
+2. Merge on a branch, never directly into `rhet-production`:
+
+   ```
+   git checkout -b sync/upstream-YYYYMMDD origin/rhet-production
+   git merge upstream/main
+   ```
+
+3. Resolve each conflict like this:
+   - Keep upstream's code.
+   - Put the fork's hook back on top of it.
+   - Do not keep the fork's older copy of an upstream function.
+4. Run the full test suite. The known baseline on Windows is 20 failed and 7 errors, all in these seven files, and none of them come from fork code:
+   - `test_local_review`
+   - `test_codex_cli_provider`
+   - `test_default_admin`
+   - `test_index_context`
+   - `test_index_indexer`
+   - `test_org_wide_store`
+   - `test_package_search_groups`
+
+   A new failure anywhere else blocks the merge.
+5. Open a PR against `rhet-production`. Let Mira review it, then merge and deploy as usual.
+
+Take upstream releases often. A small merge every few weeks is cheaper than a large one twice a year.
