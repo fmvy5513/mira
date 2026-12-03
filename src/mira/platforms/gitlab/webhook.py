@@ -35,7 +35,7 @@ from mira.platforms.mentions import (
     strip_mentions,
 )
 from mira.providers import create_provider
-from mira.providers.gitlab import gitlab_visibility, gitlab_visibility_private
+from mira.providers.gitlab import gitlab_visibility
 
 logger = logging.getLogger(__name__)
 
@@ -104,10 +104,10 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
     owner, repo = _split_project_path(project.get("path_with_namespace", ""))
     iid = attrs.get("iid")
     mr_url = attrs.get("url") or f"{project.get('web_url', '')}/-/merge_requests/{iid}"
-    # Only "public" is taken from the payload: it can only hide dependents.
-    # Anything else (private, internal, missing) is unknown, so the review
-    # reads the project's current visibility before naming private ones.
-    is_private = False if gitlab_visibility_private(gitlab_visibility(project)) is False else None
+    # The payload's visibility may be stale, and the review caches what it is
+    # given for other MRs: pass it as unknown, so each attempt reads the
+    # project's current visibility from the API instead.
+    is_private = None
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.
