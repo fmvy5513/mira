@@ -45,7 +45,7 @@ from mira.core.threads import (
     thread_severity,
     thread_title,
 )
-from mira.exceptions import MiraError, ResponseParseError, StructuredOutputError
+from mira.exceptions import LLMError, MiraError, ResponseParseError, StructuredOutputError
 from mira.index.context import SourceFetcher, build_code_context
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -2103,6 +2103,7 @@ class ReviewEngine:
             *,
             hops: int | None = None,
             excerpt: str = "",
+            code: str = "",
         ) -> ChunkFailure:
             failure = ChunkFailure(
                 chunk_index=idx,
@@ -2110,6 +2111,7 @@ class ReviewEngine:
                 reason=reason,
                 hops=hops,
                 excerpt=_response_excerpt(excerpt),
+                code=code,
             )
             audit.append(
                 {
@@ -2346,6 +2348,7 @@ class ReviewEngine:
                             f"review failed ({type(exc).__name__})",
                             hops=hops,
                             excerpt=raw_response or str(exc),
+                            code=exc.code if isinstance(exc, LLMError) else "",
                         )
                     )
 

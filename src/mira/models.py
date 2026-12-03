@@ -197,6 +197,9 @@ class ChunkFailure:
     reason: str = ""
     hops: int | None = None
     excerpt: str = ""
+    # The model error's catalog code (e.g. ``all_models_failed``) when the
+    # chunk failed because the model service did; empty otherwise.
+    code: str = ""
 
 
 @dataclass

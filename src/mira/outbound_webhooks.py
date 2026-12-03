@@ -31,6 +31,10 @@ REVIEW_COMPLETED = "review.completed"
 REVIEW_FAILED = "review.failed"
 REVIEW_HIGH_SEVERITY = "review.high_severity"
 INDEXING_COMPLETED = "indexing.completed"
+# The model service failed repeatedly / came back. Payloads carry no PR or
+# code content: only times, endpoint names, an error class and a PR count.
+LLM_OUTAGE = "llm.outage"
+LLM_RECOVERED = "llm.recovered"
 
 # Surfaced to the Settings UI so it can render an event picker per webhook.
 AVAILABLE_EVENTS: list[dict[str, str]] = [
@@ -53,6 +57,16 @@ AVAILABLE_EVENTS: list[dict[str, str]] = [
         "value": INDEXING_COMPLETED,
         "label": "Indexing completed",
         "description": "When a repository finishes indexing.",
+    },
+    {
+        "value": LLM_OUTAGE,
+        "label": "Model service outage",
+        "description": "When reviews keep failing because the model service is down.",
+    },
+    {
+        "value": LLM_RECOVERED,
+        "label": "Model service recovered",
+        "description": "When the model service answers again after an outage.",
     },
 ]
 _EVENT_VALUES = {e["value"] for e in AVAILABLE_EVENTS}
@@ -176,6 +190,25 @@ def _message(event: str, data: dict[str, Any]) -> tuple[str, str, str]:
         files = data.get("files_indexed", 0)
         title = f"📚 Mira finished indexing {repo}"
         body = f"*{repo}* is indexed — {files} file(s) ready for cross-repo context."
+        return title, body, "2EB67D"
+
+    if event in (LLM_OUTAGE, LLM_RECOVERED):
+        endpoints = ", ".join(str(e) for e in (data.get("endpoints") or [])) or "unknown"
+        pending = data.get("pending_reviews", 0)
+        error_class = data.get("error_class", "unknown")
+        if event == LLM_OUTAGE:
+            title = "🚨 Mira cannot reach its model service"
+            body = (
+                f"Reviews are failing since {data.get('since', 'unknown')} "
+                f"({data.get('failures', 0)} failures in a row, {error_class}). "
+                f"Endpoints: {endpoints}. {pending} review(s) wait for a retry."
+            )
+            return title, body, "E01E5A"
+        title = "✅ Mira's model service is back"
+        body = (
+            f"The model service answers again (outage began {data.get('since', 'unknown')}). "
+            f"{pending} waiting review(s) are being retried."
+        )
         return title, body, "2EB67D"
 
     # Fallback for unknown events — still deliver something useful.
@@ -389,6 +422,15 @@ def sample_data(event: str) -> dict[str, Any]:
     """A representative payload used by the Settings 'Send test' button."""
     if event == INDEXING_COMPLETED:
         return {"repo": "octocat/hello-world", "files_indexed": 128}
+    if event in (LLM_OUTAGE, LLM_RECOVERED):
+        return {
+            "since": "2026-01-01T00:00:00Z",
+            "occurred_at": "2026-01-01T00:30:00Z",
+            "failures": 2,
+            "endpoints": ["primary-model", "backup-model"],
+            "error_class": "all_models_failed",
+            "pending_reviews": 3,
+        }
     if event == REVIEW_FAILED:
         return {
             "repo": "octocat/hello-world",

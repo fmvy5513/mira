@@ -686,6 +686,7 @@ async def handle_pull_request(
                 # Bind every attempt to the head this event was about.
                 expected_head_sha=head_sha,
                 full_diff=full_diff,
+                installation_id=installation_id,
             )
 
         async def _still_current() -> bool:

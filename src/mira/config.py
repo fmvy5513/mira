@@ -540,6 +540,23 @@ class JobsConfig(BaseModel):
     sweep_max_failures: int = Field(default=3, ge=1)
 
 
+class OutageConfig(BaseModel):
+    """What to do when the model service is down for every configured endpoint.
+
+    A review abandoned because every model failed is parked and re-run once a
+    tiny probe request succeeds again; administrators are told through the
+    outbound webhooks (``llm.outage`` / ``llm.recovered``).
+    """
+
+    enabled: bool = True
+    # How often the recovery worker probes the model service while reviews wait.
+    probe_interval_minutes: float = Field(default=15.0, ge=1)
+    # A parked review older than this is dropped and the PR is told so.
+    max_wait_hours: float = Field(default=24.0, gt=0)
+    # Notify administrators after this many consecutive failures.
+    alert_after_failures: int = Field(default=2, ge=1)
+
+
 class ProviderConfig(BaseModel):
     type: str = "github"
 
@@ -560,6 +577,7 @@ class MiraConfig(BaseModel):
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     jobs: JobsConfig = Field(default_factory=JobsConfig)
+    outage: OutageConfig = Field(default_factory=OutageConfig)
 
 
 def find_config_file(start_dir: Path | None = None) -> Path | None:

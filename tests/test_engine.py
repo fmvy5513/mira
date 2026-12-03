@@ -1240,6 +1240,28 @@ class TestCheckRunLifecycle:
             assert call.args[2] == "deadbeef"
 
     @pytest.mark.asyncio
+    async def test_chunk_failure_carries_the_model_outage_code(
+        self, mock_llm: LLMProvider, mock_provider: AsyncMock
+    ):
+        """A chunk that failed because every model endpoint did says so, so the
+        outage recovery can tell it from a bad answer."""
+        from mira.exceptions import LLMError
+
+        pr_info = await mock_provider.get_pr_info("https://github.com/test/repo/pull/1")
+        mock_provider.get_pr_info.return_value = replace(pr_info, head_sha="deadbeef")
+        mock_provider.get_all_bot_threads = AsyncMock(return_value=[])
+        mock_provider.start_check_run = AsyncMock(return_value=42)
+        mock_llm.review = AsyncMock(
+            side_effect=LLMError("all_models_failed", primary_model="m", count=1, error="x")
+        )
+
+        engine = self._plain_engine(mock_llm, mock_provider)
+        result = await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        assert result.failed_chunks
+        assert {f.code for f in result.failed_chunks} == {"all_models_failed"}
+
+    @pytest.mark.asyncio
     async def test_review_pr_check_run_fails_when_every_chunk_fails(
         self, mock_llm: LLMProvider, mock_provider: AsyncMock
     ):

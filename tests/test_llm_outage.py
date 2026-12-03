@@ -1,0 +1,670 @@
+"""Model-service outages: parked reviews, the recovery worker, and the alerts."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from mira import llm_outage as lo
+from mira.config import MiraConfig, OutageConfig
+from mira.dashboard.db import AppDatabase
+from mira.exceptions import LLMError
+from mira.models import ChunkFailure, PRInfo, ReviewComment, ReviewResult, Severity
+from mira.outbound_webhooks import (
+    AVAILABLE_EVENTS,
+    LLM_OUTAGE,
+    LLM_RECOVERED,
+    render,
+    sample_data,
+)
+
+CFG = OutageConfig(alert_after_failures=2, max_wait_hours=24)
+
+
+@pytest.fixture
+def db(tmp_path):
+    database = AppDatabase(url=f"sqlite:///{tmp_path}/app.db", admin_password="admin")
+    yield database
+    database.close()
+
+
+def _defer(db, number=1, sha="a" * 40, platform="github", now=None, **kw):
+    return lo.defer_review(
+        db,
+        platform=platform,
+        owner="o",
+        repo="r",
+        pr_number=number,
+        head_sha=sha,
+        installation_id=7,
+        pr_title="Add widget",
+        pr_url=f"https://example.test/o/r/pull/{number}",
+        error_class="all_models_failed",
+        now=now,
+        **kw,
+    )
+
+
+def _all_failed():
+    return LLMError("all_models_failed", primary_model="m", count=1, error="x")
+
+
+def _failure(code="all_models_failed", idx=0):
+    return ChunkFailure(chunk_index=idx, paths=[f"f{idx}.py"], reason="review failed", code=code)
+
+
+# ── classification ──────────────────────────────────────────────────────
+
+
+class TestClassification:
+    def test_exception(self):
+        exc = _all_failed()
+        assert lo.exception_outage_class(exc) == "all_models_failed"
+        assert lo.exception_outage_class(LLMError("completion_blocked", protocol="chat")) == ""
+        assert lo.exception_outage_class(RuntimeError("boom")) == ""
+
+    def test_result_all_chunks_failed_on_the_model(self):
+        r = ReviewResult(failed_chunks=[_failure(idx=0), _failure(idx=1)], total_chunks=2)
+        assert lo.result_outage_class(r) == "all_models_failed"
+        assert not lo.result_proves_model_up(r)
+
+    def test_partial_failure_is_not_an_outage(self):
+        r = ReviewResult(failed_chunks=[_failure()], total_chunks=2)
+        assert lo.result_outage_class(r) == ""
+        assert lo.result_proves_model_up(r)
+
+    def test_other_failure_reasons_are_not_an_outage(self):
+        r = ReviewResult(failed_chunks=[_failure(code="")], total_chunks=1)
+        assert lo.result_outage_class(r) == ""
+
+    def test_result_with_comments_is_not_an_outage(self):
+        comment = ReviewComment(
+            path="a.py",
+            line=1,
+            end_line=None,
+            severity=Severity.WARNING,
+            category="bug",
+            title="t",
+            body="b",
+            confidence=0.9,
+        )
+        r = ReviewResult(comments=[comment], failed_chunks=[_failure()], total_chunks=1)
+        assert lo.result_outage_class(r) == ""
+
+    def test_empty_result_proves_nothing(self):
+        assert not lo.result_proves_model_up(ReviewResult())
+
+
+# ── storage ─────────────────────────────────────────────────────────────
+
+
+class TestDeferrals:
+    def test_round_trip(self, db):
+        assert _defer(db, now=1000.0)
+        (d,) = lo.list_deferrals(db)
+        assert (d.platform, d.owner, d.repo, d.pr_number) == ("github", "o", "r", 1)
+        assert d.head_sha == "a" * 40 and d.installation_id == 7
+        assert d.pr_title == "Add widget" and d.error_class == "all_models_failed"
+        assert d.created_at == 1000.0 and d.expires_at == 1000.0 + 86400
+        assert lo.count_deferrals(db) == 1
+
+    def test_one_row_per_pr(self, db):
+        _defer(db, number=1)
+        _defer(db, number=1)
+        _defer(db, number=2)
+        assert [d.pr_number for d in lo.list_deferrals(db)] == [1, 2]
+
+    def test_platform_scopes_the_key(self, db):
+        _defer(db, number=1, platform="github")
+        _defer(db, number=1, platform="gitlab")
+        assert lo.count_deferrals(db) == 2
+
+    def test_same_head_keeps_the_deadline(self, db):
+        _defer(db, now=1000.0)
+        _defer(db, now=5000.0)
+        (d,) = lo.list_deferrals(db)
+        assert d.created_at == 1000.0 and d.expires_at == 1000.0 + 86400
+        assert d.epoch == 1
+
+    def test_new_head_starts_a_new_deadline(self, db):
+        _defer(db, now=1000.0)
+        _defer(db, sha="b" * 40, now=5000.0)
+        (d,) = lo.list_deferrals(db)
+        assert d.head_sha == "b" * 40
+        assert d.created_at == 5000.0 and d.expires_at == 5000.0 + 86400
+
+    def test_unsupported_platform_or_missing_head_is_refused(self, db):
+        assert not _defer(db, platform="bitbucket")
+        assert not _defer(db, sha="")
+        assert lo.count_deferrals(db) == 0
+
+    def test_remove_respects_epoch(self, db):
+        _defer(db)
+        (d,) = lo.list_deferrals(db)
+        _defer(db)  # parked again: epoch moves on
+        lo.remove_deferral(db, d.id, d.epoch)
+        assert lo.count_deferrals(db) == 1
+        (d2,) = lo.list_deferrals(db)
+        lo.remove_deferral(db, d2.id, d2.epoch)
+        assert lo.count_deferrals(db) == 0
+
+    def test_clear_for_pr(self, db):
+        _defer(db, number=1)
+        _defer(db, number=2)
+        lo.clear_for_pr(db, "github", "o", "r", 1)
+        assert [d.pr_number for d in lo.list_deferrals(db)] == [2]
+
+    def test_postgres_ddl_is_portable(self):
+        assert "SERIAL PRIMARY KEY" in lo._PG_DDL
+        assert "AUTOINCREMENT" not in lo._PG_DDL
+
+
+# ── alert state ─────────────────────────────────────────────────────────
+
+
+class TestAlertState:
+    def test_alert_fires_once_at_the_threshold(self, db):
+        kw = {"error_class": "all_models_failed", "endpoints": ["m1", "m2"], "threshold": 2}
+        assert lo.note_failure(db, now=1000.0, **kw) is None
+        payload = lo.note_failure(db, now=1900.0, **kw)
+        assert payload is not None
+        assert payload["failures"] == 2 and payload["endpoints"] == ["m1", "m2"]
+        assert payload["since"] == "1970-01-01T00:16:40Z"
+        assert payload["error_class"] == "all_models_failed"
+        # The same outage never alerts again.
+        assert lo.note_failure(db, now=2800.0, **kw) is None
+        assert lo.note_failure(db, now=3700.0, **kw) is None
+
+    def test_recovery_notified_once_after_an_alert(self, db):
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 2}
+        lo.note_failure(db, **kw)
+        lo.note_failure(db, **kw)
+        _defer(db)
+        payload = lo.note_success(db)
+        assert payload is not None and payload["pending_reviews"] == 1
+        assert lo.note_success(db) is None
+
+    def test_success_below_the_threshold_is_silent_and_resets_the_streak(self, db):
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 2}
+        assert lo.note_failure(db, **kw) is None
+        assert lo.note_success(db) is None
+        # The streak starts over: one more failure is the first again.
+        assert lo.note_failure(db, **kw) is None
+
+    def test_new_outage_alerts_again(self, db):
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 2}
+        lo.note_failure(db, **kw)
+        assert lo.note_failure(db, **kw) is not None
+        lo.note_success(db)
+        lo.note_failure(db, **kw)
+        assert lo.note_failure(db, **kw) is not None
+
+    def test_payload_has_no_pr_content(self, db):
+        _defer(db)
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 1}
+        payload = lo.note_failure(db, **kw)
+        assert set(payload) == {
+            "since",
+            "occurred_at",
+            "failures",
+            "endpoints",
+            "error_class",
+            "pending_reviews",
+        }
+
+
+# ── webhook events ──────────────────────────────────────────────────────
+
+
+class TestWebhookEvents:
+    def test_events_are_offered(self):
+        values = {e["value"] for e in AVAILABLE_EVENTS}
+        assert {LLM_OUTAGE, LLM_RECOVERED} <= values
+
+    @pytest.mark.parametrize("event", [LLM_OUTAGE, LLM_RECOVERED])
+    @pytest.mark.parametrize("fmt", ["slack", "teams", "generic"])
+    def test_render(self, event, fmt):
+        body = render(event, sample_data(event), fmt)
+        assert body
+        assert "primary-model" in str(body) or event == LLM_RECOVERED
+
+    def test_generic_payload_is_the_data_as_given(self):
+        data = {"since": "x", "endpoints": ["m"], "pending_reviews": 2}
+        assert render(LLM_OUTAGE, data, "generic")["data"] == data
+
+
+# ── review-path hooks ───────────────────────────────────────────────────
+
+
+class TestHooks:
+    async def test_outage_parks_counts_and_alerts_once(self, db):
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(return_value=MagicMock(head_sha="c" * 40))
+        sent: list[tuple[str, dict]] = []
+
+        async def fake_dispatch(event, payload):
+            sent.append((event, payload))
+
+        kw = {
+            "platform": "github",
+            "owner": "o",
+            "repo": "r",
+            "pr_url": "https://example.test/o/r/pull/1",
+            "installation_id": 7,
+            "error_class": "all_models_failed",
+            "cfg": CFG,
+            "db": db,
+        }
+        with patch.object(lo, "_dispatch", fake_dispatch):
+            await lo.on_review_outage(provider, number=1, **kw)
+            assert sent == []  # one failure is not an alert
+            await lo.on_review_outage(provider, number=2, head_sha="d" * 40, **kw)
+            await lo.on_review_outage(provider, number=3, head_sha="e" * 40, **kw)
+        assert [e for e, _ in sent] == [LLM_OUTAGE]
+        assert sent[0][1]["pending_reviews"] == 2
+        heads = {d.pr_number: d.head_sha for d in lo.list_deferrals(db)}
+        assert heads == {1: "c" * 40, 2: "d" * 40, 3: "e" * 40}
+
+    async def test_disabled_does_nothing(self, db):
+        await lo.on_review_outage(
+            MagicMock(),
+            platform="github",
+            owner="o",
+            repo="r",
+            number=1,
+            pr_url="u",
+            head_sha="a" * 40,
+            error_class="all_models_failed",
+            cfg=OutageConfig(enabled=False),
+            db=db,
+        )
+        assert lo.count_deferrals(db) == 0
+        assert lo.load_state(db) == {}
+
+    async def test_unreadable_head_parks_nothing_but_never_raises(self, db):
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(side_effect=RuntimeError("down"))
+        await lo.on_review_outage(
+            provider,
+            platform="github",
+            owner="o",
+            repo="r",
+            number=1,
+            pr_url="u",
+            error_class="all_models_failed",
+            cfg=CFG,
+            db=db,
+        )
+        assert lo.count_deferrals(db) == 0
+
+    async def test_successful_review_clears_the_pr_and_ends_the_outage(self, db):
+        _defer(db, number=1)
+        _defer(db, number=2)
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 1}
+        lo.note_failure(db, **kw)
+        sent: list[str] = []
+
+        async def fake_dispatch(event, payload):
+            sent.append(event)
+
+        with patch.object(lo, "_dispatch", fake_dispatch):
+            await lo.on_review_ok("github", "o", "r", 1, db=db)
+            await lo.on_review_ok("github", "o", "r", 2, db=db)
+        assert sent == [LLM_RECOVERED]
+        assert lo.count_deferrals(db) == 0
+
+
+# ── the worker ──────────────────────────────────────────────────────────
+
+
+def _hooks(redispatch=None, expire=None):
+    return {
+        "github": lo.PlatformHooks(
+            redispatch=redispatch or AsyncMock(return_value=True),
+            expire=expire or AsyncMock(),
+        )
+    }
+
+
+def _probe(*results):
+    outcomes = iter(results)
+    calls = []
+
+    async def probe():
+        calls.append(1)
+        return next(outcomes)
+
+    probe.calls = calls  # type: ignore[attr-defined]
+    return probe
+
+
+class TestWorker:
+    async def test_nothing_waiting_means_no_probe(self, db):
+        probe = _probe((True, ""))
+        stats = await lo.tick(db, _hooks(), cfg=CFG, probe=probe)
+        assert probe.calls == [] and stats["retried"] == 0
+
+    async def test_probe_failure_counts_and_alerts_at_the_second_failure(self, db):
+        _defer(db)
+        sent: list[tuple[str, dict]] = []
+
+        async def fake_dispatch(event, payload):
+            sent.append((event, payload))
+
+        hooks = _hooks()
+        probe = _probe((False, "all_models_failed"), (False, "all_models_failed"))
+        with patch.object(lo, "_dispatch", fake_dispatch):
+            # One failure was recorded when the review was abandoned.
+            lo.note_failure(
+                db,
+                error_class="all_models_failed",
+                endpoints=["m"],
+                threshold=CFG.alert_after_failures,
+            )
+            await lo.tick(db, hooks, cfg=CFG, probe=probe)
+            await lo.tick(db, hooks, cfg=CFG, probe=probe)
+        assert [e for e, _ in sent] == [LLM_OUTAGE]
+        hooks["github"].redispatch.assert_not_awaited()
+        assert lo.count_deferrals(db) == 1
+
+    async def test_recovery_retries_each_review_exactly_once(self, db):
+        _defer(db, number=1)
+        _defer(db, number=2)
+        lo.note_failure(db, error_class="all_models_failed", endpoints=["m"], threshold=1)
+        sent: list[str] = []
+
+        async def fake_dispatch(event, payload):
+            sent.append(event)
+
+        hooks = _hooks()
+        probe = _probe((True, ""), (True, ""))
+        with patch.object(lo, "_dispatch", fake_dispatch):
+            first = await lo.tick(db, hooks, cfg=CFG, probe=probe)
+            second = await lo.tick(db, hooks, cfg=CFG, probe=probe)
+        assert first["retried"] == 2
+        assert hooks["github"].redispatch.await_count == 2
+        assert sent == [LLM_RECOVERED]
+        assert lo.count_deferrals(db) == 0
+        assert second["retried"] == 0
+        assert len(probe.calls) == 1  # nothing waits and no outage is open: no probe
+
+    async def test_changed_head_or_closed_pr_is_dropped(self, db):
+        _defer(db)
+        redispatch = AsyncMock(return_value=False)  # the hook found a new head
+        stats = await lo.tick(db, _hooks(redispatch=redispatch), cfg=CFG, probe=_probe((True, "")))
+        assert stats["dropped"] == 1 and stats["retried"] == 0
+        assert lo.count_deferrals(db) == 0
+
+    async def test_expired_review_is_dropped_and_the_pr_told(self, db):
+        _defer(db, number=1, now=time.time() - 3 * 86400)
+        _defer(db, number=2)
+        expire = AsyncMock()
+        redispatch = AsyncMock(return_value=True)
+        stats = await lo.tick(
+            db,
+            _hooks(redispatch=redispatch, expire=expire),
+            cfg=CFG,
+            probe=_probe((False, "all_models_failed")),
+        )
+        assert stats["expired"] == 1
+        expire.assert_awaited_once()
+        assert expire.await_args.args[0].pr_number == 1
+        assert [d.pr_number for d in lo.list_deferrals(db)] == [2]
+        redispatch.assert_not_awaited()
+
+    async def test_a_review_that_fails_again_stays_parked_and_stops_the_pass(self, db):
+        _defer(db, number=1)
+        _defer(db, number=2)
+
+        async def redispatch(entry):
+            # What run_pr_review does when the model is down again.
+            _defer(db, number=entry.pr_number, sha=entry.head_sha)
+            return True
+
+        hook = AsyncMock(side_effect=redispatch)
+        stats = await lo.tick(db, _hooks(redispatch=hook), cfg=CFG, probe=_probe((True, "")))
+        assert hook.await_count == 1  # the second review was not started
+        assert sorted(d.pr_number for d in lo.list_deferrals(db)) == [1, 2]
+        assert stats["waiting"] >= 1
+
+    async def test_redispatch_error_does_not_stop_the_other_reviews(self, db):
+        _defer(db, number=1)
+        _defer(db, number=2)
+        hook = AsyncMock(side_effect=[RuntimeError("x"), True])
+        stats = await lo.tick(db, _hooks(redispatch=hook), cfg=CFG, probe=_probe((True, "")))
+        assert hook.await_count == 2
+        assert stats["retried"] == 1 and stats["dropped"] == 1
+        assert lo.count_deferrals(db) == 0
+
+    async def test_recovery_alert_without_waiting_reviews(self, db):
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 1}
+        lo.note_failure(db, **kw)
+        sent: list[str] = []
+
+        async def fake_dispatch(event, payload):
+            sent.append(event)
+
+        with patch.object(lo, "_dispatch", fake_dispatch):
+            await lo.tick(db, _hooks(), cfg=CFG, probe=_probe((True, "")))
+        assert sent == [LLM_RECOVERED]
+
+    async def test_unknown_platform_is_dropped(self, db):
+        _defer(db, platform="gitlab")
+        stats = await lo.tick(db, _hooks(), cfg=CFG, probe=_probe((True, "")))
+        assert stats["dropped"] == 1 and lo.count_deferrals(db) == 0
+
+
+# ── platform hooks ──────────────────────────────────────────────────────
+
+
+class TestPlatformHooks:
+    def _entry(self, platform="github"):
+        return lo.Deferral(
+            id=1,
+            platform=platform,
+            owner="o",
+            repo="r",
+            pr_number=5,
+            head_sha="a" * 40,
+            installation_id=7,
+            pr_title="t",
+            pr_url="https://example.test/o/r/pull/5",
+            error_class="all_models_failed",
+            epoch=0,
+            created_at=0.0,
+            expires_at=1.0,
+        )
+
+    def _app_auth(self):
+        auth = MagicMock()
+        auth.get_installation_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        return auth
+
+    def test_hooks_only_for_configured_platforms(self):
+        assert set(lo.build_hooks(app_auth=self._app_auth(), bot_name="mira")) == {"github"}
+        assert set(lo.build_hooks(gitlab_auth=MagicMock(), bot_name="mira")) == {"gitlab"}
+        assert lo.build_hooks(bot_name="mira") == {}
+
+    async def test_github_drops_when_head_moved(self):
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(return_value=MagicMock(head_sha="b" * 40))
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(app_auth=self._app_auth(), bot_name="mira")
+            assert await hooks["github"].redispatch(self._entry()) is False
+
+    async def test_github_drops_closed_pr(self):
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(return_value=None)
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(app_auth=self._app_auth(), bot_name="mira")
+            assert await hooks["github"].redispatch(self._entry()) is False
+
+    async def test_gitlab_drops_when_head_moved_and_reviews_when_unchanged(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        provider = MagicMock()
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="u",
+            number=5,
+            owner="o",
+            repo="r",
+            head_sha="b" * 40,
+            pr_state="open",
+        )
+        provider.get_pr_info = AsyncMock(return_value=info)
+        review = AsyncMock(return_value=None)
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch("mira.platforms.handlers.run_pr_review", review),
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            entry = self._entry("gitlab")
+            assert await hooks["gitlab"].redispatch(entry) is False
+            review.assert_not_awaited()
+            info.head_sha = entry.head_sha
+            assert await hooks["gitlab"].redispatch(entry) is True
+        review.assert_awaited_once()
+        assert review.await_args.kwargs["expected_head_sha"] == entry.head_sha
+        assert review.await_args.kwargs["platform"] == "gitlab"
+
+    async def test_expiry_notice_names_the_command_and_no_pr_content(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        provider = MagicMock()
+        info = PRInfo(
+            title="secret title",
+            description="secret body",
+            base_branch="main",
+            head_branch="f",
+            url="u",
+            number=5,
+            owner="o",
+            repo="r",
+            pr_state="open",
+        )
+        provider.get_pr_info = AsyncMock(return_value=info)
+        provider.post_comment = AsyncMock()
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            await hooks["gitlab"].expire(self._entry("gitlab"))
+        body = provider.post_comment.await_args.args[1]
+        assert "@mira review" in body and "24 hours" in body
+        assert "secret" not in body
+
+    async def test_expiry_notice_skipped_for_a_closed_pr(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(return_value=MagicMock(pr_state="merged"))
+        provider.post_comment = AsyncMock()
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            await hooks["gitlab"].expire(self._entry("gitlab"))
+        provider.post_comment.assert_not_awaited()
+
+
+# ── wiring into run_pr_review ───────────────────────────────────────────
+
+
+@patch("mira.platforms.handlers.ReviewEngine")
+@patch("mira.platforms.handlers.create_llm")
+@patch("mira.platforms.handlers.load_config")
+class TestRunPrReviewWiring:
+    async def _run(self, mock_config, engine_cls, **kw):
+        from mira.platforms.handlers import run_pr_review
+
+        mock_config.return_value = MagicMock()
+        engine_cls.return_value = engine = AsyncMock()
+        return engine, run_pr_review(
+            MagicMock(),
+            "o",
+            "r",
+            1,
+            "https://example.test/o/r/pull/1",
+            False,
+            "mira",
+            expected_head_sha="a" * 40,
+            installation_id=7,
+            **kw,
+        )
+
+    async def test_all_models_failed_exception_is_reported(self, mock_config, _llm, engine_cls):
+        engine, call = await self._run(mock_config, engine_cls)
+        engine.review_pr = AsyncMock(side_effect=_all_failed())
+        with (
+            patch.object(lo, "on_review_outage", new=AsyncMock()) as outage,
+            pytest.raises(LLMError),
+        ):
+            await call
+        outage.assert_awaited_once()
+        kw = outage.await_args.kwargs
+        assert kw["error_class"] == "all_models_failed" and kw["head_sha"] == "a" * 40
+        assert kw["installation_id"] == 7 and kw["platform"] == "github"
+
+    async def test_failed_result_is_reported(self, mock_config, _llm, engine_cls):
+        engine, call = await self._run(mock_config, engine_cls)
+        engine.review_pr = AsyncMock(
+            return_value=ReviewResult(failed_chunks=[_failure()], total_chunks=1)
+        )
+        with patch.object(lo, "on_review_outage", new=AsyncMock()) as outage:
+            await call
+        outage.assert_awaited_once()
+
+    async def test_a_pending_retry_is_not_reported(self, mock_config, _llm, engine_cls):
+        from mira.core.review_retry import RetryAttempt
+
+        engine, call = await self._run(
+            mock_config, engine_cls, retry=RetryAttempt(number=1, max_attempts=3, next_delay=60.0)
+        )
+        engine.review_pr = AsyncMock(side_effect=_all_failed())
+        with (
+            patch.object(lo, "on_review_outage", new=AsyncMock()) as outage,
+            pytest.raises(LLMError),
+        ):
+            await call
+        outage.assert_not_awaited()
+
+    async def test_a_review_the_model_answered_ends_the_outage(self, mock_config, _llm, engine_cls):
+        engine, call = await self._run(mock_config, engine_cls)
+        engine.review_pr = AsyncMock(
+            return_value=ReviewResult(summary="ok", total_chunks=2, failed_chunks=[_failure()])
+        )
+        with (
+            patch.object(lo, "on_review_outage", new=AsyncMock()) as outage,
+            patch.object(lo, "on_review_ok", new=AsyncMock()) as ok,
+        ):
+            await call
+        outage.assert_not_awaited()
+        ok.assert_awaited_once_with("github", "o", "r", 1)
+
+
+def test_config_defaults():
+    cfg = MiraConfig().outage
+    assert cfg.enabled and cfg.probe_interval_minutes == 15
+    assert cfg.max_wait_hours == 24 and cfg.alert_after_failures == 2
+
+
+def test_probe_reports_error_class_only():
+    llm = MagicMock()
+    llm.complete = AsyncMock(side_effect=_all_failed())
+    with (
+        patch("mira.llm.create_llm", return_value=llm),
+        patch("mira.dashboard.models_config.llm_config_for"),
+    ):
+        import asyncio
+
+        ok, code = asyncio.run(lo.probe_model_service())
+    assert (ok, code) == (False, "all_models_failed")
+
+
+def _unused(_: Any) -> None:  # pragma: no cover - keeps the typing import used
+    pass

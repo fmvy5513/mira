@@ -12,6 +12,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
+from mira import llm_outage
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_retry import RetryAttempt, result_needs_retry, safe_failure_reason
@@ -111,6 +112,7 @@ async def run_pr_review(
     retry: RetryAttempt | None = None,
     expected_head_sha: str = "",
     full_diff: bool = False,
+    installation_id: int = 0,
 ) -> ReviewResult | None:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -184,6 +186,21 @@ async def run_pr_review(
             review_tracker.complete(repo_full, number)
     except Exception as exc:
         review_tracker.fail(repo_full, number, str(exc))
+        # Every model endpoint failed and no retry is left: park the review.
+        outage = llm_outage.exception_outage_class(exc)
+        if outage and not (retry is not None and retry.will_retry):
+            await llm_outage.on_review_outage(
+                provider,
+                platform=platform,
+                owner=owner,
+                repo=repo,
+                number=number,
+                pr_url=pr_url,
+                pr_title=pr_title,
+                head_sha=expected_head_sha,
+                installation_id=installation_id,
+                error_class=outage,
+            )
         raise
 
     # The walkthrough comment already carries the "more accurate after indexing"
@@ -191,6 +208,26 @@ async def run_pr_review(
     # would repeat on every push.
 
     logger.info("Review complete for %s", pr_url)
+
+    # Model-service health: a review in which every chunk failed on the model
+    # is parked for a later retry (unless an attempt is still to come); one the
+    # model answered ends any outage.
+    result_outage = llm_outage.result_outage_class(result)
+    if result_outage and not will_retry:
+        await llm_outage.on_review_outage(
+            provider,
+            platform=platform,
+            owner=owner,
+            repo=repo,
+            number=number,
+            pr_url=pr_url,
+            pr_title=pr_title,
+            head_sha=expected_head_sha,
+            installation_id=installation_id,
+            error_class=result_outage,
+        )
+    elif llm_outage.result_proves_model_up(result):
+        await llm_outage.on_review_ok(platform, owner, repo, number)
 
     # Outbound events describe the FINAL outcome: a partial attempt that will
     # be retried, or one superseded by a newer push, reports nothing here.
