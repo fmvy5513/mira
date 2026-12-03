@@ -57,6 +57,10 @@ def fetch(remote: str, branch: str, name: str) -> str:
             "-q",
             "--no-tags",
             "--no-write-fetch-head",
+            # Never prune: a remote's fetch.prune / pruneTags must not delete
+            # local refs or tags during a trial.
+            "--no-prune",
+            "--no-prune-tags",
             "--refmap=",
             remote,
             f"+refs/heads/{branch}:{ref}",
