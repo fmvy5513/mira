@@ -123,12 +123,36 @@ def is_terminal_error(exc: BaseException) -> bool:
     (a diff not verified or collected yet), which can change; the deferral's
     own expiry bounds how long it is kept."""
     if isinstance(exc, ProviderError):
-        match = _STATUS_RE.search(str(exc))
-        if not match:
+        status = _http_status(exc)
+        if status is None:
             return False
-        status = int(match.group(1))
         return 400 <= status < 500 and status not in _TRANSIENT_HTTP
     return isinstance(exc, MiraError) and not is_transient_error(exc)
+
+
+def _http_status(exc: BaseException) -> int | None:
+    """The HTTP status behind a provider error, if one is known.
+
+    Read from the message (``... -> 403``) or from the wrapped exception: a
+    PyGithub ``GithubException`` carries ``status``, an ``httpx`` error its
+    ``response``.
+    """
+    match = _STATUS_RE.search(str(exc))
+    if match:
+        return int(match.group(1))
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        status = getattr(cause, "status", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+        response = getattr(cause, "response", None)
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+        cause = cause.__cause__ or cause.__context__
+    return None
 
 
 def is_transient_error(exc: BaseException) -> bool:

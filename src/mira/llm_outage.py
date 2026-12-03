@@ -1015,6 +1015,21 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
         return create_provider("gitlab", await auth.get_token())
 
     async def redispatch(entry: Deferral) -> bool:
+        from mira.core.review_retry import is_terminal_error
+
+        try:
+            return await _redispatch(entry)
+        except Exception as exc:  # noqa: BLE001
+            if is_terminal_error(exc):
+                # A retry would fail the same way (a refusal, a bad credential,
+                # also in the preflight reads): the row goes.
+                logger.warning(
+                    "Deferred review ended with a permanent error: %s", type(exc).__name__
+                )
+                return True
+            raise
+
+    async def _redispatch(entry: Deferral) -> bool:
         from mira.platforms.handlers import PAUSE_LABEL, run_pr_review
 
         provider = await _provider()
@@ -1045,31 +1060,19 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             repo_policy_json_strict(entry.owner, entry.repo, "gitlab"),
         ):
             return False
-        from mira.core.review_retry import is_terminal_error
-
-        try:
-            result = await run_pr_review(
-                provider,
-                entry.owner,
-                entry.repo,
-                entry.pr_number,
-                entry.pr_url,
-                None,
-                bot_name,
-                platform="gitlab",
-                pr_title=entry.pr_title,
-                expected_head_sha=entry.head_sha,
-                full_diff=entry.full_diff,
-            )
-        except Exception as exc:  # noqa: BLE001
-            if is_terminal_error(exc):
-                # A retry would fail the same way (refusal, bad credential):
-                # the review ran once, the row goes.
-                logger.warning(
-                    "Deferred review ended with a permanent error: %s", type(exc).__name__
-                )
-                return True
-            raise
+        result = await run_pr_review(
+            provider,
+            entry.owner,
+            entry.repo,
+            entry.pr_number,
+            entry.pr_url,
+            None,
+            bot_name,
+            platform="gitlab",
+            pr_title=entry.pr_title,
+            expected_head_sha=entry.head_sha,
+            full_diff=entry.full_diff,
+        )
         if result is None:
             # Another review holds the PR's slot: not started, try again later.
             raise RuntimeError("review slot busy")

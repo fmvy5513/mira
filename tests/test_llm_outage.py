@@ -505,6 +505,25 @@ class TestPlatformHooks:
             hooks = lo.build_hooks(app_auth=self._app_auth(), bot_name="mira")
             assert await hooks["github"].redispatch(self._entry()) is False
 
+    async def test_gitlab_preflight_refusal_ends_the_deferral(self):
+        # A 403 on the preflight read would fail the same way again: the row
+        # goes instead of waiting to expire as a "model outage".
+        from mira.exceptions import ProviderError
+
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(side_effect=ProviderError("GitLab GET /mr → 403: denied"))
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            assert await hooks["gitlab"].redispatch(self._entry("gitlab")) is True
+        provider.get_pr_info = AsyncMock(side_effect=ProviderError("GitLab GET /mr → 502: x"))
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            with pytest.raises(ProviderError):
+                await hooks["gitlab"].redispatch(self._entry("gitlab"))
+
     async def test_gitlab_drops_when_head_moved_and_reviews_when_unchanged(self):
         auth = MagicMock()
         auth.get_token = AsyncMock(return_value="tok")
@@ -1560,6 +1579,16 @@ class TestRound6:
         assert is_terminal_error(ProviderError("GitLab GET /x -> 403"))
         assert not is_terminal_error(ProviderError("GitLab GET /x -> 429"))
         assert not is_terminal_error(ProviderError("GitLab GET /x -> 502"))
+        # A refusal wrapped by the GitHub provider: the status is on the cause.
+        from github import GithubException
+
+        try:
+            try:
+                raise GithubException(403, {"message": "denied"}, None)
+            except GithubException as inner:
+                raise ProviderError("Failed to fetch PR info: denied") from inner
+        except ProviderError as wrapped:
+            assert is_terminal_error(wrapped)
 
     async def test_a_database_error_during_setup_is_failed_not_terminal(self):
         import sqlite3
