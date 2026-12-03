@@ -71,12 +71,25 @@ These upstream files have the most fork changes. A change to them needs the most
    - Do not keep the fork's older copy of an upstream function.
 4. Compare the full test suite test by test, not by count or by file:
 
-   ```
-   pytest -q -p no:cacheprovider -rfE | grep -E "^(FAILED|ERROR) " | cut -d" " -f2 | sort > after.txt
+   ```bash
+   set -euo pipefail          # any failed step stops the gate
+   BASE=<base sha from the check>
+   SYNC=$(git rev-parse HEAD)  # the sync branch, after resolving conflicts
+   failing() {                 # $1 commit, $2 output file
+     git checkout -q --detach "$1"
+     test "$(git rev-parse HEAD)" = "$1"
+     rc=0; pytest -q -p no:cacheprovider -rfE > run.log || rc=$?
+     [ "$rc" -le 1 ] && tail -1 run.log | grep -q " passed"
+     { grep -E "^(FAILED|ERROR) " run.log || true; } | cut -d" " -f2 | sort > "$2"
+   }
+   failing "$BASE" before.txt
+   failing "$SYNC" after.txt
+   git checkout -q -
+   comm -13 before.txt after.txt
    ```
 
-   - Run it once on the base SHA the check printed (`git checkout --detach <base sha>`, giving `before.txt`) and once on the sync branch (`after.txt`). Do not use `origin/rhet-production` for the baseline: it may have moved since the sync branch was built.
-   - First check that both runs really ran: each must end with a pytest summary line that counts passed tests, and pytest's exit code must be 0 or 1. Exit code 2 to 5 means the run was interrupted, could not collect or found no tests. In that case the comparison means nothing and the merge is blocked.
+   - The baseline is the base SHA the check printed, not `origin/rhet-production`, which may have moved since the sync branch was built.
+   - Each run must check out the exact commit and must really run: pytest's exit code must be 0 or 1 and the last line must count passed tests. Exit code 2 to 5 means the run was interrupted, could not collect or found no tests. `set -e` then stops the gate, and the merge is blocked.
    - `comm -13 before.txt after.txt` lists the tests that fail only after the merge. If it lists any test, the merge is blocked. This holds in every file, including the seven that already fail on Windows: `test_local_review`, `test_codex_cli_provider`, `test_default_admin`, `test_index_context`, `test_index_indexer`, `test_org_wide_store` and `test_package_search_groups`.
 5. Open a PR against `rhet-production`. Let Mira review it, then merge and deploy as usual.
 

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from datetime import date
 from pathlib import Path
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
@@ -141,7 +142,8 @@ def run(opts: argparse.Namespace) -> int:
     print(
         "\nReal merge, on the commits tested above (see FORK.md):\n"
         # One line joined by &&: the merge never runs if the checkout failed.
-        f"  git checkout -b sync/upstream-<date> {base_sha} && git merge {theirs_sha}"
+        f"  git checkout -b sync/upstream-{date.today():%Y%m%d} {base_sha}"
+        f" && git merge {theirs_sha}"
     )
     return 1 if conflicts else 0
 
