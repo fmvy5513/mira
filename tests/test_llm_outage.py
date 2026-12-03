@@ -1549,6 +1549,13 @@ class TestRound6:
         assert is_terminal_error(LLMError("no_api_key", api_key_env="K"))
         assert not is_terminal_error(_all_failed())
         assert not is_terminal_error(sqlite3.OperationalError("database is locked"))
+        # A platform state that can change (e.g. GitLab diff verification) is
+        # not terminal, even when not retried within one review.
+        from mira.exceptions import ProviderError
+
+        assert not is_terminal_error(
+            ProviderError("MR revision could not be verified during diff retrieval")
+        )
 
     async def test_a_database_error_during_setup_is_failed_not_terminal(self):
         import sqlite3

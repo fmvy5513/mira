@@ -115,7 +115,14 @@ class RetryAttempt:
 def is_terminal_error(exc: BaseException) -> bool:
     """True when a failed review would fail the same way again: one of Mira's
     own errors that retrying cannot fix (a refusal, a bad credential). Anything
-    unclassified (a database or network hiccup) is not terminal."""
+    unclassified (a database or network hiccup) is not terminal.
+
+    A platform (provider) error is never terminal: it reflects the PR's or
+    the platform's state at that moment (a diff not verified or collected
+    yet, a timeout), which can change, and the deferral's own expiry bounds
+    how long it is kept."""
+    if isinstance(exc, ProviderError):
+        return False
     return isinstance(exc, MiraError) and not is_transient_error(exc)
 
 
