@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
@@ -112,9 +112,9 @@ async def test_connect_timeout_is_retried_then_succeeds(auth):
     sleep.assert_awaited_once()
     first, second = review.await_args_list
     assert first.args[5] is True
-    # Read again, not replayed from the event.
+    # Read for every attempt: a "private" event flag may be stale.
     assert second.args[5] is True
-    provider.get_project_private.assert_awaited_once_with("g", "p")
+    assert provider.get_project_private.await_count == 2
     assert second.kwargs["retry"].number == 2
     # Every attempt is bound to the head that passed the dispatcher.
     assert {c.kwargs["expected_head_sha"] for c in review.await_args_list} == {HEAD}
@@ -384,9 +384,9 @@ async def test_unreadable_visibility_fails_the_attempt_and_is_reported(auth):
     )
     review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
     await _run(auth, provider, review)
-    # Only the first attempt (event visibility) reached the review; later
-    # attempts failed on the visibility read and never ran with a guess.
-    assert review.await_count == 1
+    # A "private" event flag is not trusted, so no attempt ran with a guess:
+    # each failed on the visibility read.
+    assert review.await_count == 0
     _note(provider)
 
 
@@ -488,7 +488,7 @@ async def test_confirmed_internal_project_is_cached_as_not_public(auth):
     review = AsyncMock(side_effect=[httpx.ConnectTimeout(""), None])
     with patch("mira.platforms.gitlab.review_retry.mark_not_public") as mark:
         await _run(auth, provider, review)
-    mark.assert_called_once_with("g", "p")
+    assert mark.call_args_list == [call("g", "p")] * 2
     # The MR itself is reviewed with unknown visibility (known-public only).
     assert review.await_args_list[1].args[5] is None
 

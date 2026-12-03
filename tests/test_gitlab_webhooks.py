@@ -235,7 +235,9 @@ async def test_ignore_in_description_skips_review(gitlab_auth):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("visibility", "expected"), [("internal", None), ("public", False)])
+@pytest.mark.parametrize(
+    ("visibility", "expected"), [("internal", None), ("public", False), ("private", None)]
+)
 async def test_internal_visibility_is_unknown(gitlab_auth, visibility, expected):
     from mira.platforms.gitlab import webhook as gw
 
