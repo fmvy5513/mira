@@ -18,6 +18,7 @@ Nothing here stores a key, a credential in a URL or an error body.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import threading
 from collections.abc import Iterator
@@ -87,7 +88,9 @@ def _chain(exc: BaseException) -> list[BaseException]:
     current: BaseException | None = exc
     while current is not None and current not in seen and len(seen) < 10:
         seen.append(current)
-        current = current.__cause__ or current.__context__
+        # Explicit causes only (``raise X from Y``). The implicit context of a
+        # legacy fallback's error is the primary's failure, a different attempt.
+        current = current.__cause__
     return seen
 
 
@@ -105,6 +108,21 @@ def _category_for_status(status: int, hint: str | None) -> str:
     if status >= 500:
         return "server_error"
     return "bad_request"
+
+
+def _client_error_status(exc: BaseException) -> int | None:
+    """HTTP status of a botocore ``ClientError`` (``response.ResponseMetadata``).
+
+    Read structurally so providers other than Bedrock need no botocore.
+    """
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return None
+    meta = response.get("ResponseMetadata")
+    status = meta.get("HTTPStatusCode") if isinstance(meta, dict) else None
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    return None
 
 
 def describe_failure(exc: BaseException) -> tuple[int | None, str, str | None]:
@@ -127,10 +145,12 @@ def describe_failure(exc: BaseException) -> tuple[int | None, str, str | None]:
     # handling a prose answer is not prose.
     if isinstance(exc, StructuredOutputError):
         return None, "bad_output", detail
-    if "fallback_key_missing" in codes:
+    if "fallback_key_missing" in codes or "no_api_key" in codes:
         return None, "auth", detail
     for e in chain:
         status = getattr(e, "status", None)
+        if not isinstance(status, int) or isinstance(status, bool):
+            status = _client_error_status(e)
         if isinstance(status, int) and not isinstance(status, bool):
             return status, _category_for_status(status, getattr(e, "body_hint", None)), detail
     if any(
@@ -215,7 +235,9 @@ def endpoint_key(role: str, api_style: str, model: str, base_url: str | None) ->
             )
         except ValueError:
             dest = "?"
-    return f"{role}|{api_style}|{model}|{dest}"
+    # A gateway may carry a tenant token in the path: keep only a digest of it.
+    digest = hashlib.sha256(dest.encode("utf-8")).hexdigest()[:16] if dest else ""
+    return f"{role}|{api_style}|{model}|{digest}"
 
 
 class HealthRegistry:
@@ -332,6 +354,9 @@ def note_failover(primary_error: BaseException) -> None:
 
 def note_fallback_failure(fallback_error: BaseException) -> None:
     """Called when the ``fallback_model`` attempt itself failed."""
+    # The caller wraps this error before anything outside sees it, so say what
+    # it was here: the status and category, never the provider's text.
+    logger.warning("Fallback model failed (%s)", failure_summary(fallback_error))
     ledger = _ledger.get()
     if ledger is not None:
         ledger.fallback = outcome_from_exception(fallback_error)

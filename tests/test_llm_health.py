@@ -20,7 +20,7 @@ from mira.llm.fallback_chain import FallbackChainProvider, failure_summary
 from mira.llm.health import describe_failure, registry
 from mira.llm.health_probe import probe_all, probe_interval_hours
 
-SECRET = "SECRET-DIFF-LINE leaked-provider-body"
+LEAKED = "LEAKED-DIFF-LINE leaked-provider-body"
 
 
 @pytest.fixture(autouse=True)
@@ -78,18 +78,18 @@ def test_category_without_status():
 
 
 def test_summary_has_status_category_and_vetted_detail_only():
-    body = json.dumps({"error": {"type": "server_error", "code": "Bad-Code-9", "message": SECRET}})
+    body = json.dumps({"error": {"type": "server_error", "code": "Bad-Code-9", "message": LEAKED}})
     summary = failure_summary(_err(500, body))
     assert "status=500" in summary
     assert "category=server_error" in summary
     assert "type: server_error" in summary
-    assert "SECRET" not in summary and "leaked-provider-body" not in summary
+    assert "LEAKED" not in summary and "leaked-provider-body" not in summary
 
 
 def test_summary_never_carries_body_text():
-    for body in (SECRET, json.dumps({"error": {"message": SECRET, "code": SECRET}})):
+    for body in (LEAKED, json.dumps({"error": {"message": LEAKED, "code": LEAKED}})):
         for status in (400, 401, 429, 500):
-            assert "SECRET" not in failure_summary(_err(status, body))
+            assert "LEAKED" not in failure_summary(_err(status, body))
             assert "leaked-provider-body" not in failure_summary(_err(status, body))
 
 
@@ -112,14 +112,14 @@ def _backup(model="b", url="https://b.example.com/v1"):
 
 @pytest.mark.asyncio
 async def test_chain_logs_status_and_records_calls_without_body(caplog):
-    p = _Fake("p", [_err(500, SECRET)])
+    p = _Fake("p", [_err(500, LEAKED)])
     b = _Fake("b", ["ok"])
     chain = FallbackChainProvider(p, [(_backup(), b)])
     with caplog.at_level(logging.WARNING):
         assert await chain.complete([]) == "ok"
     assert "status=500" in caplog.text
     assert "category=server_error" in caplog.text
-    assert "SECRET" not in caplog.text
+    assert "LEAKED" not in caplog.text
 
     rows = {r["role"]: r for r in registry.snapshot()}
     assert rows["primary"]["last_call"]["ok"] is False
@@ -127,7 +127,7 @@ async def test_chain_logs_status_and_records_calls_without_body(caplog):
     assert rows["primary"]["last_call"]["category"] == "server_error"
     assert rows["backup"]["last_call"]["ok"] is True
     dumped = json.dumps(registry.snapshot())
-    assert "SECRET" not in dumped and "pw@" not in dumped and "user" not in dumped
+    assert "LEAKED" not in dumped and "pw@" not in dumped and "user" not in dumped
     assert rows["primary"]["host"] == "gw.example.com"
 
 
@@ -167,7 +167,7 @@ async def test_probe_records_each_endpoint_and_warns_on_failure(monkeypatch, cap
         async def complete(self, messages, json_mode=True, max_tokens=None, **k):
             sent.append((messages[0]["content"], max_tokens))
             if self.fail:
-                raise _err(500, SECRET)
+                raise _err(500, LEAKED)
             return "pong"
 
     monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: _P(True))
@@ -180,7 +180,7 @@ async def test_probe_records_each_endpoint_and_warns_on_failure(monkeypatch, cap
     assert [r["last_probe"]["ok"] for r in rows] == [False, True, True]
     assert rows[0]["last_probe"]["status"] == 500
     assert "LLM probe failed" in caplog.text and "status=500" in caplog.text
-    assert "SECRET" not in caplog.text
+    assert "LEAKED" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -358,7 +358,7 @@ async def test_probe_round_error_log_is_sanitized_and_resolver_is_off_loop(caplo
     t.cancel()
     assert ticks >= 8  # the loop stayed responsive while the resolver slept
     assert "ValueError" in caplog.text
-    assert "SECRET" not in caplog.text
+    assert "LEAKED" not in caplog.text
     assert not any(r.exc_info for r in caplog.records)
 
 
@@ -397,7 +397,7 @@ def test_llm_health_requires_login(tmp_path, monkeypatch):
 def test_llm_health_returns_outcomes_without_secrets(tmp_path, monkeypatch):
     client, db = _dashboard_client(tmp_path, monkeypatch)
     chain = FallbackChainProvider(
-        _Fake("p", [_err(500, SECRET)]), [(_backup(), _Fake("b", ["ok"]))]
+        _Fake("p", [_err(500, LEAKED)]), [(_backup(), _Fake("b", ["ok"]))]
     )
     asyncio.run(chain.complete([]))
     token = db.create_session(db.authenticate("admin", "pw").id)
@@ -409,7 +409,7 @@ def test_llm_health_returns_outcomes_without_secrets(tmp_path, monkeypatch):
     primary = next(e for e in data["endpoints"] if e["role"] == "primary")
     assert primary["last_call"]["category"] == "server_error"
     assert primary["last_probe"] is None
-    assert "SECRET" not in resp.text and "pw@" not in resp.text
+    assert "LEAKED" not in resp.text and "pw@" not in resp.text
 
 
 # ── /health stays independent of model state ──────────────────────
@@ -442,7 +442,7 @@ async def test_single_provider_records_real_calls(monkeypatch):
     from mira.llm import create_llm
     from mira.llm.provider import LLMProvider
 
-    script = [_err(500, SECRET), "fine"]
+    script = [_err(500, LEAKED), "fine"]
 
     class _P(_Fake):
         pass
@@ -456,7 +456,7 @@ async def test_single_provider_records_real_calls(monkeypatch):
     row = registry.snapshot()[0]
     assert row["role"] == "primary" and row["last_call"]["ok"] is False
     assert row["last_call"]["status"] == 500
-    assert SECRET not in json.dumps(registry.snapshot())
+    assert LEAKED not in json.dumps(registry.snapshot())
     assert await llm.complete([]) == "fine"
     assert registry.snapshot()[0]["last_call"]["ok"] is True
     monkeypatch.undo()
@@ -642,3 +642,102 @@ async def test_bedrock_forced_tool_failover_is_sanitized_and_attributed(caplog):
     rows = {r["model"]: r for r in registry.snapshot()}
     assert rows["bm-primary"]["last_call"]["ok"] is False
     assert rows["bm-legacy"]["last_call"]["ok"] is True
+
+
+# ── Mira round 3 ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_legacy_timeout_after_primary_http_500_keeps_its_own_outcome(monkeypatch):
+    from mira.llm.provider import LLMProvider
+
+    async def fake_call(self, model, *a, **k):
+        if model == "primary-m":
+            raise _err(500, "boom")
+        raise httpx.ReadTimeout("slow")  # noqa: B904
+
+    monkeypatch.setattr(LLMProvider, "_call_llm", fake_call)
+    from mira.llm import create_llm
+
+    llm = create_llm(_legacy_cfg())
+    with pytest.raises(LLMError):
+        await llm.complete([{"role": "user", "content": "x"}])
+    rows = {r["model"]: r for r in registry.snapshot()}
+    assert rows["primary-m"]["last_call"]["status"] == 500
+    assert rows["legacy-m"]["last_call"]["category"] == "timeout"
+    assert rows["legacy-m"]["last_call"]["status"] is None
+
+
+def test_implicit_context_is_not_part_of_the_failure():
+    try:
+        try:
+            raise _err(503, "x")
+        except LLMError:
+            raise httpx.ReadTimeout("slow")  # noqa: B904
+    except httpx.ReadTimeout as exc:
+        assert describe_failure(exc)[:2] == (None, "timeout")
+    # An explicit cause is still read.
+    try:
+        try:
+            raise _err(503, "x")
+        except LLMError as inner:
+            raise RuntimeError("wrapped") from inner
+    except RuntimeError as exc:
+        assert describe_failure(exc)[:2] == (503, "server_error")
+
+
+def test_missing_primary_key_is_an_auth_failure():
+    status, category, _ = describe_failure(LLMError("no_api_key", api_key_env="X_KEY"))
+    assert (status, category) == (None, "auth")
+
+
+@pytest.mark.parametrize(
+    ("http", "category"), [(403, "auth"), (429, "rate_limit"), (500, "server_error")]
+)
+def test_bedrock_client_error_status_is_read(http, category):
+    from mira.llm.bedrock import BedrockProvider
+
+    class ClientError(Exception):
+        def __init__(self):
+            super().__init__("An error occurred (X) with body " + LEAKED)
+            self.response = {"ResponseMetadata": {"HTTPStatusCode": http}}
+
+    provider = BedrockProvider.__new__(BedrockProvider)
+    with pytest.raises(Exception) as info:
+        provider._handle_api_error(ClientError(), "m")
+    status, got, _ = describe_failure(info.value)
+    assert (status, got) == (http, category)
+    assert "LEAKED" not in failure_summary(info.value)
+
+
+@pytest.mark.asyncio
+async def test_legacy_failure_is_logged_with_its_own_status(monkeypatch, caplog):
+    from mira.exceptions import StructuredOutputError
+    from mira.llm.provider import LLMProvider
+
+    async def fake_tools(self, model, *a, **k):
+        if model == "primary-m":
+            raise StructuredOutputError("structured_output", model=model, tool="t", excerpt="prose")
+        raise _err(500, LEAKED)
+
+    monkeypatch.setattr(LLMProvider, "_call_llm_with_tools", fake_tools)
+    from mira.llm import create_llm
+
+    llm = create_llm(_legacy_cfg())
+    with caplog.at_level(logging.WARNING), pytest.raises(LLMError):
+        await llm.complete_with_tools([{"role": "user", "content": "x"}], [{"type": "function"}])
+    assert "Fallback model failed" in caplog.text
+    assert "status=500" in caplog.text
+    assert "LEAKED" not in caplog.text
+
+
+def test_secret_path_segment_is_not_in_the_registry_key():
+    from mira.llm.health import endpoint_key
+
+    url = "https://gw.example/t/tenant-token-abc123/v1"
+    key = endpoint_key("backup", "chat", "m", url)
+    assert "abc123" not in key and "tenant" not in key
+    assert key != endpoint_key("backup", "chat", "m", "https://gw.example/t/other/v1")
+    assert key == endpoint_key(
+        "backup", "chat", "m", "https://GW.example/t/tenant-token-abc123/v1/"
+    )
