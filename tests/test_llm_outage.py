@@ -2206,11 +2206,3 @@ class TestRound10:
         assert await self._still_current(True, review_on_synchronize=True) is True
         # A review that was not a push stays eligible.
         assert await self._still_current(False, review_on_synchronize=False) is True
-
-    async def test_recovered_retarget_and_sweep_reviews_are_not_pushes(self):
-        from mira import review_job_runner as runner
-
-        assert {
-            runner.review_jobs.RETARGET_SOURCE,
-            runner.review_jobs.SWEEP_SOURCE,
-        } == runner._NOT_PUSH_SOURCES

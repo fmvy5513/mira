@@ -220,20 +220,26 @@ class TestRecovery:
         assert _status(db, jid) == "queued"  # the handler's begin marks it running
 
     @pytest.mark.parametrize(
-        "source,expected",
-        [(review_jobs.RETARGET_SOURCE, False), ("webhook", None)],
+        "source,push,expected",
+        [
+            (review_jobs.RETARGET_SOURCE, True, False),
+            ("webhook", True, True),
+            ("webhook", False, False),
+            (review_jobs.SWEEP_SOURCE, False, False),
+            (review_jobs.SWEEP_SOURCE, True, True),
+        ],
     )
     async def test_recovery_reports_the_original_trigger(
-        self, db, app_auth, monkeypatch, source, expected
+        self, db, app_auth, monkeypatch, source, push, expected
     ):
-        jid = _job(db, source=source)
+        jid = _job(db, source=source, push_triggered=push)
         review_jobs.mark_running(db, jid)
         monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
         handler = AsyncMock()
         await runner.recover_interrupted_jobs(
             app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
         )
-        # A retarget was never a push; others keep the conservative reading.
+        # The trigger the row stored; a retarget was never a push.
         assert handler.await_args.kwargs.get("push_triggered") is expected
 
     async def test_superseded_head_is_abandoned_and_check_closed(self, db, app_auth, monkeypatch):
@@ -875,6 +881,91 @@ class TestReviewRound3:
         handler.assert_not_awaited()
         job = review_jobs.get_job(db, jid)
         assert (job.status, job.error_code) == ("abandoned", "NOT_RESUMED_SYNCHRONIZE_OFF")
+
+    async def test_an_opened_job_resumes_but_a_push_job_does_not_with_pushes_off(
+        self, db, app_auth, monkeypatch
+    ):
+        opened = _job(db, number=1, push_triggered=False)
+        pushed = _job(db, number=2, push_triggered=True)
+        class Both(FakeProvider):
+            async def get_open_pr(self, owner, repo, number):
+                return _ref(number=number)
+
+        monkeypatch.setattr(runner, "_provider", lambda *_: Both(open_pr=_ref()))
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        handler.assert_awaited_once()
+        assert handler.await_args.kwargs["job_id"] == opened
+        assert handler.await_args.kwargs["push_triggered"] is False
+        job = review_jobs.get_job(db, pushed)
+        assert (job.status, job.error_code) == ("abandoned", "NOT_RESUMED_SYNCHRONIZE_OFF")
+
+    def test_a_row_from_before_the_column_reads_as_a_push(self, db):
+        jid = _job(db)
+        db._sqlite_conn.execute("ALTER TABLE review_jobs DROP COLUMN push_triggered")
+        db._sqlite_conn.commit()
+        db._review_jobs_ready = False
+        job = review_jobs.get_job(db, jid)  # _ensure adds the column back
+        assert job is not None and job.push_triggered == 1
+
+    def test_the_payload_action_decides_the_stored_trigger(self, db, monkeypatch):
+        import mira.platforms.index_handlers as ih
+
+        monkeypatch.setattr(ih, "_get_app_db", lambda: db)
+        for action, number, expected in [
+            ("opened", 1, 0),
+            ("reopened", 2, 0),
+            ("ready_for_review", 3, 0),
+            ("synchronize", 4, 1),
+        ]:
+            payload = runner.build_payload(_ref(number=number), "o", "r", 7, False)
+            payload["action"] = action
+            jid = review_jobs.queue_from_payload(payload)
+            job = review_jobs.get_job(db, jid)
+            assert job.push_triggered == expected, action
+
+    async def test_a_sweep_head_no_event_accepted_is_gated_on_pushes_when_recovered(
+        self, db, app_auth, monkeypatch
+    ):
+        # Swept while synchronize reviews were on; turned off before recovery.
+        db.register_repo("o", "r", installation_id=7)
+        provider = FakeProvider(open_pr=_ref())
+        provider.listed = [_ref()]
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.sweep_once(app_auth, "mira", cfg=MiraConfig(), db=db, handler=handler, pause=0)
+        assert handler.await_args.kwargs["push_triggered"] is True
+        jid = handler.await_args.kwargs["job_id"]
+        assert review_jobs.get_job(db, jid).push_triggered == 1
+        cfg = MiraConfig()
+        cfg.review.review_on_synchronize = False
+        monkeypatch.setattr(runner, "load_config", lambda **_: cfg)
+        resumed = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=resumed
+        )
+        resumed.assert_not_awaited()
+        job = review_jobs.get_job(db, jid)
+        assert (job.status, job.error_code) == ("abandoned", "NOT_RESUMED_SYNCHRONIZE_OFF")
+
+    async def test_a_sweep_head_an_event_accepted_is_not_a_push_job(
+        self, db, app_auth, monkeypatch
+    ):
+        db.register_repo("o", "r", installation_id=7)
+        review_jobs.finish_job(db, _job(db), RuntimeError("x"))  # accepted, failed
+        provider = FakeProvider(open_pr=_ref())
+        provider.listed = [_ref()]
+        monkeypatch.setattr(runner, "_provider", lambda *_: provider)
+        handler = AsyncMock()
+        await runner.sweep_once(app_auth, "mira", cfg=MiraConfig(), db=db, handler=handler, pause=0)
+        assert handler.await_args.kwargs["push_triggered"] is False
+        jid = handler.await_args.kwargs["job_id"]
+        assert review_jobs.get_job(db, jid).push_triggered == 0
 
     async def test_a_sweep_job_for_an_accepted_head_still_resumes(self, db, app_auth, monkeypatch):
         accepted = _job(db)  # an event accepted this head
