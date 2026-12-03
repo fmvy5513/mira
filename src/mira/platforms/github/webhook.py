@@ -677,8 +677,14 @@ async def handle_pull_request(
     *,
     full_diff: bool = False,
     job_id: int | None = None,
+    push_triggered: bool | None = None,
 ) -> str:
     """Handle a pull_request event by running a full review.
+
+    ``push_triggered`` says whether the review stands for a push (gated on
+    ``review_on_synchronize``). Left out, it is read from the event's action;
+    a replayed review passes the original value (its payload always says
+    ``synchronize``).
 
     Returns ``PR_REVIEWED`` when a review ran, ``PR_NOT_RUN`` when none did
     (slot busy, retry dropped, head moved) and ``PR_FAILED`` when it raised.
@@ -734,6 +740,7 @@ async def handle_pull_request(
         sender = payload.get("sender", {}).get("login", "")
 
         visibility: list[bool | None] = [is_private]
+        push = payload.get("action") == "synchronize" if push_triggered is None else push_triggered
 
         async def _attempt(retry: RetryAttempt) -> Any:
             return await run_pr_review(
@@ -752,6 +759,7 @@ async def handle_pull_request(
                 expected_head_sha=head_sha,
                 full_diff=full_diff,
                 installation_id=installation_id,
+                push_triggered=push,
             )
 
         async def _pr_info_if_current() -> Any:

@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS review_deferrals (
     epoch INTEGER NOT NULL DEFAULT 0,
     full_diff INTEGER NOT NULL DEFAULT 0,
     sender TEXT NOT NULL DEFAULT '',
-    push_triggered INTEGER NOT NULL DEFAULT 0,
+    push_triggered INTEGER NOT NULL DEFAULT 1,
     claimed_by TEXT NOT NULL DEFAULT '',
     claimed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -239,16 +239,20 @@ def _ensure(db: Any) -> None:
                 if stmt.strip():
                     cur.execute(stmt)
         db._pg_commit()
+    # A failed migration propagates and leaves the schema unready: the next
+    # call retries instead of working against a table without the columns.
     _add_missing_columns(db)
     db._review_deferrals_ready = True
 
 
 def _add_missing_columns(db: Any) -> None:
     """A table made before the ``sender`` / ``push_triggered`` columns existed
-    gets them (best effort)."""
+    gets them. Raises when that fails."""
     added = {
         "sender": "TEXT NOT NULL DEFAULT ''",
-        "push_triggered": "INTEGER NOT NULL DEFAULT 0",
+        # A row parked before the column existed has no known trigger: it
+        # reads as a push (the conservative side of the push-review policy).
+        "push_triggered": "INTEGER NOT NULL DEFAULT 1",
     }
     try:
         if _is_sqlite(db):
@@ -264,8 +268,11 @@ def _add_missing_columns(db: Any) -> None:
                         f"ALTER TABLE review_deferrals ADD COLUMN IF NOT EXISTS {name} {ddl}"
                     )
             db._pg_commit()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("review deferral schema update failed: %s", type(exc).__name__)
+        if _is_sqlite(db):
+            db._sqlite_conn.rollback()
+        raise
 
 
 def _run(db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False) -> list[Any]:
@@ -1058,6 +1065,9 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
         # of reading as "no filters".
         cfg = load_config(require_dashboard=True)
         repo_policy = repo_policy_json_strict(entry.owner, entry.repo, "github")
+        # A parked push review is not replayed once push reviews are off.
+        if entry.push_triggered and not cfg.review.review_on_synchronize:
+            return False
         names = await _ignore_marker_names(app_auth, bot_name, ref.body or "")
         if runner._policy_reason(
             ref,
@@ -1079,10 +1089,16 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
             runner._visibility(ref, db, entry.owner, entry.repo),
             entry.sender,
         )
+        # The replay payload always says "synchronize": the original trigger
+        # is passed explicitly.
         if entry.full_diff:
-            outcome = await handle_pull_request(payload, app_auth, bot_name, full_diff=True)
+            outcome = await handle_pull_request(
+                payload, app_auth, bot_name, full_diff=True, push_triggered=entry.push_triggered
+            )
         else:
-            outcome = await handle_pull_request(payload, app_auth, bot_name)
+            outcome = await handle_pull_request(
+                payload, app_auth, bot_name, push_triggered=entry.push_triggered
+            )
         if outcome == PR_FAILED and not any(
             e.id == entry.id and e.epoch != entry.epoch for e in list_deferrals(_app_db())
         ):

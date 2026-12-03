@@ -856,8 +856,8 @@ class TestHooksRound1:
             hooks = lo.build_hooks(app_auth=auth, bot_name="mira")
             await hooks["github"].redispatch(self._entry(full_diff=True))
             await hooks["github"].redispatch(self._entry())
-        assert handler.await_args_list[0].kwargs == {"full_diff": True}
-        assert handler.await_args_list[1].kwargs == {}
+        assert handler.await_args_list[0].kwargs == {"full_diff": True, "push_triggered": False}
+        assert handler.await_args_list[1].kwargs == {"push_triggered": False}
 
 
 def test_gitlab_state_words():
@@ -2002,3 +2002,150 @@ class TestRound8:
             assert await auth.get_bot_identity() == "mira-bot"
             auth._username_fetched = True
             assert await auth.get_bot_identity() == "mira-bot"
+
+
+class TestRound9:
+    def _old_db(self, tmp_path):
+        """A database whose review_deferrals table predates sender/push_triggered."""
+        database = AppDatabase(url=f"sqlite:///{tmp_path}/old.db", admin_password="admin")
+        database._sqlite_conn.executescript(
+            """
+            CREATE TABLE review_deferrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL DEFAULT 'github',
+                owner TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL DEFAULT 0,
+                pr_title TEXT NOT NULL DEFAULT '', pr_url TEXT NOT NULL DEFAULT '',
+                error_class TEXT NOT NULL DEFAULT '', epoch INTEGER NOT NULL DEFAULT 0,
+                full_diff INTEGER NOT NULL DEFAULT 0,
+                claimed_by TEXT NOT NULL DEFAULT '', claimed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                expires_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
+            );
+            INSERT INTO review_deferrals (platform, owner, repo, pr_number, head_sha, pr_url)
+            VALUES ('gitlab', 'o', 'r', 5, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'u');
+            """
+        )
+        database._sqlite_conn.commit()
+        return database
+
+    async def test_a_pre_upgrade_row_reads_as_a_push_and_is_not_replayed_with_push_reviews_off(
+        self, tmp_path
+    ):
+        from mira.config import ReviewConfig
+
+        database = self._old_db(tmp_path)
+        try:
+            entry = lo.list_deferrals(database)[0]
+            assert entry.push_triggered is True  # unknown trigger: the conservative side
+            helper = TestRound7()
+            cfg = MiraConfig(review=ReviewConfig(review_on_synchronize=False))
+            outcome, review = await helper._gl_replay(
+                entry, helper._gl_auth(), helper._gl_info(), cfg
+            )
+            assert outcome is False
+            review.assert_not_awaited()
+        finally:
+            database.close()
+
+    async def test_github_replay_passes_and_enforces_the_stored_trigger(self):
+        from mira.config import ReviewConfig
+
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(
+            return_value=MagicMock(
+                head_sha="a" * 40,
+                author="someone",
+                labels_known=True,
+                labels=[],
+                base_ref="main",
+                body="",
+            )
+        )
+        auth = TestPlatformHooks()._app_auth()
+        handler = AsyncMock(return_value="reviewed")
+        import dataclasses
+
+        entry = TestPlatformHooks()._entry()
+
+        async def replay(cfg, **kw):
+            with (
+                patch("mira.providers.create_provider", return_value=provider),
+                patch.object(lo, "load_config", return_value=cfg),
+                patch(
+                    "mira.platforms.base_branch_policy.repo_policy_json_strict", return_value=None
+                ),
+                patch("mira.review_job_runner.build_payload", return_value={}),
+                patch("mira.review_job_runner._visibility", return_value=False),
+                patch.object(lo, "_app_db", return_value=MagicMock()),
+                patch("mira.platforms.github.webhook.handle_pull_request", handler),
+            ):
+                hooks = lo.build_hooks(app_auth=auth, bot_name="mira")
+                return await hooks["github"].redispatch(dataclasses.replace(entry, **kw))
+
+        off = MiraConfig(review=ReviewConfig(review_on_synchronize=False))
+        assert await replay(off, push_triggered=True) is False
+        handler.assert_not_awaited()
+        assert await replay(off, push_triggered=False) is True
+        assert handler.await_args.kwargs["push_triggered"] is False
+        assert await replay(MiraConfig(), push_triggered=True) is True
+        assert handler.await_args.kwargs["push_triggered"] is True
+
+    @patch("mira.platforms.github.webhook.run_pr_review", new_callable=AsyncMock)
+    async def test_github_handler_reports_the_original_push_flag(self, run):
+        from mira.platforms.github import webhook
+
+        payload = {
+            "action": "opened",
+            "pull_request": {"number": 5, "title": "t", "head": {"sha": "a" * 40}},
+            "repository": {"owner": {"login": "o"}, "name": "r", "private": False},
+            "installation": {"id": 7},
+            "sender": {"login": "u"},
+        }
+        for kwargs, payload_action, expected in [
+            ({}, "opened", False),
+            ({}, "synchronize", True),
+            ({"push_triggered": False}, "synchronize", False),
+        ]:
+            run.reset_mock()
+            run.return_value = None
+            payload["action"] = payload_action
+            with (
+                patch.object(webhook, "create_provider", return_value=MagicMock()),
+                patch.object(webhook, "_record_pr_contribution"),
+                patch("mira.outbound_webhooks.dispatch_event", new=AsyncMock()),
+            ):
+                await webhook.handle_pull_request(payload, MagicMock(), "mira", **kwargs)
+            if run.await_args is not None:
+                assert run.await_args.kwargs["push_triggered"] is expected
+
+    def test_a_failed_migration_is_retried_not_marked_ready(self, tmp_path):
+        database = self._old_db(tmp_path)
+        try:
+            real = database._sqlite_conn
+
+            class Failing:
+                """Fails the first ALTER, like a transient database error."""
+
+                def __init__(self):
+                    self.failed = False
+
+                def __getattr__(self, name):
+                    return getattr(real, name)
+
+                def execute(self, sql, *a):
+                    if sql.startswith("ALTER") and not self.failed:
+                        self.failed = True
+                        raise RuntimeError("locked")
+                    return real.execute(sql, *a)
+
+            database._sqlite_conn = Failing()
+            with pytest.raises(RuntimeError):
+                lo.list_deferrals(database)
+            assert not getattr(database, "_review_deferrals_ready", False)
+            assert lo.list_deferrals(database)[0].push_triggered is True
+            assert database._review_deferrals_ready
+        finally:
+            database._sqlite_conn = real
+            database.close()
