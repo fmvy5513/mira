@@ -632,14 +632,23 @@ async def dispatch_github_event(
     return "ignored"
 
 
+# What ``handle_pull_request`` reports (the outage worker reads it).
+PR_REVIEWED = "reviewed"
+PR_NOT_RUN = "not_run"
+PR_FAILED = "failed"
+
+
 async def handle_pull_request(
     payload: dict[str, Any],
     app_auth: GitHubAppAuth,
     bot_name: str,
     *,
     full_diff: bool = False,
-) -> None:
+) -> str:
     """Handle a pull_request event by running a full review.
+
+    Returns ``PR_REVIEWED`` when a review ran, ``PR_NOT_RUN`` when none did
+    (slot busy, retry dropped, head moved) and ``PR_FAILED`` when it raised.
 
     ``full_diff`` reviews the whole PR diff even when a later round would
     otherwise review only the commits since the last reviewed head (a PR
@@ -750,7 +759,9 @@ async def handle_pull_request(
         )
         # A review that never ran (slot busy, retry dropped, head moved) is
         # not a finished review of this head.
-        review_jobs.complete_job(job_id, not_run=review_jobs.not_run_code(result))
+        not_run = review_jobs.not_run_code(result)
+        review_jobs.complete_job(job_id, not_run=not_run)
+        return PR_NOT_RUN if not_run else PR_REVIEWED
     except Exception as exc:
         review_jobs.complete_job(job_id, exc)
         logger.exception("Error handling pull_request event")
@@ -761,6 +772,7 @@ async def handle_pull_request(
                 REVIEW_FAILED,
                 {"repo": repo_full, "pr_url": pr_url, "number": number, "error": str(exc)},
             )
+        return PR_FAILED
 
 
 async def handle_comment(

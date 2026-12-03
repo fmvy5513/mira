@@ -554,6 +554,8 @@ class PRInfo:
     # "open" / "closed" / "merged"; empty when the platform did not say. Used
     # to drop a pending review retry for a PR that is no longer open.
     pr_state: str = ""
+    # Current labels when the platform reports them (GitLab); ``None`` = unknown.
+    labels: list[str] | None = None
 
 
 @dataclass

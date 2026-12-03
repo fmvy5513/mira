@@ -84,6 +84,19 @@ def _build_unified_diff(changes: list[dict[str, Any]]) -> str:
     return "".join(p if p.endswith("\n") else p + "\n" for p in parts)
 
 
+def _gitlab_label_names(raw: Any) -> list[str] | None:
+    """Label names of an MR payload (strings, or dicts with ``title``/``name``)."""
+    if not isinstance(raw, list):
+        return None
+    names = []
+    for item in raw:
+        if isinstance(item, dict):
+            item = item.get("title") or item.get("name")
+        if isinstance(item, str):
+            names.append(item)
+    return names
+
+
 def _gitlab_pr_state(state: object) -> str:
     """GitLab's MR state in the ``open`` / ``closed`` / ``merged`` words PRInfo uses."""
     return {"opened": "open", "closed": "closed", "locked": "closed", "merged": "merged"}.get(
@@ -178,6 +191,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             author_avatar_url=avatar_url if isinstance(avatar_url, str) else "",
             platform="gitlab",
             pr_state=_gitlab_pr_state(mr.get("state")),
+            labels=_gitlab_label_names(mr.get("labels")),
         )
 
     async def get_repo_permission(

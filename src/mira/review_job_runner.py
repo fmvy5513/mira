@@ -327,7 +327,11 @@ def _skip_reason(
     # model answers; sweeping it now would only fail again.
     from mira import llm_outage
 
-    if llm_outage.has_deferral(db, owner, repo, ref.number, ref.head_sha):
+    # (Only while the recovery worker runs: with outage handling off, nobody
+    # would ever replay the parked row.)
+    if cfg.outage.enabled and llm_outage.has_deferral(
+        db, "github", owner, repo, ref.number, ref.head_sha
+    ):
         return "model-outage"
     if (
         review_jobs.failed_attempts(db, owner, repo, ref.number, ref.head_sha)

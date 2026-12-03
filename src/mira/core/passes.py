@@ -29,6 +29,7 @@ from mira.llm.response_parser import (
     parse_llm_response,
 )
 from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, SUBMIT_REVIEW_TOOL
+from mira.llm_outage import exception_outage_class
 from mira.models import ChunkFailure, HunkInfo, KeyIssue, ReviewComment, Severity, WalkthroughResult
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,10 @@ class _CodedError(str):
 def _coded(exc: BaseException, text: str) -> str:
     err = _CodedError(text)
     code = getattr(exc, "code", "")
-    err.code = code if isinstance(code, str) else ""
+    code = code if isinstance(code, str) else ""
+    # A single provider's exhausted-retries error carries the same outage code
+    # the backup chain gives (so the review can be parked and retried).
+    err.code = exception_outage_class(exc) or code
     return err
 
 

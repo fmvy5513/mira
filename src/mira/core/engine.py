@@ -59,6 +59,7 @@ from mira.llm.response_parser import (
     parse_llm_response,
     parse_walkthrough_response,
 )
+from mira.llm_outage import exception_outage_class
 from mira.models import (
     PR_SUMMARY_END,
     PR_SUMMARY_START,
@@ -2351,7 +2352,9 @@ class ReviewEngine:
                             f"review failed ({type(exc).__name__})",
                             hops=hops,
                             excerpt=raw_response or str(exc),
-                            code=exc.code if isinstance(exc, LLMError) else "",
+                            code=(exception_outage_class(exc) or exc.code)
+                            if isinstance(exc, LLMError)
+                            else "",
                         )
                     )
 

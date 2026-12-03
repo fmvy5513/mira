@@ -33,7 +33,7 @@ from functools import partial
 from typing import Any
 
 from mira.config import OutageConfig, load_config
-from mira.exceptions import LLMError
+from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 
 logger = logging.getLogger(__name__)
 
@@ -100,10 +100,55 @@ class Deferral:
 # ── classification ──────────────────────────────────────────────────────
 
 
+# Codes a single provider (no ``llm.fallbacks``) raises once its own retries
+# are spent. They say "the call failed", not why, so the cause chain decides.
+_EXHAUSTED_CODES = frozenset(
+    {
+        "completion_failed",
+        "both_models_failed",
+        "agentic_failed",
+        "api_error",
+        "bedrock_api_error",
+        "codex_timeout",
+    }
+)
+# What an upstream-service / transport failure at the root looks like.
+_UPSTREAM_CODES = frozenset({"api_error", "bedrock_api_error", "codex_timeout"})
+
+
+def _is_upstream_failure(exc: BaseException) -> bool:
+    """True when ``exc`` or a cause is a server/transport failure (a 5xx, a 429,
+    a timeout, a dropped connection), not a refusal or a malformed answer."""
+    import httpx
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (StructuredOutputError, NonRetriableLLMError)):
+            return False
+        if isinstance(cur, (httpx.TransportError, TimeoutError)):
+            return True
+        if isinstance(cur, LLMError) and cur.code in _UPSTREAM_CODES:
+            return True
+        cur = cur.__cause__
+    return False
+
+
 def exception_outage_class(exc: BaseException) -> str:
-    """The outage code of an exception, or ``""`` when it is not an outage."""
-    if isinstance(exc, LLMError) and exc.code in OUTAGE_CODES:
+    """The outage code of an exception, or ``""`` when it is not an outage.
+
+    The backup chain raises ``all_models_failed`` itself. A single provider
+    (the default: no ``llm.fallbacks``) raises its own code once its retries are
+    spent, so a service or transport failure at the root of that error counts
+    as the same outage; a policy refusal or a malformed answer never does.
+    """
+    if not isinstance(exc, LLMError):
+        return ""
+    if exc.code in OUTAGE_CODES:
         return exc.code
+    if exc.code in _EXHAUSTED_CODES and _is_upstream_failure(exc):
+        return "all_models_failed"
     return ""
 
 
@@ -156,17 +201,26 @@ def _ensure(db: Any) -> None:
 
 def _run(db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False) -> list[Any]:
     """Execute ``sql`` (written with ``?`` placeholders) on either backend."""
+    return _exec(db, sql, params, fetch=fetch)[0]
+
+
+def _exec(
+    db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False
+) -> tuple[list[Any], int]:
+    """Like :func:`_run`, also returning how many rows a write changed."""
     _ensure(db)
     if _is_sqlite(db):
         cur = db._sqlite_conn.execute(sql, params)
         rows = cur.fetchall() if fetch else []
+        count = int(cur.rowcount or 0)
         db._sqlite_conn.commit()
-        return rows
+        return rows, count
     with db._pg_cursor() as cur:
         cur.execute(sql.replace("?", "%s"), params)
         rows = list(cur.fetchall()) if fetch else []
+        count = int(cur.rowcount or 0)
     db._pg_commit()
-    return rows
+    return rows, count
 
 
 def defer_review(
@@ -246,13 +300,30 @@ def count_deferrals(db: Any) -> int:
         return 0
 
 
-def remove_deferral(db: Any, deferral_id: int, epoch: int | None = None) -> None:
+def remove_deferral(db: Any, deferral_id: int, epoch: int | None = None) -> bool:
     """Delete a parked review. With ``epoch``, only if it was not parked again
-    since it was read (a retry that failed again keeps its row)."""
+    since it was read (a retry that failed again keeps its row). Returns
+    whether this call deleted the row."""
     if epoch is None:
-        _run(db, "DELETE FROM review_deferrals WHERE id=?", (deferral_id,))
+        _, n = _exec(db, "DELETE FROM review_deferrals WHERE id=?", (deferral_id,))
     else:
-        _run(db, "DELETE FROM review_deferrals WHERE id=? AND epoch=?", (deferral_id, epoch))
+        _, n = _exec(
+            db, "DELETE FROM review_deferrals WHERE id=? AND epoch=?", (deferral_id, epoch)
+        )
+    return n > 0
+
+
+def expire_deferral(db: Any, entry: Deferral, now: float) -> bool:
+    """Delete a parked review that is past its deadline, only when this call
+    wins: not parked again since it was read and not held by a live replay.
+    Returns True for the one worker whose delete removed the row."""
+    _, n = _exec(
+        db,
+        "DELETE FROM review_deferrals WHERE id=? AND epoch=? AND expires_at<=? "
+        "AND (claimed_by='' OR claimed_at < ?)",
+        (entry.id, entry.epoch, now, now - CLAIM_TTL_SECONDS),
+    )
+    return n > 0
 
 
 def claim_deferral(db: Any, entry: Deferral, token: str, now: float | None = None) -> bool:
@@ -284,14 +355,16 @@ def release_deferral(db: Any, entry: Deferral, token: str) -> None:
     )
 
 
-def has_deferral(db: Any, owner: str, repo: str, pr_number: int, head_sha: str) -> bool:
+def has_deferral(
+    db: Any, platform: str, owner: str, repo: str, pr_number: int, head_sha: str
+) -> bool:
     """True when this head of the PR waits for a retry after a model outage."""
     try:
         rows = _run(
             db,
-            "SELECT 1 FROM review_deferrals WHERE owner=? AND repo=? AND pr_number=? "
-            "AND head_sha=? LIMIT 1",
-            (owner, repo, int(pr_number), head_sha),
+            "SELECT 1 FROM review_deferrals WHERE platform=? AND owner=? AND repo=? "
+            "AND pr_number=? AND head_sha=? LIMIT 1",
+            (platform, owner, repo, int(pr_number), head_sha),
             fetch=True,
         )
         return bool(rows)
@@ -471,15 +544,25 @@ async def on_review_outage(
 
 
 async def on_review_ok(
-    platform: str, owner: str, repo: str, number: int, *, db: Any = None
+    platform: str,
+    owner: str,
+    repo: str,
+    number: int,
+    *,
+    complete: bool = True,
+    db: Any = None,
 ) -> None:
-    """A review finished with the model service answering: end any outage and
-    forget this PR's parked review."""
+    """A review got an answer from the model: end any outage.
+
+    The PR's parked review is forgotten only when this review was complete; a
+    partial one (some chunks failed) leaves it for the recovery worker.
+    """
     try:
         if not load_config().outage.enabled:
             return
         db = db or _app_db()
-        clear_for_pr(db, platform, owner, repo, number)
+        if complete:
+            clear_for_pr(db, platform, owner, repo, number)
         payload = note_success(db)
         if payload:
             from mira.outbound_webhooks import LLM_RECOVERED
@@ -527,16 +610,24 @@ async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
     try:
         from mira.dashboard.models_config import llm_config_for
         from mira.llm import create_llm
-        from mira.llm.fallback_chain import create_backup
+        from mira.llm.fallback_chain import backup_key_missing, create_backup
 
         base = llm_config_for("review", load_config().llm)
+
+        def _guarded(b: Any) -> Callable[[], Any]:
+            def build() -> Any:
+                # The chain never contacts a backup whose named key is unset
+                # (another key would be sent to its host): neither may a probe.
+                if backup_key_missing(b):
+                    raise LLMError("fallback_key_missing", model=b.model, api_key_env=b.api_key_env)
+                return create_backup(base, b)
+
+            return build
+
         endpoints: list[Callable[[], Any]] = [
             lambda: create_llm(base.model_copy(update={"fallbacks": []}))
         ]
-        endpoints += [
-            (lambda b=b: create_backup(base, b))  # type: ignore[misc]
-            for b in base.fallbacks
-        ]
+        endpoints += [_guarded(b) for b in base.fallbacks]
     except Exception as exc:  # noqa: BLE001
         return False, str(getattr(exc, "code", "") or type(exc).__name__)[:64]
     for build in endpoints:
@@ -546,6 +637,14 @@ async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
         except Exception as exc:  # noqa: BLE001
             last = str(getattr(exc, "code", "") or type(exc).__name__)[:64]
     return False, last or "all_models_failed"
+
+
+def _parked_again(db: Any, entry: Deferral) -> bool:
+    """True when the review of ``entry`` parked itself again (its epoch moved)."""
+    try:
+        return any(e.id == entry.id and e.epoch != entry.epoch for e in list_deferrals(db))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def tick(
@@ -563,20 +662,31 @@ async def tick(
     t = time.time() if now is None else now
     stats = {"expired": 0, "retried": 0, "dropped": 0, "waiting": 0, "probe_failed": 0}
 
+    mono0 = time.monotonic()
+
+    def _now() -> float:
+        # Injected ``now`` plus the time this pass has spent since.
+        return t + (time.monotonic() - mono0)
+
+    async def _expire(entry: Deferral) -> None:
+        # Only the worker whose conditional delete removed the row says so.
+        try:
+            if not expire_deferral(db, entry, _now()):
+                return
+            stats["expired"] += 1
+            hook = hooks.get(entry.platform)
+            if hook is not None:
+                await hook.expire(entry)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Expiring deferred review failed: %s", type(exc).__name__)
+
     entries = list_deferrals(db)
     live: list[Deferral] = []
     for entry in entries:
         if entry.expires_at > t:
             live.append(entry)
             continue
-        stats["expired"] += 1
-        try:
-            remove_deferral(db, entry.id, entry.epoch)
-            hook = hooks.get(entry.platform)
-            if hook is not None:
-                await hook.expire(entry)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Expiring deferred review failed: %s", type(exc).__name__)
+        await _expire(entry)
 
     state = load_state(db)
     if not live and not state:
@@ -606,6 +716,11 @@ async def tick(
 
     token = uuid.uuid4().hex
     for entry in live:
+        # The pass may have run long: a review that crossed its deadline while
+        # earlier ones replayed expires instead of starting.
+        if entry.expires_at <= _now():
+            await _expire(entry)
+            continue
         # Claim first: a second worker on the same database must not start the
         # same review.
         if not claim_deferral(db, entry, token):
@@ -625,6 +740,11 @@ async def tick(
                 entry.pr_number,
                 type(exc).__name__,
             )
+            if _parked_again(db, entry):
+                # The review failed on the model again and parked itself: the
+                # service is down, so the rest would only fail too.
+                stats["waiting"] += 1
+                break
             release_deferral(db, entry, token)
             stats["waiting"] += 1
             continue
@@ -633,7 +753,7 @@ async def tick(
         # stays, and the model service is down: stop here.
         remove_deferral(db, entry.id, entry.epoch)
         stats["retried" if started else "dropped"] += 1
-        if any(e.id == entry.id for e in list_deferrals(db)):
+        if _parked_again(db, entry) or any(e.id == entry.id for e in list_deferrals(db)):
             stats["waiting"] += 1
             break
         if pause:
@@ -703,7 +823,7 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
 
     async def redispatch(entry: Deferral) -> bool:
         from mira import review_job_runner as runner
-        from mira.platforms.github.webhook import handle_pull_request
+        from mira.platforms.github.webhook import PR_NOT_RUN, handle_pull_request
         from mira.platforms.mentions import mention_names
 
         provider = _provider(entry)
@@ -727,9 +847,13 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
             runner._visibility(ref, db, entry.owner, entry.repo),
         )
         if entry.full_diff:
-            await handle_pull_request(payload, app_auth, bot_name, full_diff=True)
+            outcome = await handle_pull_request(payload, app_auth, bot_name, full_diff=True)
         else:
-            await handle_pull_request(payload, app_auth, bot_name)
+            outcome = await handle_pull_request(payload, app_auth, bot_name)
+        if outcome == PR_NOT_RUN:
+            # The slot was busy, the retry was dropped or the head moved: no
+            # review of this head happened, so the parked one stays.
+            raise RuntimeError("review did not run")
         return True
 
     async def expire(entry: Deferral) -> None:
@@ -749,7 +873,7 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
         return create_provider("gitlab", await auth.get_token())
 
     async def redispatch(entry: Deferral) -> bool:
-        from mira.platforms.handlers import run_pr_review
+        from mira.platforms.handlers import PAUSE_LABEL, run_pr_review
 
         provider = await _provider()
         info = await provider.get_pr_info(entry.pr_url)
@@ -763,6 +887,12 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             names = [bot_name]
         body = info.description or ""
         if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names):
+            return False
+        # A maintainer who paused the MR while it was parked meant it. Labels
+        # that cannot be read keep the row (and start nothing).
+        if info.labels is None:
+            raise RuntimeError("merge request labels unknown")
+        if PAUSE_LABEL in info.labels:
             return False
         if base_branch_is_filtered_for_repo(
             entry.owner, entry.repo, info.base_branch, load_config(), platform="gitlab"

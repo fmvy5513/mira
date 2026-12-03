@@ -221,7 +221,9 @@ async def run_pr_review(
     # is parked for a later retry (unless an attempt is still to come); one the
     # model answered ends any outage.
     result_outage = llm_outage.result_outage_class(result)
+    parked = False
     if result_outage and not will_retry:
+        parked = True
         await llm_outage.on_review_outage(
             provider,
             platform=platform,
@@ -236,11 +238,20 @@ async def run_pr_review(
             full_diff=full_diff,
         )
     elif llm_outage.result_proves_model_up(result):
-        await llm_outage.on_review_ok(platform, owner, repo, number)
+        # A partial review ends the outage but leaves the parked review be, and
+        # one still to be retried is not finished either.
+        await llm_outage.on_review_ok(
+            platform,
+            owner,
+            repo,
+            number,
+            complete=not will_retry and not result.failed_chunks and not result.superseded,
+        )
 
     # Outbound events describe the FINAL outcome: a partial attempt that will
-    # be retried, or one superseded by a newer push, reports nothing here.
-    if will_retry or result.superseded:
+    # be retried, one superseded by a newer push, or one parked for a retry
+    # after a model outage reports nothing here.
+    if will_retry or result.superseded or parked:
         return result
 
     from mira.models import Severity, build_review_stats
@@ -431,7 +442,13 @@ async def run_pr_command(
             review_tracker.complete(repo_full, number)
             # A review the model answered ends an outage and clears a parked retry.
             if llm_outage.result_proves_model_up(result):
-                await llm_outage.on_review_ok(platform, owner, repo, number)
+                await llm_outage.on_review_ok(
+                    platform,
+                    owner,
+                    repo,
+                    number,
+                    complete=not result.failed_chunks and not result.superseded,
+                )
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
             await _reply_to_command(
@@ -467,7 +484,13 @@ async def run_pr_command(
             review_tracker.complete(repo_full, number)
             # A review the model answered ends an outage and clears a parked retry.
             if llm_outage.result_proves_model_up(result):
-                await llm_outage.on_review_ok(platform, owner, repo, number)
+                await llm_outage.on_review_ok(
+                    platform,
+                    owner,
+                    repo,
+                    number,
+                    complete=not result.failed_chunks and not result.superseded,
+                )
         except Exception as exc:
             review_tracker.fail(repo_full, number, str(exc))
             await _reply_to_command(

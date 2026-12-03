@@ -56,6 +56,19 @@ def backup_llm_config(base: LLMConfig, backup: FallbackModelConfig) -> LLMConfig
     )
 
 
+def backup_key_missing(backup: FallbackModelConfig) -> bool:
+    """True when a backup names a key environment variable that is not set.
+
+    The OpenAI-compatible key lookup falls back to other key variables, which
+    must never be sent to a backup host, so such a backup is not used at all.
+    Every caller that would contact a backup (the chain, the outage probe)
+    asks this first.
+    """
+    return bool(
+        backup.api_key is None and backup.api_key_env and not os.environ.get(backup.api_key_env)
+    )
+
+
 def failure_summary(exc: BaseException) -> str:
     """What a failover log line may say about an error.
 
@@ -179,15 +192,9 @@ class FallbackChainProvider:
         for position, index in enumerate(order):
             label, backup, provider = self._entries[index]
             try:
-                if (
-                    backup is not None
-                    and backup.api_key is None
-                    and backup.api_key_env
-                    and not os.environ.get(backup.api_key_env)
-                ):
-                    # Checked here rather than left to the provider: the
-                    # OpenAI-compatible key lookup falls back to other key
-                    # variables, which must never be sent to a backup host.
+                if backup is not None and backup_key_missing(backup):
+                    # Checked here rather than left to the provider (see
+                    # ``backup_key_missing``).
                     raise LLMError(
                         "fallback_key_missing", model=backup.model, api_key_env=backup.api_key_env
                     )
