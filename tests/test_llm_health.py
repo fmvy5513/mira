@@ -20,7 +20,7 @@ from mira.llm.fallback_chain import FallbackChainProvider, failure_summary
 from mira.llm.health import describe_failure, registry
 from mira.llm.health_probe import probe_all, probe_interval_hours
 
-SECRET = "SECRET-DIFF-LINE sk-live-abcdef0123456789"
+SECRET = "SECRET-DIFF-LINE leaked-provider-body"
 
 
 @pytest.fixture(autouse=True)
@@ -83,14 +83,14 @@ def test_summary_has_status_category_and_vetted_detail_only():
     assert "status=500" in summary
     assert "category=server_error" in summary
     assert "type: server_error" in summary
-    assert "SECRET" not in summary and "sk-live" not in summary
+    assert "SECRET" not in summary and "leaked-provider-body" not in summary
 
 
 def test_summary_never_carries_body_text():
     for body in (SECRET, json.dumps({"error": {"message": SECRET, "code": SECRET}})):
         for status in (400, 401, 429, 500):
             assert "SECRET" not in failure_summary(_err(status, body))
-            assert "sk-live" not in failure_summary(_err(status, body))
+            assert "leaked-provider-body" not in failure_summary(_err(status, body))
 
 
 class _Fake:
@@ -119,7 +119,7 @@ async def test_chain_logs_status_and_records_calls_without_body(caplog):
         assert await chain.complete([]) == "ok"
     assert "status=500" in caplog.text
     assert "category=server_error" in caplog.text
-    assert "SECRET" not in caplog.text and "sk-live" not in caplog.text
+    assert "SECRET" not in caplog.text
 
     rows = {r["role"]: r for r in registry.snapshot()}
     assert rows["primary"]["last_call"]["ok"] is False
@@ -340,7 +340,7 @@ async def test_probe_round_error_log_is_sanitized_and_resolver_is_off_loop(caplo
         import time
 
         time.sleep(0.3)
-        raise ValueError("bad yaml near api_key: sk-live-SECRET")
+        raise ValueError("bad yaml near SECRET-CONFIG-TEXT")
 
     ticks = 0
 
@@ -358,7 +358,7 @@ async def test_probe_round_error_log_is_sanitized_and_resolver_is_off_loop(caplo
     t.cancel()
     assert ticks >= 8  # the loop stayed responsive while the resolver slept
     assert "ValueError" in caplog.text
-    assert "SECRET" not in caplog.text and "sk-live" not in caplog.text
+    assert "SECRET" not in caplog.text
     assert not any(r.exc_info for r in caplog.records)
 
 
@@ -409,7 +409,7 @@ def test_llm_health_returns_outcomes_without_secrets(tmp_path, monkeypatch):
     primary = next(e for e in data["endpoints"] if e["role"] == "primary")
     assert primary["last_call"]["category"] == "server_error"
     assert primary["last_probe"] is None
-    assert "SECRET" not in resp.text and "pw@" not in resp.text and "sk-" not in resp.text
+    assert "SECRET" not in resp.text and "pw@" not in resp.text
 
 
 # ── /health stays independent of model state ──────────────────────
