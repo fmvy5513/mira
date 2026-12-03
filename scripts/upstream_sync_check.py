@@ -1,7 +1,7 @@
 """Trial-merge miracodeai/mira into this fork's production branch and report.
 
 Read-only for the current checkout: the merge runs with ``git merge-tree``
-in the object database (git 2.40 or newer, for ``--attr-source``), so no working tree is touched.
+in the object database (git 2.42 or newer, for ``--attr-source``), so no working tree is touched.
 Nothing is committed or pushed; the fetched refs are private to the run and
 removed afterwards.
 
@@ -48,17 +48,22 @@ def fetch(remote: str, branch: str, name: str) -> str:
     if remote not in git("remote").split():
         raise RuntimeError(f"no remote named {remote!r}")
     ref = f"{_RUN_REFS}/{name}"
-    # Fetch by URL, not by remote name: git then updates no remote-tracking
-    # ref of that remote (no opportunistic update), only the run's own ref.
-    url = git("remote", "get-url", remote)
-    git(
-        "fetch",
-        "-q",
-        "--no-tags",
-        "--no-write-fetch-head",
-        url,
-        f"+refs/heads/{branch}:{ref}",
-    )
+    # By remote name (its credentials and proxy settings apply), with an
+    # empty --refmap: git then updates none of that remote's tracking refs,
+    # only the run's own ref.
+    try:
+        git(
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            remote,
+            f"+refs/heads/{branch}:{ref}",
+        )
+    except RuntimeError:
+        # git's message can carry the remote URL and a credential in it.
+        raise RuntimeError(f"fetching {branch!r} from remote {remote!r} failed") from None
     return git("rev-parse", "--verify", f"{ref}^{{commit}}")
 
 
@@ -79,9 +84,9 @@ def main() -> int:
             print(f"invalid name: {value!r}", file=sys.stderr)
             return 2
     version = re.search(r"(\d+)\.(\d+)", git("--version"))
-    if not version or (int(version[1]), int(version[2])) < (2, 40):
+    if not version or (int(version[1]), int(version[2])) < (2, 42):
         print(
-            "git 2.40 or newer is required (merge-tree --write-tree, --attr-source)",
+            "git 2.42 or newer is required (the --attr-source option)",
             file=sys.stderr,
         )
         return 2
@@ -104,8 +109,8 @@ def run(opts: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(exc, file=sys.stderr)
         print(
-            f"Add the remote first: git remote add {opts.remote} "
-            "https://github.com/miracodeai/mira.git",
+            "Check that both remotes and branches exist. Upstream is added with: "
+            f"git remote add {opts.remote} https://github.com/miracodeai/mira.git",
             file=sys.stderr,
         )
         return 2
