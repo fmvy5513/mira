@@ -120,6 +120,7 @@ async def run_pr_review(
     full_diff: bool = False,
     installation_id: int = 0,
     expected_base_branch: str = "",
+    sender: str = "",
 ) -> ReviewResult | None:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -200,7 +201,7 @@ async def run_pr_review(
         # Every model endpoint failed and no retry is left: park the review.
         outage = llm_outage.exception_outage_class(exc)
         if outage and not (retry is not None and retry.will_retry):
-            await llm_outage.on_review_outage(
+            parked_exc = await llm_outage.on_review_outage(
                 provider,
                 platform=platform,
                 owner=owner,
@@ -212,8 +213,11 @@ async def run_pr_review(
                 installation_id=installation_id,
                 error_class=outage,
                 full_diff=full_diff,
-                sender=review_jobs.attempt_sender(),
+                sender=sender or review_jobs.attempt_sender(),
             )
+            if parked_exc:
+                # Recovery is pending: the failure is not final.
+                llm_outage.mark_parked(exc)
         raise
 
     # The walkthrough comment already carries the "more accurate after indexing"
@@ -240,7 +244,7 @@ async def run_pr_review(
             installation_id=installation_id,
             error_class=result_outage,
             full_diff=full_diff,
-            sender=review_jobs.attempt_sender(),
+            sender=sender or review_jobs.attempt_sender(),
         )
     elif llm_outage.result_proves_model_up(result):
         # A partial review ends the outage but leaves the parked review be, and

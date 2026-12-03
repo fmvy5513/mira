@@ -21,7 +21,6 @@ class GitLabTokenAuth:
         """The token user's username, via ``GET /user`` (cached)."""
         if self._username_fetched:
             return self._username
-        self._username_fetched = True
         headers = {"PRIVATE-TOKEN": self._token}
         try:
             async with httpx.AsyncClient() as client:
@@ -29,6 +28,8 @@ class GitLabTokenAuth:
                 if resp.status_code == 200:
                     username = resp.json().get("username")
                     self._username = username if isinstance(username, str) and username else None
+                    # A failed lookup is not cached: the next call tries again.
+                    self._username_fetched = True
         except (httpx.HTTPError, ValueError):
             self._username = None
         return self._username

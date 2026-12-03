@@ -22,6 +22,7 @@ path, and logs carry error classes only.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -80,6 +81,9 @@ _COLS = (
 
 # A claim older than this is a worker that died: another may take the row.
 CLAIM_TTL_SECONDS = 1800.0
+# A running replay renews its claim this often, so a long review (or a long
+# wait for the PR's slot) does not let another worker take the row.
+CLAIM_RENEW_SECONDS = CLAIM_TTL_SECONDS / 3
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,18 @@ def exception_outage_class(exc: BaseException) -> str:
         if describe_failure(exc)[1] in _OUTAGE_CATEGORIES or _has_sdk_outage_cause(exc):
             return "all_models_failed"
     return ""
+
+
+def mark_parked(exc: BaseException) -> None:
+    """Note on ``exc`` that its review was stored for a later retry."""
+    with contextlib.suppress(Exception):
+        exc.outage_parked = True  # type: ignore[attr-defined]
+
+
+def is_parked(exc: BaseException) -> bool:
+    """True when the review that failed with ``exc`` waits for a retry, so the
+    failure is not final."""
+    return getattr(exc, "outage_parked", False) is True
 
 
 def result_outage_class(result: object) -> str:
@@ -348,16 +364,22 @@ def count_deferrals(db: Any) -> int:
         return 0
 
 
-def remove_deferral(db: Any, deferral_id: int, epoch: int | None = None) -> bool:
+def remove_deferral(
+    db: Any, deferral_id: int, epoch: int | None = None, token: str | None = None
+) -> bool:
     """Delete a parked review. With ``epoch``, only if it was not parked again
-    since it was read (a retry that failed again keeps its row). Returns
-    whether this call deleted the row."""
-    if epoch is None:
-        _, n = _exec(db, "DELETE FROM review_deferrals WHERE id=?", (deferral_id,))
-    else:
-        _, n = _exec(
-            db, "DELETE FROM review_deferrals WHERE id=? AND epoch=?", (deferral_id, epoch)
-        )
+    since it was read (a retry that failed again keeps its row); with ``token``,
+    only while this worker still holds the claim. Returns whether this call
+    deleted the row."""
+    sql = "DELETE FROM review_deferrals WHERE id=?"
+    params: tuple[Any, ...] = (deferral_id,)
+    if epoch is not None:
+        sql += " AND epoch=?"
+        params += (epoch,)
+    if token is not None:
+        sql += " AND claimed_by=?"
+        params += (token,)
+    _, n = _exec(db, sql, params)
     return n > 0
 
 
@@ -391,6 +413,27 @@ def claim_deferral(db: Any, entry: Deferral, token: str, now: float | None = Non
         fetch=True,
     )
     return bool(rows) and rows[0][0] == token
+
+
+def renew_claim(db: Any, entry: Deferral, token: str, now: float | None = None) -> bool:
+    """Refresh this worker's claim on a parked review. False when it no longer
+    holds it (taken over, or parked again)."""
+    _, n = _exec(
+        db,
+        "UPDATE review_deferrals SET claimed_at=? WHERE id=? AND epoch=? AND claimed_by=?",
+        (time.time() if now is None else now, entry.id, entry.epoch, token),
+    )
+    return n > 0
+
+
+async def _keep_claim(db: Any, entry: Deferral, token: str) -> None:
+    """Heartbeat: renew the claim until cancelled."""
+    while True:
+        await asyncio.sleep(CLAIM_RENEW_SECONDS)
+        try:
+            renew_claim(db, entry, token)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Renewing a review claim failed: %s", type(exc).__name__)
 
 
 def release_deferral(db: Any, entry: Deferral, token: str) -> None:
@@ -787,13 +830,14 @@ async def tick(
             if not expire_deferral(db, entry, _now()):
                 return
             stats["expired"] += 1
-            hook = hooks.get(entry.platform)
-            if hook is not None:
-                await hook.expire(entry)
+            await hooks[entry.platform].expire(entry)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Expiring deferred review failed: %s", type(exc).__name__)
 
-    entries = list_deferrals(db)
+    # Only the platforms this worker can act on: another worker (with the
+    # credentials) owns the rest, and neither expires nor drops them here.
+    parked = list_deferrals(db)
+    entries = [e for e in parked if e.platform in hooks]
     live: list[Deferral] = []
     for entry in entries:
         if entry.expires_at > t:
@@ -802,7 +846,8 @@ async def tick(
         await _expire(entry)
 
     state = load_state(db)
-    if not live and not state:
+    # Health probing is global: any parked review, whoever services it, counts.
+    if not live and not state and not parked:
         return stats
 
     ok, error_class = await probe()
@@ -838,11 +883,11 @@ async def tick(
         # same review.
         if not claim_deferral(db, entry, token):
             continue
-        hook = hooks.get(entry.platform)
+        hook = hooks[entry.platform]
         started = False
+        beat = asyncio.ensure_future(_keep_claim(db, entry, token))
         try:
-            if hook is not None:
-                started = await hook.redispatch(entry)
+            started = await hook.redispatch(entry)
         except Exception as exc:  # noqa: BLE001 - one PR must not stop the rest
             # Not known to be finished with: keep the row (the platform may
             # have had a hiccup) and try again at the next tick, until it expires.
@@ -861,10 +906,12 @@ async def tick(
             release_deferral(db, entry, token)
             stats["waiting"] += 1
             continue
+        finally:
+            beat.cancel()
         # Each parked review runs once: the row goes now. If the review failed
         # on the model again it parked itself again (epoch changed), the row
         # stays, and the model service is down: stop here.
-        remove_deferral(db, entry.id, entry.epoch)
+        remove_deferral(db, entry.id, entry.epoch, token)
         stats["retried" if started else "dropped"] += 1
         if _parked_again(db, entry) or any(e.id == entry.id for e in list_deferrals(db)):
             stats["waiting"] += 1
@@ -887,7 +934,11 @@ async def run_forever(
             wait = max(1.0, cfg.probe_interval_minutes * 60)
             if cfg.enabled:
                 await pause(wait)
-                stats = await tick(db or _app_db(), hooks, cfg=load_config().outage, pause=1.0)
+                # The setting may have changed while waiting.
+                cfg = load_config().outage
+                if not cfg.enabled:
+                    continue
+                stats = await tick(db or _app_db(), hooks, cfg=cfg, pause=1.0)
                 if stats["expired"] or stats["retried"] or stats["probe_failed"]:
                     logger.info("LLM outage worker: %s", stats)
                 continue
@@ -918,6 +969,32 @@ def build_hooks(
     if gitlab_auth is not None:
         hooks["gitlab"] = _gitlab_hooks(gitlab_auth, bot_name)
     return hooks
+
+
+async def _ignore_marker_names(auth: Any, bot_name: str, body: str) -> list[str]:
+    """The handles an ``@<handle> ignore`` marker in ``body`` may name.
+
+    An MR can opt out under the bot's real account name, not only ``bot_name``.
+    When that identity cannot be resolved and the text holds an ignore marker
+    for some other handle, it may be ours: raise (the row stays and is tried
+    again) rather than send the diff to the model.
+    """
+    import re
+
+    from mira.platforms.mentions import mention_names
+
+    identity = None
+    with contextlib.suppress(Exception):
+        identity = await auth.get_bot_identity()
+    names = mention_names(bot_name, identity)
+    if identity is None:
+        known = {n.lower() for n in names}
+        handles = re.findall(
+            r"@([^\s@]+)[ \t]+ignore\b", body if isinstance(body, str) else "", re.IGNORECASE
+        )
+        if any(h.lower() not in known for h in handles):
+            raise RuntimeError("bot identity unknown")
+    return names
 
 
 async def _post_notice(provider: Any, entry: Deferral, bot_name: str) -> None:
@@ -958,7 +1035,6 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
         from mira import review_job_runner as runner
         from mira.platforms.base_branch_policy import repo_policy_json_strict
         from mira.platforms.github.webhook import PR_FAILED, PR_NOT_RUN, handle_pull_request
-        from mira.platforms.mentions import mention_names
 
         provider = _provider(entry)
         ref = await provider.get_open_pr(entry.owner, entry.repo, entry.pr_number)
@@ -969,10 +1045,7 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
         # of reading as "no filters".
         cfg = load_config(require_dashboard=True)
         repo_policy = repo_policy_json_strict(entry.owner, entry.repo, "github")
-        try:
-            names = mention_names(bot_name, await app_auth.get_bot_identity())
-        except Exception:  # noqa: BLE001
-            names = [bot_name]
+        names = await _ignore_marker_names(app_auth, bot_name, ref.body or "")
         if runner._policy_reason(
             ref,
             entry.owner,
@@ -1023,7 +1096,7 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
         base_branch_is_filtered,
         repo_policy_json_strict,
     )
-    from mira.platforms.mentions import mention_names
+    from mira.platforms.mentions import author_is_filtered
     from mira.providers import create_provider
 
     async def _provider() -> Any:
@@ -1053,11 +1126,8 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             return False
         if not info.head_sha or info.head_sha != entry.head_sha:
             return False
-        try:
-            names = mention_names(bot_name, await auth.get_bot_identity())
-        except Exception:  # noqa: BLE001
-            names = [bot_name]
         body = info.description or ""
+        names = await _ignore_marker_names(auth, bot_name, body)
         if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", body, re.IGNORECASE) for n in names):
             return False
         # A maintainer who paused the MR while it was parked meant it. Labels
@@ -1068,10 +1138,17 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             return False
         # Read strictly: an unreadable policy raises (the row stays) instead of
         # reading as "no filters".
+        cfg = load_config(require_dashboard=True)
+        # The author filters judge the event's sender (stored with the row),
+        # as the GitHub replay does; with filters on, an unknown sender is not
+        # reviewed.
+        filters = (cfg.filter.allowed_authors, cfg.filter.blocked_authors)
+        if any(filters) and (not entry.sender or author_is_filtered(entry.sender, *filters)):
+            return False
         if base_branch_is_filtered(
             f"{entry.owner}/{entry.repo}",
             info.base_branch,
-            load_config(require_dashboard=True),
+            cfg,
             repo_policy_json_strict(entry.owner, entry.repo, "gitlab"),
         ):
             return False

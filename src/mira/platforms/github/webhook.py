@@ -15,7 +15,7 @@ from datetime import datetime
 from functools import partial
 from typing import Any, Protocol
 
-from mira import review_jobs
+from mira import llm_outage, review_jobs
 from mira.config import load_config
 from mira.core.review_retry import (
     RetryAttempt,
@@ -927,7 +927,8 @@ async def handle_pull_request(
                 job_id, exc, unclaimed_since=claim_tried if unclaimed else None
             )
         logger.exception("Error handling pull_request event")
-        if pr_url:
+        # A review parked for a retry after a model outage is not a final failure.
+        if pr_url and not llm_outage.is_parked(exc):
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event
 
             await dispatch_event(

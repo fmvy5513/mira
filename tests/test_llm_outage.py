@@ -453,10 +453,17 @@ class TestWorker:
             await lo.tick(db, _hooks(), cfg=CFG, probe=_probe((True, "")))
         assert sent == [LLM_RECOVERED]
 
-    async def test_unknown_platform_is_dropped(self, db):
+    async def test_a_platform_without_hooks_is_left_for_the_worker_that_has_them(self, db):
         _defer(db, platform="gitlab")
-        stats = await lo.tick(db, _hooks(), cfg=CFG, probe=_probe((True, "")))
-        assert stats["dropped"] == 1 and lo.count_deferrals(db) == 0
+        _defer(db, number=2, platform="gitlab", now=time.time() - 3 * 86400)
+        hooks = _hooks()
+        probe = _probe((True, ""))
+        stats = await lo.tick(db, hooks, cfg=CFG, probe=probe)
+        assert stats["dropped"] == 0 and stats["expired"] == 0
+        assert lo.count_deferrals(db) == 2
+        hooks["github"].redispatch.assert_not_awaited()
+        hooks["github"].expire.assert_not_awaited()
+        assert probe.calls  # health probing does not depend on the platform filter
 
 
 # ── platform hooks ──────────────────────────────────────────────────────
@@ -1678,3 +1685,234 @@ class TestRound6:
             hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
             with pytest.raises(LLMError):
                 await hooks["gitlab"].redispatch(entry)
+
+
+class TestRound7:
+    async def test_run_forever_rechecks_enabled_after_the_sleep(self):
+        import asyncio
+
+        configs = iter(
+            [
+                MiraConfig(outage=OutageConfig(enabled=True)),  # before the sleep
+                MiraConfig(outage=OutageConfig(enabled=False)),  # after it
+            ]
+        )
+        sleeps: list[float] = []
+
+        async def sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 2:
+                raise asyncio.CancelledError
+
+        tick = AsyncMock(return_value={"expired": 0, "retried": 0, "probe_failed": 0})
+        with (
+            patch.object(lo, "load_config", lambda *a, **k: next(configs)),
+            patch.object(lo, "tick", tick),
+            patch.object(lo, "_app_db", return_value=MagicMock()),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await lo.run_forever({}, sleep=sleep)
+        tick.assert_not_awaited()
+
+    async def test_the_claim_is_renewed_while_a_replay_runs(self, db, monkeypatch):
+        import asyncio
+
+        monkeypatch.setattr(lo, "CLAIM_RENEW_SECONDS", 0.05)
+        _defer(db)
+        seen: list[float] = []
+
+        async def redispatch(entry):
+            await asyncio.sleep(0.02)
+            first = db._sqlite_conn.execute("SELECT claimed_at FROM review_deferrals").fetchone()[0]
+            await asyncio.sleep(0.2)
+            seen.extend(
+                [
+                    first,
+                    db._sqlite_conn.execute("SELECT claimed_at FROM review_deferrals").fetchone()[
+                        0
+                    ],
+                ]
+            )
+            return True
+
+        await lo.tick(db, _hooks(redispatch=redispatch), cfg=CFG, probe=_probe((True, "")))
+        assert seen[1] > seen[0]
+
+    def test_renew_and_delete_need_the_claim_token(self, db):
+        _defer(db)
+        entry = lo.list_deferrals(db)[0]
+        assert lo.claim_deferral(db, entry, "mine")
+        assert not lo.renew_claim(db, entry, "other")
+        assert lo.renew_claim(db, entry, "mine")
+        assert not lo.remove_deferral(db, entry.id, entry.epoch, "other")
+        assert lo.remove_deferral(db, entry.id, entry.epoch, "mine")
+
+    @patch("mira.platforms.handlers.ReviewEngine")
+    @patch("mira.platforms.handlers.create_llm")
+    @patch("mira.platforms.handlers.load_config")
+    @pytest.mark.parametrize("stored", [True, False])
+    async def test_a_parked_exception_is_marked_final_only_when_stored(
+        self, mock_config, _llm, engine_cls, stored
+    ):
+        from mira.platforms.handlers import run_pr_review
+
+        mock_config.return_value = MagicMock()
+        engine_cls.return_value = engine = AsyncMock()
+        engine.review_pr = AsyncMock(side_effect=_all_failed())
+        with (
+            patch.object(lo, "on_review_outage", new=AsyncMock(return_value=stored)),
+            pytest.raises(LLMError) as raised,
+        ):
+            await run_pr_review(
+                MagicMock(),
+                "o",
+                "r",
+                1,
+                "https://example.test/o/r/pull/1",
+                False,
+                "mira",
+                expected_head_sha="a" * 40,
+            )
+        assert lo.is_parked(raised.value) is stored
+
+    @pytest.mark.parametrize("parked", [True, False])
+    async def test_github_handler_sends_review_failed_only_for_a_final_failure(self, parked):
+        from mira.platforms.github import webhook
+
+        payload = {
+            "pull_request": {"number": 5, "title": "t", "head": {"sha": "a" * 40}},
+            "repository": {"owner": {"login": "o"}, "name": "r", "private": False},
+            "installation": {"id": 7},
+            "sender": {"login": "u"},
+        }
+        exc = _all_failed()
+        if parked:
+            lo.mark_parked(exc)
+        dispatch = AsyncMock()
+        with (
+            patch.object(webhook, "run_with_retry", AsyncMock(side_effect=exc)),
+            patch.object(webhook, "create_provider", return_value=MagicMock()),
+            patch.object(webhook, "_record_pr_contribution"),
+            patch("mira.outbound_webhooks.dispatch_event", new=dispatch),
+        ):
+            await webhook.handle_pull_request(payload, MagicMock(), "mira")
+        assert dispatch.await_count == (0 if parked else 1)
+
+    def _gl_entry(self, **kw):
+        return TestHooksRound1()._entry(platform="gitlab", **kw)
+
+    def _gl_auth(self, identity="mira-bot"):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=identity)
+        return auth
+
+    def _gl_info(self, description=""):
+        return PRInfo(
+            title="t",
+            description=description,
+            base_branch="main",
+            head_branch="f",
+            url="u",
+            number=5,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+            pr_state="open",
+            labels=[],
+        )
+
+    async def _gl_replay(self, entry, auth, info, cfg=None):
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(return_value=info)
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", return_value=cfg or MiraConfig()),
+            patch("mira.platforms.base_branch_policy.repo_policy_json_strict", return_value=None),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock()) as review,
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            try:
+                outcome = await hooks["gitlab"].redispatch(entry)
+            except RuntimeError as exc:
+                outcome = exc
+        return outcome, review
+
+    async def test_gitlab_unresolved_identity_with_an_ignore_marker_keeps_the_row(self):
+        info = self._gl_info("please @mira-bot ignore this")
+        outcome, review = await self._gl_replay(self._gl_entry(), self._gl_auth(None), info)
+        assert isinstance(outcome, RuntimeError)
+        review.assert_not_awaited()
+        # With the identity known, the same marker ends the replay.
+        outcome, review = await self._gl_replay(self._gl_entry(), self._gl_auth(), info)
+        assert outcome is False
+        review.assert_not_awaited()
+        # No marker at all: an unresolved identity does not block the review.
+        outcome, review = await self._gl_replay(
+            self._gl_entry(), self._gl_auth(None), self._gl_info("plain text")
+        )
+        assert outcome is True
+        review.assert_awaited_once()
+
+    async def test_github_unresolved_identity_with_an_ignore_marker_keeps_the_row(self):
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(
+            return_value=MagicMock(
+                head_sha="a" * 40,
+                author="someone",
+                labels_known=True,
+                labels=[],
+                base_ref="main",
+                body="@mira-bot ignore",
+            )
+        )
+        auth = TestPlatformHooks()._app_auth()
+        handler = AsyncMock(return_value="reviewed")
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", return_value=MiraConfig()),
+            patch("mira.platforms.base_branch_policy.repo_policy_json_strict", return_value=None),
+            patch("mira.platforms.github.webhook.handle_pull_request", handler),
+        ):
+            hooks = lo.build_hooks(app_auth=auth, bot_name="mira")
+            with pytest.raises(RuntimeError):
+                await hooks["github"].redispatch(TestPlatformHooks()._entry())
+        handler.assert_not_awaited()
+
+    async def test_gitlab_replay_rechecks_the_stored_sender_against_author_filters(self):
+        from mira.config import FilterConfig
+
+        auth, info = self._gl_auth(), self._gl_info()
+        cfg = MiraConfig(filter=FilterConfig(blocked_authors=["blocked-user"]))
+        outcome, review = await self._gl_replay(self._gl_entry(sender="fine-user"), auth, info, cfg)
+        assert outcome is True and review.await_count == 1
+        outcome, review = await self._gl_replay(
+            self._gl_entry(sender="blocked-user"), auth, info, cfg
+        )
+        assert outcome is False
+        review.assert_not_awaited()
+        # Filters on and the sender unknown: not guessed (the author is not used).
+        outcome, review = await self._gl_replay(self._gl_entry(sender=""), auth, info, cfg)
+        assert outcome is False
+        review.assert_not_awaited()
+        # No filters: an unknown sender is fine.
+        outcome, review = await self._gl_replay(self._gl_entry(sender=""), auth, info)
+        assert outcome is True
+
+    async def test_gitlab_bot_identity_failure_is_not_cached(self):
+        import httpx
+
+        from mira.platforms.gitlab.auth import GitLabTokenAuth
+
+        auth = GitLabTokenAuth("tok")
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        ok = MagicMock(status_code=200)
+        ok.json.return_value = {"username": "mira-bot"}
+        client.get = AsyncMock(side_effect=[httpx.ConnectTimeout("x"), ok])
+        with patch("httpx.AsyncClient", return_value=client):
+            assert await auth.get_bot_identity() is None
+            assert await auth.get_bot_identity() == "mira-bot"
+            assert await auth.get_bot_identity() == "mira-bot"
+        assert client.get.await_count == 2
