@@ -179,12 +179,26 @@ async def test_a_diff_still_being_prepared_is_transient(pending):
 
     data = version()
     if pending == "collecting":
-        data["state"] = "preparing"
+        data["state"] = "empty"
         data["diffs"] = []
     provider, _ = provider_for(data=data, versions=[] if pending == "no_version" else None)
     with pytest.raises(ProviderError) as info:
         await provider.get_pr_diff(pr())
     assert is_transient_error(info.value)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_non_collected_state_is_not_retried():
+    # Only GitLab's initial "empty" state is pending; a finished state such
+    # as "without_files" is reported, not retried.
+    from mira.core.review_retry import is_transient_error
+
+    data = version()
+    data["state"] = "without_files"
+    provider, _ = provider_for(data=data)
+    with pytest.raises(ProviderError) as info:
+        await provider.get_pr_diff(pr())
+    assert not is_transient_error(info.value)
 
 
 @pytest.mark.asyncio

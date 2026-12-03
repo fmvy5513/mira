@@ -402,7 +402,7 @@ async def dispatch_gitlab_event(
     """
     project = payload.get("project") or {}
     project_owner, project_repo = _split_project_path(project.get("path_with_namespace", ""))
-    if project.get("visibility") == "internal" and project_owner and project_repo:
+    if project.get("visibility") in ("internal", "private") and project_owner and project_repo:
         # Before every filter and early exit: any event proves the project is
         # not public, and a stale "public" cache entry must not survive.
         mark_not_public(project_owner, project_repo)

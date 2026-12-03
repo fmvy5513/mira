@@ -602,6 +602,32 @@ class TestRetryFollowups:
         assert _finish_args(provider)[1] == "Code Review Incomplete"
 
     @pytest.mark.asyncio
+    async def test_permanent_security_failures_survive_a_partial_retry(
+        self, provider: AsyncMock
+    ) -> None:
+        refused = ChunkFailure(0, ["b.py"], "security pass blocked")
+        mixed = ReviewResult(
+            failed_chunks=[ChunkFailure(0, ["a.py"], "structured output failed")],
+            failed_paths=["a.py"],
+            security_failures=[refused],
+            total_chunks=1,
+        )
+
+        async def attempt(info: RetryAttempt) -> ReviewResult:
+            if info.number == 1:
+                return mixed
+            assert info.resume_paths == frozenset({"a.py"})
+            engine = _engine(provider, info)
+            engine._review_pr = AsyncMock(return_value=ReviewResult(total_chunks=1))  # type: ignore[method-assign]
+            return await engine.review_pr("https://github.com/o/r/pull/1")
+
+        result = await run_with_retry(
+            attempt, policy=_policy(), still_current=_always_current, sleep=_no_sleep
+        )
+        assert result is not None
+        assert result.security_failures == [refused]
+
+    @pytest.mark.asyncio
     async def test_abandoned_retry_runs_cleanup_callback(self) -> None:
         closed: list[int | None] = []
 

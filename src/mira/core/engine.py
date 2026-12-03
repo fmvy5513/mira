@@ -1143,10 +1143,17 @@ class ReviewEngine:
             key = "retrying" if self._retry_pending() and is_transient_error(exc) else "failure"
             await self._finish_check(pr_info, run_id, key, None, error=exc)
             raise
-        if self.retry_info is not None and self.retry_info.state.carried_failures:
+        if self.retry_info is not None and (
+            self.retry_info.state.carried_failures
+            or self.retry_info.state.carried_security_failures
+        ):
             # A resumed attempt reviewed only the retryable paths; failures a
             # retry cannot fix still count against the final outcome.
-            merge_carried_failures(result, self.retry_info.state.carried_failures)
+            merge_carried_failures(
+                result,
+                self.retry_info.state.carried_failures,
+                self.retry_info.state.carried_security_failures,
+            )
         await finish_delivery(result)
         await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
         return result

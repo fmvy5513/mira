@@ -53,6 +53,10 @@ def eligibility(
     }
 
 
+# GitLab's initial MergeRequestDiff state, before its diff is collected.
+_PENDING_DIFF_STATES = frozenset({"empty"})
+
+
 @dataclass(frozen=True, kw_only=True)
 class GitLabDeliverySession(DeliveryReviewSession):
     context: str
@@ -104,6 +108,23 @@ class DeliveryReviewMixin:
     def _delivery_key(self, pr_info: PRInfo) -> tuple:
         return pr_info.owner, pr_info.repo, pr_info.number, pr_info.head_sha
 
+    @staticmethod
+    def _require_collected_version(version: dict | None, data: dict | None, head_sha: str) -> None:
+        """Raise a transient error while GitLab is still preparing a diff.
+
+        A version not created yet, or one still in GitLab's initial ``empty``
+        state, is retried. Every other non-collected state is left to the
+        caller's completeness check.
+        """
+        if version is None:
+            raise ProviderError("MR diff version lookup failed: not created yet")
+        if (
+            data is not None
+            and data.get("head_commit_sha") == head_sha
+            and data.get("state") in _PENDING_DIFF_STATES
+        ):
+            raise ProviderError("MR diff version check failed: the diff is not collected yet")
+
     async def start_delivery_review(self, pr_info: PRInfo) -> GitLabDeliverySession | None:
         if not self.requires_full_delivery_review(pr_info):
             return None
@@ -126,9 +147,9 @@ class DeliveryReviewMixin:
         version = next(
             (entry for entry in versions if entry.get("head_commit_sha") == pr_info.head_sha), None
         )
-        if version is None:
-            raise ProviderError("The exact input diff version is unavailable")
+        self._require_collected_version(version, None, pr_info.head_sha)
         data = (await self._request("GET", f"{self._mr(pr_info)}/versions/{version['id']}")).json()
+        self._require_collected_version(version, data, pr_info.head_sha)
         diffs = data.get("diffs")
         if (
             data.get("head_commit_sha") != pr_info.head_sha

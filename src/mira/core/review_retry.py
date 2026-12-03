@@ -97,6 +97,8 @@ class RetryState:
     # Failures a retry cannot fix (e.g. chunk budget): carried forward so the
     # final outcome still reports them as incomplete.
     carried_failures: list[ChunkFailure] = field(default_factory=list)
+    # The same for the security pass (an over-budget hunk, a refusal).
+    carried_security_failures: list[ChunkFailure] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -176,8 +178,30 @@ def non_retryable_failures(result: object) -> list[ChunkFailure]:
     ]
 
 
-def merge_carried_failures(result: ReviewResult, carried: list[ChunkFailure]) -> None:
+def non_retryable_security_failures(result: object) -> list[ChunkFailure]:
+    """Security-pass failures a retry cannot fix."""
+    from mira.models import ReviewResult
+
+    if not isinstance(result, ReviewResult):
+        return []
+    return [
+        f
+        for f in result.security_failures
+        if (f.reason or "").startswith(_PERMANENT_SECURITY_REASON_PREFIXES)
+    ]
+
+
+def merge_carried_failures(
+    result: ReviewResult,
+    carried: list[ChunkFailure],
+    security: list[ChunkFailure] | None = None,
+) -> None:
     """Add failures from earlier attempts to ``result`` (no duplicates)."""
+    known = {(tuple(f.paths), f.reason) for f in result.security_failures}
+    for f in security or []:
+        if (tuple(f.paths), f.reason) not in known:
+            known.add((tuple(f.paths), f.reason))
+            result.security_failures.append(f)
     seen = {(tuple(f.paths), f.reason) for f in result.failed_chunks}
     for f in carried:
         key = (tuple(f.paths), f.reason)
@@ -258,6 +282,7 @@ async def run_with_retry(
             reason = type(exc).__name__
         else:
             state.carried_failures = non_retryable_failures(result)
+            state.carried_security_failures = non_retryable_security_failures(result)
             paths = retryable_paths(result)
             if last or not paths:
                 return result
