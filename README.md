@@ -239,6 +239,12 @@ The sweep and recovery run inside the server process and assume a **single Mira
 instance**. With several instances, set `jobs.sweep_enabled: false` and
 `jobs.resume_on_startup: false` on all but one.
 
+When the database cannot save a review job, the webhook answers 503 and the
+review does not start. GitHub does not redeliver a failed delivery by itself:
+redeliver it from the App's **Recent Deliveries** once the database is back.
+With `review.review_on_synchronize` off, the sweep cannot pick up such a PR,
+because no saved job shows that an event accepted its head.
+
 → Full schema and every key: [Configuration docs](https://docs.miracode.ai/configuration).
 
 For code-index summaries over an OpenAI-compatible Chat or Responses endpoint,

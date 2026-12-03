@@ -35,9 +35,22 @@ _SAFE_BOT_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
 def _json_status(status: str) -> Response:
+    # "unavailable": the event was not accepted (its job could not be saved).
+    # GitHub does not redeliver a failed delivery by itself: the 503 marks it
+    # failed in the App's "Recent Deliveries", where it can be redelivered
+    # once the database is back (see docs: review jobs).
+    code = 503 if status == "unavailable" else 200
     return Response(
-        content=f'{{"status": "{status}"}}', status_code=200, media_type="application/json"
+        content=f'{{"status": "{status}"}}', status_code=code, media_type="application/json"
     )
+
+
+async def _run_llm_health_probe() -> None:
+    from mira.config import load_config
+    from mira.dashboard.models_config import llm_config_for
+    from mira.llm.health_probe import run_forever
+
+    await run_forever(lambda: llm_config_for("review", load_config().llm))
 
 
 def create_app(
@@ -142,7 +155,20 @@ def create_app(
                 )
             )
 
+        # Daily tiny request to every configured model endpoint; the results
+        # are read at GET /api/llm-health. Never touches /health.
+        probe_task = asyncio.create_task(_run_llm_health_probe())
+        probe_task.add_done_callback(
+            lambda t: (
+                logger.warning("LLM health probe stopped (%s)", type(t.exception()).__name__)
+                if not t.cancelled() and t.exception()
+                else None
+            )
+        )
+
         yield
+        if not probe_task.done():
+            probe_task.cancel()
         if jobs_task is not None and not jobs_task.done():
             jobs_task.cancel()
         if backfill_task is not None and not backfill_task.done():

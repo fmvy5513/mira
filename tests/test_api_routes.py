@@ -37,6 +37,7 @@ EXPECTED_ROUTES = {
     ("/api/indexing/estimate", "GET"),
     ("/api/indexing/status", "GET"),
     ("/api/learned-rules", "GET"),
+    ("/api/llm-health", "GET"),
     ("/api/learned-rules", "POST"),
     ("/api/learned-rules/{rule_id}", "DELETE"),
     ("/api/learned-rules/{rule_id}", "GET"),

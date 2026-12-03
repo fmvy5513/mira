@@ -607,7 +607,8 @@ class TestRetryFollowups:
         result = await engine.review_pr("https://github.com/o/r/pull/1")
         assert result.superseded
         provider.post_review.assert_not_awaited()
-        assert _finish_args(provider)[0] == "neutral"
+        # Not neutral: a superseded commit must not read as reviewed.
+        assert _finish_args(provider)[0] == "cancelled"
 
     @pytest.mark.asyncio
     async def test_superseded_head_closes_the_check_of_the_old_commit(
@@ -760,11 +761,158 @@ class TestRetryFollowups:
             patch("mira.platforms.github.webhook.run_pr_review", review),
             patch("mira.platforms.github.webhook.create_provider", return_value=gh),
             patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+            # The retry re-reads the policy strictly (dashboard + per-repo).
             patch(
-                "mira.platforms.github.webhook.base_branch_is_filtered_for_repo",
+                "mira.platforms.github.webhook.base_branch_is_filtered",
                 return_value=True,
             ),
+            patch("mira.platforms.github.webhook.repo_policy_json_strict", return_value=""),
             patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
         ):
             await handle_pull_request(_payload(), app_auth, "mira")
+        assert review.await_count == 1
+
+
+# -- follow-up: cancelled conclusions, thread resolution, job ownership --------
+
+
+class TestFollowups2:
+    @pytest.mark.asyncio
+    async def test_head_moved_during_verification_resolves_nothing(
+        self, provider: AsyncMock
+    ) -> None:
+        import dataclasses
+
+        first = provider.get_pr_info.return_value
+        moved = dataclasses.replace(first, head_sha="newsha")
+        provider.get_pr_info.side_effect = [first, first, moved]
+        provider.get_pr_diff.return_value = "diff --git a/x b/x" + chr(10)
+        engine = _engine(provider)
+        engine.bot_name = "mira"
+        calls: list[str] = []
+
+        async def fake_resolve(*_a, before_resolve=None, **_k):
+            await before_resolve()
+            calls.append("resolved")
+            return 0, 0, [], []
+
+        with patch("mira.core.engine.resolve_verified_threads", side_effect=fake_resolve):
+            result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.superseded
+        assert calls == []
+        assert _finish_args(provider)[0] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_threads_read_at_the_head_commit_and_recheck_before_resolving(self) -> None:
+        from mira.core import threads as threads_mod
+        from mira.models import UnresolvedThread
+
+        prov = AsyncMock()
+        prov.get_unresolved_bot_threads.return_value = [
+            UnresolvedThread(thread_id="T1", path="a.py", line=1, body="b")
+        ]
+        prov.get_file_content.return_value = "x"
+        info = PRInfo("t", "", "main", "feat", "u", 1, "o", "r", head_sha="abc")
+        check = AsyncMock(side_effect=RuntimeError("moved"))
+        with (
+            patch.object(threads_mod, "verify_fixes", AsyncMock(return_value=["T1"])),
+            pytest.raises(RuntimeError),
+        ):
+            await threads_mod.resolve_verified_threads(
+                prov, MagicMock(), info, "mira", False, before_resolve=check
+            )
+        assert prov.get_file_content.await_args.args[2] == "abc"
+        prov.resolve_threads.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dropped_retry_cancels_the_held_check(self, app_auth: AsyncMock) -> None:
+        # First attempt holds a check and fails transiently; the PR opts out
+        # during the backoff. The check must not end as a pass.
+        async def failing(*_a, retry, **_k):
+            retry.state.check_run_id = 77
+            raise TimeoutError()
+
+        gh = AsyncMock()
+        gh.get_pr_info.return_value = PRInfo(
+            "t", "@mira ignore", "main", "f", "u", 42, "o", "r", head_sha="sha-1"
+        )
+        with (
+            patch("mira.platforms.github.webhook.run_pr_review", side_effect=failing),
+            patch("mira.platforms.github.webhook.create_provider", return_value=gh),
+            patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            await handle_pull_request(_payload(), app_auth, "mira")
+        assert gh.finish_check_run.await_args.args[1:3] == (77, "cancelled")
+
+    @pytest.mark.asyncio
+    async def test_duplicate_handler_does_not_close_the_shared_job(
+        self, app_auth: AsyncMock
+    ) -> None:
+        from mira import review_jobs
+
+        complete = MagicMock()
+        with (
+            patch.object(review_jobs, "start_from_payload", return_value=(5, review_jobs.SHARED)),
+            patch.object(review_jobs, "complete_job", complete),
+            patch("mira.platforms.github.webhook.run_with_retry", AsyncMock(return_value=None)),
+            patch("mira.platforms.github.webhook.create_provider", return_value=AsyncMock()),
+            patch("mira.platforms.github.webhook.load_config", return_value=_fast_config()),
+        ):
+            await handle_pull_request(_payload(), app_auth, "mira", job_id=5)
+        complete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_closed_job_is_not_reviewed(self, app_auth: AsyncMock) -> None:
+        from mira import review_jobs
+
+        review = AsyncMock()
+        with (
+            patch.object(review_jobs, "start_from_payload", return_value=(5, review_jobs.CLOSED)),
+            patch("mira.platforms.github.webhook.run_with_retry", review),
+        ):
+            await handle_pull_request(_payload(), app_auth, "mira", job_id=5)
+        review.assert_not_awaited()
+
+
+class TestReviewRound3:
+    @pytest.mark.asyncio
+    async def test_recheck_runs_when_nothing_was_verified(self) -> None:
+        from mira.core import threads as threads_mod
+        from mira.models import UnresolvedThread
+
+        prov = AsyncMock()
+        prov.get_unresolved_bot_threads.return_value = [
+            UnresolvedThread(thread_id="T1", path="a.py", line=1, body="b")
+        ]
+        prov.get_file_content.return_value = "x"
+        info = PRInfo("t", "", "main", "feat", "u", 1, "o", "r", head_sha="abc")
+        check = AsyncMock(side_effect=RuntimeError("moved"))
+        with (
+            patch.object(threads_mod, "verify_fixes", AsyncMock(return_value=[])),
+            pytest.raises(RuntimeError),
+        ):
+            await threads_mod.resolve_verified_threads(
+                prov, MagicMock(), info, "mira", False, before_resolve=check
+            )
+        check.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unknown_sender_cannot_authorize_a_retry(self, app_auth: AsyncMock) -> None:
+        review = AsyncMock(side_effect=TimeoutError())
+        gh = AsyncMock()
+        gh.get_pr_info.return_value = PRInfo(
+            "t", "", "main", "f", "u", 42, "o", "r", head_sha="sha-1"
+        )
+        cfg = _fast_config()
+        cfg.filter.allowed_authors = ["dev"]
+        payload = _payload()
+        payload["sender"] = {"login": ""}
+        with (
+            patch("mira.platforms.github.webhook.run_pr_review", review),
+            patch("mira.platforms.github.webhook.create_provider", return_value=gh),
+            patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+            patch("mira.outbound_webhooks.dispatch_event", new_callable=AsyncMock),
+        ):
+            await handle_pull_request(payload, app_auth, "mira")
         assert review.await_count == 1
