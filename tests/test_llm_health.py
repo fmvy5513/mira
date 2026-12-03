@@ -753,3 +753,7 @@ def test_bedrock_inference_timeout_408_is_a_timeout():
     with pytest.raises(LLMError) as info:
         provider._handle_api_error(ClientError("ModelTimeoutException"), "m")
     assert describe_failure(info.value)[:2] == (408, "timeout")
+
+
+def test_http_504_gateway_timeout_is_a_timeout():
+    assert describe_failure(_err(504))[:2] == (504, "timeout")
