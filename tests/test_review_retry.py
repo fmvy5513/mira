@@ -910,6 +910,7 @@ class TestRetryFollowups:
         # The resume is bound to the target its path list belongs to ...
         assert engines[0]._review_only_paths == {"b.py"}
         assert engines[0].expected_base_branch == "main"
+        assert engines[0].expected_head_sha == "a" * 40
         # ... and a superseded resume falls through to a full review.
         engines[1].review_pr.assert_awaited_once()
         assert not isinstance(getattr(engines[1], "_review_only_paths", None), set)
@@ -931,6 +932,105 @@ class TestRetryFollowups:
         db.get_repo_any_platform.return_value = []
         assert dependent_private_any_platform(db, "o/r") is None
         assert dependent_private_any_platform(db, "no-slash") is None
+
+    async def _stale_review_rest(self, app_db, allowed: list[bool]):  # noqa: ANN001, ANN202
+        """review-rest with a path list saved at head A while the PR is at B."""
+        from mira.dashboard.db import PRReviewProgress
+
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="https://github.com/o/r/pull/996",
+            number=996,
+            owner="o",
+            repo="r",
+            head_sha="b" * 40,
+        )
+        app_db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=996,
+                total_paths=["a.py", "b.py"],
+                reviewed_paths=["a.py"],
+                skipped_paths=["b.py"],
+                base_branch="main",
+                head_sha="a" * 40,
+            )
+        )
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = info
+        engine = MagicMock()
+        engine.review_pr = AsyncMock(return_value=ReviewResult(reviewed_files=2))
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(side_effect=allowed)),
+            patch("mira.platforms.handlers.create_llm", MagicMock()),
+            patch("mira.platforms.handlers.ReviewEngine", return_value=engine) as built,
+            patch("mira.dashboard.models_config.llm_config_for", MagicMock()),
+        ):
+            await run_pr_command(provider, "o", "r", 996, info.url, "review-rest", "alice", "mira")
+        return engine, built, provider
+
+    @pytest.mark.asyncio
+    async def test_stale_path_list_is_dropped_for_a_forced_full_review(self, app_db) -> None:  # noqa: ANN001
+        engine, built, _ = await self._stale_review_rest(app_db, [True, True])
+        engine.review_pr.assert_awaited_once()
+        # The list saved at the older head is not applied to the newer one,
+        # and the fallback cannot narrow to an incremental compare.
+        assert not isinstance(engine._review_only_paths, set)
+        assert engine._force_full_diff is True
+
+    @pytest.mark.asyncio
+    async def test_fallback_to_full_review_needs_the_review_permission(self, app_db) -> None:  # noqa: ANN001
+        engine, built, provider = await self._stale_review_rest(app_db, [True, False])
+        built.assert_not_called()
+        engine.review_pr.assert_not_awaited()
+        assert any("not allowed" in call.args[1] for call in provider.post_comment.await_args_list)
+
+    def test_progress_is_carried_only_within_one_head(self) -> None:
+        from mira.core.engine import carried_progress
+        from mira.dashboard.db import PRReviewProgress
+
+        prior = PRReviewProgress(
+            owner="o",
+            repo="r",
+            pr_number=1,
+            total_paths=["a.py", "b.py"],
+            reviewed_paths=["a.py"],
+            skipped_paths=["b.py"],
+            base_branch="main",
+            head_sha="a" * 40,
+        )
+        assert carried_progress(prior, "a" * 40) == ({"a.py"}, {"b.py"})
+        # a.py may have changed since head A: its coverage is not relabelled.
+        assert carried_progress(prior, "b" * 40) == (set(), set())
+        assert carried_progress(None, "a" * 40) == (set(), set())
+        prior.head_sha = ""
+        assert carried_progress(prior, "") == (set(), set())
+
+    def test_private_visibility_needs_both_sources(self) -> None:
+        from mira.core.engine import reviewed_repo_private
+
+        assert reviewed_repo_private(False, True) is False
+        assert reviewed_repo_private(True, False) is False
+        assert reviewed_repo_private(True, True) is True
+        # A webhook default of "private" alone names no private dependents.
+        assert reviewed_repo_private(True, None) is None
+        assert reviewed_repo_private(None, True) is True
+        assert reviewed_repo_private(None, None) is None
+
+    def test_dependent_lookup_splits_nested_groups_at_the_last_slash(self) -> None:
+        from types import SimpleNamespace
+
+        from mira.core.engine import dependent_private_any_platform
+
+        db = MagicMock()
+        db.get_repo_any_platform.return_value = [SimpleNamespace(private=False)]
+        assert dependent_private_any_platform(db, "group/sub/project") is False
+        db.get_repo_any_platform.assert_called_once_with("group/sub", "project")
 
     def test_engine_keys_every_progress_read_and_write_to_the_target(self) -> None:
         # Each engine call that reads or records review progress must pass

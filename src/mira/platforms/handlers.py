@@ -354,46 +354,49 @@ async def run_pr_command(
         return
 
     progress = None
+    # Set when review-rest cannot resume and a full review must run instead.
+    rest_fallback = False
+    pr_info_now = None
     if is_review_rest:
         from mira.dashboard.api import _app_db
 
         try:
             # Progress recorded against another target branch describes a
             # different diff; resuming it would skip files the new diff has.
-            base = (await provider.get_pr_info(pr_url)).base_branch
+            pr_info_now = await provider.get_pr_info(pr_url)
             progress = _app_db.get_pr_review_progress(
-                owner, repo, number, platform=platform, base_branch=base
+                owner, repo, number, platform=platform, base_branch=pr_info_now.base_branch
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("review-rest on %s: progress unverifiable: %s", pr_url, exc)
             progress = None
-        if not progress:
+        if not progress or pr_info_now is None:
             # Nothing recorded for this target (e.g. the earlier attempt raised
             # before saving progress, or the PR was retargeted): there is
             # nothing to resume, so run a full review.
             logger.info("review-rest on %s has no recorded progress; full review", pr_url)
+            rest_fallback = True
+        elif (
+            pr_info_now.base_branch != progress.base_branch
+            or not progress.head_sha
+            or pr_info_now.head_sha != progress.head_sha
+        ):
+            # Retargeted or pushed since the progress was recorded (or its head
+            # is unknown): both its coverage and its path list are of another
+            # diff, so review the current one.
+            logger.info("review-rest on %s: PR changed since progress; full review", pr_url)
+            rest_fallback = True
+        if rest_fallback:
             is_review_rest = False
-            is_review = True
+            progress = None
 
     if is_review_rest and progress is not None and not progress.skipped_paths:
-        pr_info_for_reply = await provider.get_pr_info(pr_url)
-        if (
-            pr_info_for_reply.base_branch != progress.base_branch
-            or not progress.head_sha
-            or pr_info_for_reply.head_sha != progress.head_sha
-        ):
-            # Retargeted or pushed since the coverage was recorded (or its head
-            # is unknown): it is of another diff, so review the current one.
-            logger.info("review-rest on %s: PR changed since coverage; full review", pr_url)
-            is_review_rest = False
-            is_review = True
-        else:
-            await provider.post_comment(
-                pr_info_for_reply,
-                f"> @{actor}: nothing left to review — every file in this "
-                "PR has already been covered. 🎉",
-            )
-            return
+        await provider.post_comment(
+            pr_info_now,
+            f"> @{actor}: nothing left to review — every file in this "
+            "PR has already been covered. 🎉",
+        )
+        return
 
     if is_review_rest and progress is not None:
         engine = ReviewEngine(
@@ -408,6 +411,9 @@ async def run_pr_command(
         # The path list belongs to this target: a retarget makes the engine
         # return superseded instead of reviewing the new diff through it.
         engine.expected_base_branch = progress.base_branch
+        # ... and to the head it was recorded at: a push after the check above
+        # also returns superseded.
+        engine.expected_head_sha = progress.head_sha
         if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
             logger.info("Review already in progress for %s, skipping", pr_url)
             await _reply_to_command(provider, pr_url, _manual_review_reply(None, actor, ""))
@@ -432,14 +438,35 @@ async def run_pr_command(
             )
             raise
         if getattr(result, "superseded", False):
-            # Retargeted after the progress was read: drop the stale path list
-            # and review the current target in full.
-            logger.info("review-rest on %s: target changed mid-review; full review", pr_url)
-            is_review = True
+            # Retargeted or pushed after the progress was read: drop the stale
+            # path list and review the current diff in full.
+            logger.info("review-rest on %s: PR changed mid-review; full review", pr_url)
+            rest_fallback = True
         else:
             await _reply_to_command(
                 provider, pr_url, _manual_review_reply(result, actor, f"@{bot_name}")
             )
+    if rest_fallback:
+        # A full review is its own command: allowed to resume is not allowed
+        # to review everything.
+        if not await is_command_allowed(
+            config,
+            "review",
+            actor,
+            provider=provider,
+            owner=owner,
+            repo=repo,
+            user_id=user_id,
+        ):
+            logger.info("review-rest on %s: full review not allowed for @%s", pr_url, actor)
+            await _reply_to_command(
+                provider,
+                pr_url,
+                f"> @{actor}: there is nothing to resume for the current revision, and a "
+                "full review needs the `review` command, which you are not allowed to run.",
+            )
+            return
+        is_review = True
     if is_review:
         engine = ReviewEngine(
             config=config,
@@ -449,6 +476,10 @@ async def run_pr_command(
             indexing_llm=indexing_llm,
             security_llm=security_llm,
         )
+        if rest_fallback:
+            # Nothing was resumed: an incremental compare from an older
+            # baseline would skip files that were never reviewed.
+            engine._force_full_diff = True  # type: ignore[attr-defined]
         if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
             logger.info("Review already in progress for %s, skipping", pr_url)
             await _reply_to_command(provider, pr_url, _manual_review_reply(None, actor, ""))

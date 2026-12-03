@@ -611,13 +611,39 @@ def dependent_private_any_platform(db: Any, name: str) -> bool | None:
     it is known public (False) only if every repo with that path, on any
     platform, is known public. Anything else is unknown (None).
     """
-    parts = name.split("/", 1)
+    # GitLab stores "group/sub/project" as owner "group/sub", repo "project".
+    parts = name.rsplit("/", 1)
     if len(parts) != 2:
         return None
     recs = db.get_repo_any_platform(*parts)
     if not recs or any(r.private is not False for r in recs):
         return None
     return False
+
+
+def carried_progress(prior: Any, head_sha: str) -> tuple[set[str], set[str]]:
+    """(reviewed, skipped) paths of ``prior`` that still hold at ``head_sha``.
+
+    Only progress recorded at this same head is carried: a file reviewed at
+    another head may have changed since.
+    """
+    if not prior or not prior.head_sha or prior.head_sha != head_sha:
+        return set(), set()
+    return set(prior.reviewed_paths), set(prior.skipped_paths)
+
+
+def reviewed_repo_private(attempt: bool | None, cached: bool | None) -> bool | None:
+    """Visibility of the reviewed repo for the blast-radius filter.
+
+    Public from either source wins. Private (which lets private dependents be
+    named) needs both to agree: the attempt's value can be a webhook default
+    or out of date. Anything else is unknown (None).
+    """
+    if attempt is None:
+        return cached
+    if attempt is False or cached is False:
+        return False
+    return True if cached is True else None
 
 
 class ReviewEngine:
@@ -1531,12 +1557,12 @@ class ReviewEngine:
                             def _dep_private(name: str) -> bool | None:
                                 return dependent_private_any_platform(_app_db, name)
 
-                            reviewed_private = self.repo_private
-                            if reviewed_private is None:
-                                reviewed = _app_db.get_repo(
-                                    pr_info.owner, pr_info.repo, platform=pr_info.platform
-                                )
-                                reviewed_private = reviewed.private if reviewed else None
+                            reviewed = _app_db.get_repo(
+                                pr_info.owner, pr_info.repo, platform=pr_info.platform
+                            )
+                            reviewed_private = reviewed_repo_private(
+                                self.repo_private, reviewed.private if reviewed else None
+                            )
                             kept = filter_blast_radius_for_visibility(
                                 dependents,
                                 reviewed_private,
@@ -1760,8 +1786,9 @@ class ReviewEngine:
                     platform=pr_info.platform,
                     base_branch=pr_info.base_branch,
                 )
-                prior_reviewed = set(prior.reviewed_paths) if prior else set()
-                prior_skipped = set(prior.skipped_paths) if prior else set()
+                # ... and so does progress for another head: a file reviewed
+                # there may have changed since, so its coverage is not carried.
+                prior_reviewed, prior_skipped = carried_progress(prior, pr_info.head_sha)
                 failed_paths = set(result.failed_paths)
                 new_reviewed = (prior_reviewed | set(result.reviewed_paths)) - failed_paths
                 # Failed paths are retryable exactly like size-skipped paths.
