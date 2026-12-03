@@ -1528,6 +1528,14 @@ class ReviewEngine:
                 if result.key_issues:
                     result.key_issues = _drop_orphan_key_issues(result.key_issues, kept)
 
+        if self.retry_info is not None:
+            # Failures an earlier attempt could not retry belong in this
+            # walkthrough too (merging again in review_pr is a no-op).
+            merge_carried_failures(
+                result,
+                self.retry_info.state.carried_failures,
+                self.retry_info.state.carried_security_failures,
+            )
         if result.walkthrough:
             unverified = (
                 result.unverified_findings if self.config.review.show_unverified_findings else []

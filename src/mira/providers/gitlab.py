@@ -86,6 +86,21 @@ def _build_unified_diff(changes: list[dict[str, Any]]) -> str:
     return "".join(p if p.endswith("\n") else p + "\n" for p in parts)
 
 
+# GitLab's numeric ``visibility_level`` (some webhook payloads carry only this).
+_VISIBILITY_LEVELS = {0: "private", 10: "internal", 20: "public"}
+
+
+def gitlab_visibility(project: dict) -> str | None:
+    """The project's visibility name, from ``visibility`` or ``visibility_level``."""
+    name = project.get("visibility")
+    if isinstance(name, str):
+        return name
+    level = project.get("visibility_level")
+    if isinstance(level, int) and not isinstance(level, bool):
+        return _VISIBILITY_LEVELS.get(level)
+    return None
+
+
 def gitlab_visibility_private(visibility: object) -> bool | None:
     """GitLab project visibility as a private flag.
 

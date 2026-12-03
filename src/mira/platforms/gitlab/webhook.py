@@ -35,7 +35,7 @@ from mira.platforms.mentions import (
     strip_mentions,
 )
 from mira.providers import create_provider
-from mira.providers.gitlab import gitlab_visibility_private
+from mira.providers.gitlab import gitlab_visibility, gitlab_visibility_private
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +106,7 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
     mr_url = attrs.get("url") or f"{project.get('web_url', '')}/-/merge_requests/{iid}"
     # A missing field is unknown, not private: the retry reads the project's
     # real visibility instead of trusting a default.
-    is_private = gitlab_visibility_private(project.get("visibility"))
+    is_private = gitlab_visibility_private(gitlab_visibility(project))
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.
@@ -402,7 +402,7 @@ async def dispatch_gitlab_event(
     """
     project = payload.get("project") or {}
     project_owner, project_repo = _split_project_path(project.get("path_with_namespace", ""))
-    if project.get("visibility") in ("internal", "private") and project_owner and project_repo:
+    if gitlab_visibility(project) in ("internal", "private") and project_owner and project_repo:
         # Before every filter and early exit: any event proves the project is
         # not public, and a stale "public" cache entry must not survive.
         mark_not_public(project_owner, project_repo)

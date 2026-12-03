@@ -2277,6 +2277,39 @@ class TestIncrementalDiff:
         mock_db.set_last_reviewed_sha.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_carried_security_failures_reach_the_walkthrough(self, monkeypatch):
+        """A retry's walkthrough reports an earlier attempt's refused security pass."""
+        from mira.core.engine import ReviewEngine
+        from mira.core.review_retry import RetryAttempt, RetryState
+        from mira.models import ChunkFailure, ReviewResult
+
+        mock_provider = self._provider_with_threads_and_compare(threads=[])
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="")
+        mock_db.get_repo = MagicMock(return_value=None)
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+        walkthrough = MagicMock()
+        walkthrough.to_markdown.return_value = "walkthrough"
+        monkeypatch.setattr("mira.core.engine._clamp_confidence_to_findings", MagicMock())
+
+        async def fake_internal(self, diff_text, **kwargs):
+            return ReviewResult(comments=[], summary="", walkthrough=walkthrough)
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        engine = ReviewEngine(
+            config=MiraConfig(),
+            llm=AsyncMock(),
+            provider=mock_provider,
+            bot_name="mira",
+        )
+        refused = ChunkFailure(chunk_index=0, paths=["b.py"], reason="security pass blocked")
+        engine.retry_info = RetryAttempt(
+            number=2, max_attempts=3, state=RetryState(carried_security_failures=[refused])
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+        assert walkthrough.to_markdown.call_args.kwargs["security_failures"] == [refused]
+
+    @pytest.mark.asyncio
     async def test_failed_security_pass_is_not_anchored(self, monkeypatch):
         """Files the security pass missed must be revisited on the next push."""
         from mira.core.engine import ReviewEngine

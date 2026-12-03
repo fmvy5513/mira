@@ -198,7 +198,7 @@ async def test_paused_label_skips_review(gitlab_auth):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("visibility", ["internal", "private"])
+@pytest.mark.parametrize("visibility", ["internal", "private", 0, 10])
 @pytest.mark.parametrize("action", ["close", "update"])
 async def test_filtered_internal_mr_event_still_marks_project_not_public(
     gitlab_auth, action, visibility
@@ -207,7 +207,12 @@ async def test_filtered_internal_mr_event_still_marks_project_not_public(
     from mira.platforms.gitlab import webhook as gw
 
     payload = _mr_payload(action=action)
-    payload["project"]["visibility"] = visibility
+    if isinstance(visibility, int):
+        # Some payloads carry only the numeric level.
+        del payload["project"]["visibility"]
+        payload["project"]["visibility_level"] = visibility
+    else:
+        payload["project"]["visibility"] = visibility
     tasks = MagicMock()
     with patch("mira.platforms.gitlab.webhook.mark_not_public") as mark:
         status = await gw.dispatch_gitlab_event(
