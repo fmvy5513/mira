@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from mira import llm_outage as lo
+from mira import llm_outage_store as lo_store
 from mira.config import MiraConfig, OutageConfig
 from mira.dashboard.db import AppDatabase
 from mira.exceptions import LLMError
@@ -1401,9 +1402,56 @@ class TestStateCompareAndSet:
                 real(db_, version, dict(state, failures=5))  # another server wrote first
             return real(db_, version, state)
 
-        with patch.object(lo, "_swap_state", racing):
+        with patch.object(lo_store, "_swap_state", racing):
             lo.note_failure(db, **kw)
         assert lo.load_state(db)["failures"] == 6
+
+
+class TestProbeRoundsAcrossServers:
+    """Every server on one database probes on its own timer; a failed round
+    counts once however many servers saw it."""
+
+    KW = {"error_class": "server_error", "endpoints": ["m"], "threshold": 2}
+
+    def test_a_second_server_in_the_same_round_is_not_counted(self, db):
+        assert lo.note_failure(db, now=1000.0, probe_window=450.0, **self.KW) is None
+        # Another server's probe a minute later: the same round.
+        assert lo.note_failure(db, now=1060.0, probe_window=450.0, **self.KW) is None
+        assert lo.load_state(db)["failures"] == 1
+
+    def test_the_next_round_counts_and_alerts(self, db):
+        lo.note_failure(db, now=1000.0, probe_window=450.0, **self.KW)
+        payload = lo.note_failure(db, now=1900.0, probe_window=450.0, **self.KW)
+        assert payload is not None and payload["failures"] == 2
+
+    def test_review_failures_are_always_counted(self, db):
+        lo.note_failure(db, now=1000.0, probe_window=450.0, **self.KW)
+        # An abandoned review (no window) right after the probe still counts.
+        assert lo.note_failure(db, now=1010.0, **self.KW) is not None
+
+    async def test_two_servers_ticking_together_count_one_round(self, db):
+        cfg = OutageConfig(probe_interval_minutes=15, alert_after_failures=2)
+        lo.defer_review(
+            db,
+            platform="github",
+            owner="o",
+            repo="r",
+            pr_number=1,
+            head_sha="h",
+            error_class="all_models_failed",
+        )
+
+        async def down() -> tuple[bool, str]:
+            return False, "server_error"
+
+        with patch.object(lo, "_dispatch", new=AsyncMock()) as sent:
+            await lo.tick(db, {}, cfg=cfg, probe=down, now=5000.0)
+            await lo.tick(db, {}, cfg=cfg, probe=down, now=5030.0)
+            assert lo.load_state(db)["failures"] == 1
+            sent.assert_not_awaited()
+            await lo.tick(db, {}, cfg=cfg, probe=down, now=5000.0 + 900)
+        assert lo.load_state(db)["failures"] == 2
+        sent.assert_awaited_once()
 
 
 # ── review round 4 ──────────────────────────────────────────────────────
