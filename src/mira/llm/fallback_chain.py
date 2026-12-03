@@ -24,11 +24,10 @@ from mira.config import FallbackModelConfig, LLMConfig
 from mira.exceptions import LLMError, StructuredOutputError
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.health import (
-    backup_key,
+    endpoint_key,
     failure_summary,
     ok_outcome,
     outcome_from_exception,
-    primary_key,
     registry,
 )
 
@@ -143,20 +142,23 @@ class FallbackChainProvider:
         _label, backup, provider = self._entries[index]
         if backup is None:
             config = getattr(provider, "config", None)
+            role = "primary"
             model = str(getattr(config, "model", "primary"))
-            return {
-                "key": primary_key(),
-                "role": "primary",
-                "model": model,
-                "api_style": str(getattr(config, "api_style", "") or ""),
-                "base_url": getattr(config, "base_url", None),
-            }
+            api_style = str(getattr(config, "api_style", "") or "")
+            base_url = getattr(config, "base_url", None)
+        else:
+            role, model, api_style, base_url = (
+                "backup",
+                backup.model,
+                backup.api_style,
+                backup.base_url,
+            )
         return {
-            "key": backup_key(backup.api_style, backup.model, backup.base_url),
-            "role": "backup",
-            "model": backup.model,
-            "api_style": backup.api_style,
-            "base_url": backup.base_url,
+            "key": endpoint_key(role, api_style, model, base_url),
+            "role": role,
+            "model": model,
+            "api_style": api_style,
+            "base_url": base_url,
         }
 
     def _note_call(self, index: int, exc: BaseException | None) -> None:
@@ -228,12 +230,11 @@ class FallbackChainProvider:
                 # backup must not answer what the primary's policy denied,
                 # and the endpoint stays usable for the next call.
                 if getattr(exc, "code", None) == "completion_blocked":
-                    # The endpoint answered; it is reachable.
-                    self._note_call(index, None)
+                    # Recorded as it happened (a refusal), without failover.
+                    self._note_call(index, exc)
                     raise
                 last = exc
-                # A model that answered in prose is reachable too.
-                self._note_call(index, None if isinstance(exc, StructuredOutputError) else exc)
+                self._note_call(index, exc)
                 # Prose instead of a tool call is about this request, not an
                 # outage: the endpoint stays usable for the next call.
                 if isinstance(exc, StructuredOutputError):

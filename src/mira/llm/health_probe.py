@@ -15,16 +15,16 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from datetime import timedelta
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.health import (
-    backup_key,
+    endpoint_key,
     failure_summary,
     ok_outcome,
     outcome_from_exception,
-    primary_key,
     registry,
 )
 
@@ -38,6 +38,8 @@ PROBE_DEADLINE_SECONDS = 45
 DEFAULT_INTERVAL_HOURS = 24.0
 FIRST_PROBE_DELAY_SECONDS = 60.0
 INTERVAL_ENV = "MIRA_LLM_HEALTH_PROBE_HOURS"
+# An endpoint nobody configures or calls for this long leaves the report.
+STALE_AFTER = timedelta(days=7)
 
 
 def probe_interval_hours() -> float:
@@ -88,7 +90,7 @@ async def probe_all(config: LLMConfig) -> None:
     base = _probe_config(config)
     targets: list[tuple[str, str, str, str, str | None, Callable[[], LLMProviderProtocol], str]] = [
         (
-            primary_key(),
+            endpoint_key("primary", config.api_style, config.model, config.base_url),
             "primary",
             config.model,
             config.api_style,
@@ -97,10 +99,25 @@ async def probe_all(config: LLMConfig) -> None:
             "",
         )
     ]
+    if config.fallback_model and config.fallback_model != config.model:
+        # The single legacy fallback_model: same connection, other model. The
+        # provider fails over to it by itself, so it needs its own probe.
+        legacy = base.model_copy(update={"model": config.fallback_model})
+        targets.append(
+            (
+                endpoint_key("backup", config.api_style, config.fallback_model, config.base_url),
+                "backup",
+                config.fallback_model,
+                config.api_style,
+                config.base_url,
+                lambda: build_or_unavailable(legacy, lambda: _create_single(legacy)),
+                "",
+            )
+        )
     for b in config.fallbacks:
         targets.append(
             (
-                backup_key(b.api_style, b.model, b.base_url),
+                endpoint_key("backup", b.api_style, b.model, b.base_url),
                 "backup",
                 b.model,
                 b.api_style,
@@ -109,7 +126,7 @@ async def probe_all(config: LLMConfig) -> None:
                 b.api_key_env if b.api_key is None else "",
             )
         )
-    registry.retain({t[0] for t in targets})
+    registry.prune({t[0] for t in targets}, STALE_AFTER)
     for key, role, model, api_style, base_url, build, key_env in targets:
         started = time.monotonic()
         try:
@@ -147,9 +164,13 @@ async def run_forever(
     await asyncio.sleep(first_delay)
     while True:
         try:
-            await probe_all(resolve_config())
+            # Config and dashboard-settings reads are synchronous: keep them
+            # off the event loop that serves webhooks and /health.
+            config = await asyncio.to_thread(resolve_config)
+            await probe_all(config)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.warning("LLM health probe round failed", exc_info=True)
+        except Exception as exc:
+            # The type only: a config error's text can quote the file.
+            logger.warning("LLM health probe round failed (%s)", type(exc).__name__)
         await asyncio.sleep(hours * 3600)

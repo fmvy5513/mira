@@ -155,7 +155,7 @@ def create_app(
         probe_task = asyncio.create_task(_run_llm_health_probe())
         probe_task.add_done_callback(
             lambda t: (
-                logger.warning("LLM health probe stopped: %s", t.exception())
+                logger.warning("LLM health probe stopped (%s)", type(t.exception()).__name__)
                 if not t.cancelled() and t.exception()
                 else None
             )

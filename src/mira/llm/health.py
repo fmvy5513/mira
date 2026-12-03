@@ -21,7 +21,7 @@ import asyncio
 import logging
 import threading
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -38,8 +38,44 @@ CATEGORIES = (
     "timeout",
     "network",
     "refused",
+    "bad_output",
     "unknown",
 )
+
+
+# Provider error identifiers (``error.code`` / ``error.type``) that are public,
+# documented names. Anything else a gateway sends is dropped: a value can pass
+# the identifier-shape check and still be an internal name or a credential.
+_PUBLIC_DETAIL_VALUES = frozenset(
+    {
+        "insufficient_quota",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "invalid_api_key",
+        "invalid_request_error",
+        "authentication_error",
+        "permission_error",
+        "not_found_error",
+        "model_not_found",
+        "server_error",
+        "api_error",
+        "overloaded_error",
+        "context_length_exceeded",
+        "billing_not_active",
+        "unsupported_value",
+        "unsupported_parameter",
+    }
+)
+
+
+def _public_detail(detail: object) -> str | None:
+    """``code: x`` / ``type: x`` only when x is a known public identifier."""
+    if not isinstance(detail, str):
+        return None
+    key, _, value = detail.partition(": ")
+    if key in ("code", "type") and value in _PUBLIC_DETAIL_VALUES:
+        return detail
+    return None
 
 
 def _chain(exc: BaseException) -> list[BaseException]:
@@ -76,11 +112,15 @@ def describe_failure(exc: BaseException) -> tuple[int | None, str, str | None]:
     chain = _chain(exc)
     codes = {getattr(e, "code", None) for e in chain}
     detail = next(
-        (d for d in (getattr(e, "api_detail", None) for e in chain) if isinstance(d, str) and d),
+        (d for d in (_public_detail(getattr(e, "api_detail", None)) for e in chain) if d),
         None,
     )
     if "completion_blocked" in codes:
         return None, "refused", detail
+    from mira.exceptions import StructuredOutputError
+
+    if any(isinstance(e, StructuredOutputError) for e in chain):
+        return None, "bad_output", detail
     if "fallback_key_missing" in codes:
         return None, "auth", detail
     for e in chain:
@@ -151,12 +191,22 @@ def _host(base_url: str | None) -> str | None:
         return None
 
 
-def primary_key() -> str:
-    return "primary"
+def endpoint_key(role: str, api_style: str, model: str, base_url: str | None) -> str:
+    """The private identity outcomes are filed under.
 
-
-def backup_key(api_style: str, model: str, base_url: str | None) -> str:
-    return f"{api_style}:{model}@{_host(base_url) or ''}"
+    Role, protocol, model and the normalized destination (host, port and path,
+    never credentials or query). Two backups of one gateway on different paths
+    stay apart, and a changed primary model or URL starts a fresh row. It is
+    never shown: the API exposes only the host name.
+    """
+    dest = ""
+    if base_url:
+        try:
+            parts = urlsplit(base_url)
+            dest = f"{(parts.hostname or '').lower()}:{parts.port or ''}{parts.path.rstrip('/')}"
+        except ValueError:
+            dest = "?"
+    return f"{role}|{api_style}|{model}|{dest}"
 
 
 class HealthRegistry:
@@ -168,8 +218,8 @@ class HealthRegistry:
 
     def _row(self, key: str, role: str, model: str, api_style: str, base_url: str | None) -> dict:
         row = self._rows.setdefault(key, {"last_call": None, "last_probe": None})
-        # The primary's model can change from the dashboard: keep the latest.
         row.update(role=role, model=model, api_style=api_style, host=_host(base_url))
+        row["touched"] = datetime.now(UTC)
         return row
 
     def record(
@@ -193,10 +243,17 @@ class HealthRegistry:
         except Exception:
             logger.debug("Could not record LLM health", exc_info=True)
 
-    def retain(self, keys: set[str]) -> None:
-        """Forget endpoints no longer configured."""
+    def prune(self, active: set[str], older_than: timedelta) -> None:
+        """Forget endpoints that are not configured now AND have been silent a while.
+
+        Other purposes (indexing, security) use endpoints the review probe does
+        not list, so "not in the probe's list" alone must not erase them.
+        """
+        cutoff = datetime.now(UTC) - older_than
         with self._lock:
-            for key in [k for k in self._rows if k not in keys]:
+            for key in [
+                k for k, v in self._rows.items() if k not in active and v["touched"] < cutoff
+            ]:
                 del self._rows[key]
 
     def snapshot(self) -> list[dict[str, Any]]:
@@ -224,3 +281,64 @@ class HealthRegistry:
 
 
 registry = HealthRegistry()
+
+
+class RecordingProvider:
+    """Wraps the single provider of a deployment with no backups.
+
+    It forwards every call unchanged and files the outcome of each one as the
+    primary endpoint's last real call, so ``/api/llm-health`` also works
+    without ``llm.fallbacks``. Errors are re-raised as they came.
+
+    It reports the wrapped provider's class (``__class__``), so
+    ``isinstance`` checks against the real provider type still hold.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return self._inner.__class__
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _note(self, exc: BaseException | None) -> None:
+        config = getattr(self._inner, "config", None)
+        model = str(getattr(config, "model", "primary"))
+        api_style = str(getattr(config, "api_style", "") or "")
+        base_url = getattr(config, "base_url", None)
+        registry.record(
+            "call",
+            endpoint_key("primary", api_style, model, base_url),
+            role="primary",
+            model=model,
+            api_style=api_style,
+            base_url=base_url,
+            outcome=ok_outcome() if exc is None else outcome_from_exception(exc),
+        )
+
+    async def _run(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = await getattr(self._inner, name)(*args, **kwargs)
+        except Exception as exc:
+            self._note(exc)
+            raise
+        self._note(None)
+        return result
+
+    async def complete(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("complete", *args, **kwargs)
+
+    async def complete_with_tools(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("complete_with_tools", *args, **kwargs)
+
+    async def complete_agentic(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("complete_agentic", *args, **kwargs)
+
+    async def review(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("review", *args, **kwargs)
+
+    async def walkthrough(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run("walkthrough", *args, **kwargs)

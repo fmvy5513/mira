@@ -203,25 +203,163 @@ async def test_probe_missing_key_env_fails_without_calling(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_probe_drops_endpoints_no_longer_configured(monkeypatch):
-    import mira.llm as llm_pkg
+async def test_probe_prunes_only_stale_unconfigured_endpoints(monkeypatch):
+    from datetime import UTC, datetime, timedelta
 
-    monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: type("P", (), {"complete": _ok})())
+    import mira.llm as llm_pkg
+    from mira.llm.health import endpoint_key, ok_outcome
 
     async def _ok(self, *a, **k):
         return "x"
 
-    registry.record(
-        "call",
-        "gone",
-        role="backup",
-        model="old",
-        api_style="chat",
-        base_url=None,
-        outcome=__import__("mira.llm.health", fromlist=["x"]).ok_outcome(),
-    )
+    monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: type("P", (), {"complete": _ok})())
+    for model in ("old", "other-purpose"):
+        registry.record(
+            "call",
+            endpoint_key("primary", "chat", model, None),
+            role="primary",
+            model=model,
+            api_style="chat",
+            base_url=None,
+            outcome=ok_outcome(),
+        )
+    # Only "old" has been silent for weeks.
+    old_key = endpoint_key("primary", "chat", "old", None)
+    registry._rows[old_key]["touched"] = datetime.now(UTC) - timedelta(days=30)
     await probe_all(LLMConfig(model="p"))
-    assert [r["model"] for r in registry.snapshot()] == ["p"]
+    assert sorted(r["model"] for r in registry.snapshot()) == ["other-purpose", "p"]
+
+
+@pytest.mark.asyncio
+async def test_probe_checks_legacy_fallback_model_separately(monkeypatch):
+    import mira.llm as llm_pkg
+
+    models = []
+
+    class _P:
+        def __init__(self, model):
+            self.model = model
+
+        async def complete(self, *a, **k):
+            models.append(self.model)
+            if self.model == "legacy":
+                raise _err(401, "")
+            return "x"
+
+    monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: _P(cfg.model))
+    await probe_all(LLMConfig(model="p", fallback_model="legacy"))
+    assert models == ["p", "legacy"]
+    rows = {r["model"]: r for r in registry.snapshot()}
+    assert rows["legacy"]["role"] == "backup"
+    assert rows["legacy"]["last_probe"]["category"] == "auth"
+    assert rows["p"]["last_probe"]["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_backups_on_different_paths_keep_separate_rows(monkeypatch):
+    import mira.llm.fallback_chain as fc
+
+    def make(base, b):
+        fail = b.base_url.endswith("/bad")
+
+        class _P:
+            async def complete(self, *a, **k):
+                if fail:
+                    raise _err(500)
+                return "x"
+
+        return _P()
+
+    monkeypatch.setattr(fc, "create_backup", make)
+    import mira.llm as llm_pkg
+
+    monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: type("P", (), {"complete": _noop})())
+    bk = [
+        _backup("m", "https://gw.example.com:8443/good"),
+        _backup("m", "https://gw.example.com:8443/bad"),
+    ]
+    await probe_all(LLMConfig(model="p", fallbacks=bk))
+    backups = [r for r in registry.snapshot() if r["role"] == "backup"]
+    assert sorted(r["last_probe"]["ok"] for r in backups) == [False, True]
+    assert {r["host"] for r in backups} == {"gw.example.com"}
+
+
+async def _noop(self, *a, **k):
+    return "x"
+
+
+@pytest.mark.asyncio
+async def test_changed_primary_model_does_not_inherit_old_outcomes():
+    await FallbackChainProvider(_Fake("old-model", ["ok"]), []).complete([])
+    chain = FallbackChainProvider(_Fake("new-model", [_err(500)]), [])
+    with pytest.raises(LLMError):
+        await chain.complete([])
+    rows = {r["model"]: r for r in registry.snapshot()}
+    assert rows["old-model"]["last_call"]["ok"] is True
+    assert rows["new-model"]["last_call"]["ok"] is False
+    assert rows["new-model"]["last_probe"] is None
+
+
+@pytest.mark.asyncio
+async def test_refusal_and_prose_are_recorded_as_what_they_were():
+    from mira.exceptions import StructuredOutputError
+
+    blocked = LLMError("completion_blocked", protocol="chat")
+    soe = StructuredOutputError("structured_output", model="p", tool="t", excerpt="prose")
+    chain = FallbackChainProvider(_Fake("p", [blocked]), [])
+    with pytest.raises(LLMError):
+        await chain.complete([])
+    assert registry.snapshot()[0]["last_call"]["category"] == "refused"
+    assert registry.snapshot()[0]["last_call"]["ok"] is False
+    registry.clear()
+    chain = FallbackChainProvider(_Fake("p", [soe]), [])
+    with pytest.raises(StructuredOutputError):
+        await chain.complete([])
+    assert registry.snapshot()[0]["last_call"]["category"] == "bad_output"
+
+
+def test_unlisted_provider_identifiers_never_reach_logs_or_snapshot(caplog):
+    # Lowercase, no dashes or spaces: passes the identifier-shape check.
+    body = json.dumps({"error": {"code": "mysecrettokenvalue", "type": "internalgatewayname"}})
+    exc = _err(500, body)
+    assert exc.api_detail  # the shape check alone lets it through
+    assert "mysecrettokenvalue" not in failure_summary(exc)
+    assert "internalgatewayname" not in failure_summary(exc)
+    from mira.llm.health import outcome_from_exception
+
+    assert outcome_from_exception(exc).detail is None
+    ok = _err(429, json.dumps({"error": {"code": "insufficient_quota"}}))
+    assert "code: insufficient_quota" in failure_summary(ok)
+
+
+@pytest.mark.asyncio
+async def test_probe_round_error_log_is_sanitized_and_resolver_is_off_loop(caplog):
+    from mira.llm.health_probe import run_forever
+
+    def resolver():
+        import time
+
+        time.sleep(0.3)
+        raise ValueError("bad yaml near api_key: sk-live-SECRET")
+
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    t = asyncio.create_task(ticker())
+    with caplog.at_level(logging.WARNING):
+        runner = asyncio.create_task(run_forever(resolver, interval_hours=1, first_delay=0))
+        await asyncio.sleep(0.5)
+        runner.cancel()
+    t.cancel()
+    assert ticks >= 8  # the loop stayed responsive while the resolver slept
+    assert "ValueError" in caplog.text
+    assert "SECRET" not in caplog.text and "sk-live" not in caplog.text
+    assert not any(r.exc_info for r in caplog.records)
 
 
 def test_probe_interval_env(monkeypatch):
@@ -293,3 +431,33 @@ async def test_health_ignores_model_outage(monkeypatch):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         resp = await c.get("/health")
     assert resp.status_code == 200 and resp.json() == {"status": "ok"}
+
+
+# ── single provider (no backups) ──────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_single_provider_records_real_calls(monkeypatch):
+    import mira.llm as llm_pkg
+    from mira.llm import create_llm
+    from mira.llm.provider import LLMProvider
+
+    script = [_err(500, SECRET), "fine"]
+
+    class _P(_Fake):
+        pass
+
+    inner = _P("solo", script)
+    monkeypatch.setattr(llm_pkg, "_create_single", lambda cfg: inner)
+    llm = create_llm(LLMConfig(model="solo"))
+    assert llm.config.model == "solo"
+    with pytest.raises(LLMError):
+        await llm.complete([])
+    row = registry.snapshot()[0]
+    assert row["role"] == "primary" and row["last_call"]["ok"] is False
+    assert row["last_call"]["status"] == 500
+    assert SECRET not in json.dumps(registry.snapshot())
+    assert await llm.complete([]) == "fine"
+    assert registry.snapshot()[0]["last_call"]["ok"] is True
+    monkeypatch.undo()
+    assert isinstance(create_llm(LLMConfig()), LLMProvider)
