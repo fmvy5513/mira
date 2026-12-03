@@ -498,6 +498,19 @@ class TestPlatformHooks:
             hooks = lo.build_hooks(app_auth=self._app_auth(), bot_name="mira")
             assert await hooks["github"].redispatch(self._entry()) is False
 
+    async def test_github_preflight_refusal_ends_the_deferral(self):
+        from github import GithubException
+
+        from mira.exceptions import ProviderError
+
+        provider = MagicMock()
+        missing = ProviderError("Failed to fetch PR: not found")
+        missing.__cause__ = GithubException(404, {"message": "Not Found"}, None)
+        provider.get_open_pr = AsyncMock(side_effect=missing)
+        with patch("mira.providers.create_provider", return_value=provider):
+            hooks = lo.build_hooks(app_auth=self._app_auth(), bot_name="mira")
+            assert await hooks["github"].redispatch(self._entry()) is True
+
     async def test_github_drops_closed_pr(self):
         provider = MagicMock()
         provider.get_open_pr = AsyncMock(return_value=None)
@@ -1589,6 +1602,20 @@ class TestRound6:
                 raise ProviderError("Failed to fetch PR info: denied") from inner
         except ProviderError as wrapped:
             assert is_terminal_error(wrapped)
+        # A rate-limit 403 is a throttle; a failed settings read is not final.
+        from github import RateLimitExceededException
+
+        from mira.exceptions import ConfigError
+
+        try:
+            try:
+                raise RateLimitExceededException(403, {"message": "API rate limit exceeded"}, None)
+            except RateLimitExceededException as inner:
+                raise ProviderError("Failed to fetch PR: limited") from inner
+        except ProviderError as limited:
+            assert not is_terminal_error(limited)
+        assert not is_terminal_error(ProviderError("GitHub GET /x -> 403: secondary rate limit"))
+        assert not is_terminal_error(ConfigError("dashboard settings unreadable"))
 
     async def test_a_database_error_during_setup_is_failed_not_terminal(self):
         import sqlite3

@@ -121,13 +121,27 @@ def is_terminal_error(exc: BaseException) -> bool:
     definite 4xx refusal (permission denied, not found): retrying gets the
     same answer. Without a status it reflects the PR's state at that moment
     (a diff not verified or collected yet), which can change; the deferral's
-    own expiry bounds how long it is kept."""
+    own expiry bounds how long it is kept. A rate-limit 403 is a throttle,
+    not a refusal. Other Mira errors (a settings read that failed, say) are
+    not terminal either: only a model refusal or a bad model credential is."""
     if isinstance(exc, ProviderError):
         status = _http_status(exc)
-        if status is None:
+        if status is None or _is_rate_limited(exc):
             return False
         return 400 <= status < 500 and status not in _TRANSIENT_HTTP
-    return isinstance(exc, MiraError) and not is_transient_error(exc)
+    return isinstance(exc, LLMError) and not is_transient_error(exc)
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    """Whether a provider error (or what it wraps) is a rate limit."""
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if "RateLimit" in type(cause).__name__ or "rate limit" in str(cause).lower():
+            return True
+        cause = cause.__cause__ or cause.__context__
+    return False
 
 
 def _http_status(exc: BaseException) -> int | None:

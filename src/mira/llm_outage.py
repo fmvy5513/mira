@@ -940,6 +940,21 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
         )
 
     async def redispatch(entry: Deferral) -> bool:
+        from mira.core.review_retry import is_terminal_error
+
+        try:
+            return await _redispatch(entry)
+        except Exception as exc:  # noqa: BLE001
+            if is_terminal_error(exc):
+                # A definite refusal (the PR is gone, access was removed), also
+                # in the preflight read: a retry gets the same answer.
+                logger.warning(
+                    "Deferred review ended with a permanent error: %s", type(exc).__name__
+                )
+                return True
+            raise
+
+    async def _redispatch(entry: Deferral) -> bool:
         from mira import review_job_runner as runner
         from mira.platforms.base_branch_policy import repo_policy_json_strict
         from mira.platforms.github.webhook import PR_FAILED, PR_NOT_RUN, handle_pull_request
