@@ -27,6 +27,7 @@ import httpx
 
 from mira.dashboard.backup_probe import MESSAGES, classify
 from mira.exceptions import NonRetriableLLMError
+from mira.http_timeout import http_timeout
 
 LIST_TIMEOUT_SECONDS = 15
 MAX_MODELS = 500
@@ -148,7 +149,7 @@ async def list_models(api_style: str, base_url: str, key: str, *, direct: bool =
     params = {"limit": "1000"} if api_style == "anthropic" else None
     try:
         async with guarded(
-            httpx.AsyncClient(timeout=LIST_TIMEOUT_SECONDS, follow_redirects=False),
+            httpx.AsyncClient(timeout=http_timeout(LIST_TIMEOUT_SECONDS), follow_redirects=False),
             direct=direct,
         ) as client:
             status, raw = await asyncio.wait_for(

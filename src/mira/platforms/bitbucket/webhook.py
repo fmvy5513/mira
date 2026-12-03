@@ -27,6 +27,7 @@ from urllib.parse import quote
 import httpx
 
 from mira.config import load_config
+from mira.http_timeout import http_timeout
 from mira.platforms import profiles
 from mira.platforms.auth import PlatformAuth
 from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
@@ -71,7 +72,7 @@ async def list_bitbucket_repos(token: str, base_url: str, workspace: str = "") -
         else f"{base}/repositories?role=member&pagelen=100"
     )
     out: list[dict] = []
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
         while url:
             resp = await client.get(url, headers=bitbucket_auth_headers(token))
             if resp.status_code != 200:
@@ -238,7 +239,7 @@ async def _changed_paths(
     )
     changed: set[str] = set()
     removed: set[str] = set()
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=http_timeout(30), follow_redirects=True) as client:
         while url:
             resp = await client.get(url, headers=bitbucket_auth_headers(token))
             resp.raise_for_status()

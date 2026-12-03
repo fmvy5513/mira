@@ -17,6 +17,7 @@ from collections import defaultdict
 import httpx
 
 from mira.config import LLMConfig
+from mira.http_timeout import http_timeout
 from mira.llm import provider_profiles as profiles
 from mira.llm import registry
 from mira.llm.base import _get_api_key
@@ -56,7 +57,7 @@ async def _fetch_openai_style(config: LLMConfig, tools_only: bool) -> list[dict]
         key = ""
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with httpx.AsyncClient(timeout=http_timeout(10)) as client:
         resp = await client.get(f"{config.base_url.rstrip('/')}/models", headers=headers)
     resp.raise_for_status()
     out = []

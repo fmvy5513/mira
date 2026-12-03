@@ -287,7 +287,9 @@ async def test_binary_probe_stops_at_bounded_prefix_even_when_range_is_ignored(m
 
     class Client:
         def __init__(self, **kwargs):
-            assert kwargs == {"timeout": 10, "follow_redirects": False}
+            assert kwargs["follow_redirects"] is False
+            assert (kwargs["timeout"].read, kwargs["timeout"].connect) == (10, 10.0)
+            assert set(kwargs) == {"timeout", "follow_redirects"}
 
         async def __aenter__(self):
             return self

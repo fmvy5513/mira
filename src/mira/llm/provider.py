@@ -15,6 +15,7 @@ from typing import ClassVar
 import httpx
 
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
+from mira.http_timeout import http_timeout
 from mira.llm.base import (
     OpenAICompatibleProvider,
     _strip_model_prefix,
@@ -82,7 +83,7 @@ class LLMProvider(OpenAICompatibleProvider):
             body.pop("temperature", None)
 
         async with guarded(
-            httpx.AsyncClient(timeout=self.config.request_timeout),
+            httpx.AsyncClient(timeout=http_timeout(self.config.request_timeout)),
             direct=self.config.direct_connect is True,
         ) as client:
             resp = await self._checked_post(
@@ -189,7 +190,7 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_prompt_caching(body)
 
         async with guarded(
-            httpx.AsyncClient(timeout=self.config.request_timeout),
+            httpx.AsyncClient(timeout=http_timeout(self.config.request_timeout)),
             direct=self.config.direct_connect is True,
         ) as client:
             started = time.monotonic()
@@ -342,7 +343,7 @@ class LLMProvider(OpenAICompatibleProvider):
         self._apply_prompt_caching(body, conversation=True)
 
         async with guarded(
-            httpx.AsyncClient(timeout=self.config.request_timeout),
+            httpx.AsyncClient(timeout=http_timeout(self.config.request_timeout)),
             direct=self.config.direct_connect is True,
         ) as client:
             resp = await self._checked_post(
