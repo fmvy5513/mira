@@ -17,7 +17,13 @@ from typing import Any, Protocol
 
 from mira import review_jobs
 from mira.config import load_config
-from mira.core.review_retry import RetryAttempt, RetryPolicy, RetryState, run_with_retry
+from mira.core.review_retry import (
+    RetryAttempt,
+    RetryPolicy,
+    RetryState,
+    is_transient_error,
+    run_with_retry,
+)
 from mira.core.review_status import tracker as review_tracker
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
@@ -660,7 +666,8 @@ _SLOT_POLL_SECONDS = 15.0
 # What ``handle_pull_request`` reports (the outage worker reads it).
 PR_REVIEWED = "reviewed"
 PR_NOT_RUN = "not_run"
-PR_FAILED = "failed"
+PR_FAILED = "failed"  # raised, and a retry could succeed
+PR_TERMINAL = "terminal"  # raised, and a retry would fail the same way
 
 
 async def handle_pull_request(
@@ -927,7 +934,7 @@ async def handle_pull_request(
                 REVIEW_FAILED,
                 {"repo": repo_full, "pr_url": pr_url, "number": number, "error": str(exc)},
             )
-        return PR_FAILED
+        return PR_FAILED if is_transient_error(exc) else PR_TERMINAL
 
 
 async def handle_comment(

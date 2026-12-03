@@ -255,6 +255,23 @@ async def run_pr_review(
     if will_retry or result.superseded or parked:
         return result
 
+    if result_outage:
+        # Every chunk failed on the model and nothing is stored for a retry
+        # (outage handling off, or it could not be stored): not a completed
+        # review, so say it failed.
+        from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event
+
+        await dispatch_event(
+            REVIEW_FAILED,
+            {
+                "repo": repo_full,
+                "pr_url": pr_url,
+                "number": number,
+                "error": "The model service was unavailable for every review chunk",
+            },
+        )
+        return result
+
     from mira.models import Severity, build_review_stats
     from mira.outbound_webhooks import (
         REVIEW_COMPLETED,

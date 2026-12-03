@@ -128,6 +128,34 @@ _EXHAUSTED_CODES = frozenset(
 _OUTAGE_CATEGORIES = frozenset({"quota", "rate_limit", "server_error", "timeout", "network"})
 
 
+# Provider-SDK errors that carry no HTTP status: timeouts and failed
+# connections (botocore) and Bedrock's own throttling wrapper. Matched by class
+# name so the SDK need not be installed.
+_SDK_OUTAGE_ERROR_NAMES = frozenset(
+    {
+        "ReadTimeoutError",
+        "ConnectTimeoutError",
+        "EndpointConnectionError",
+        "ConnectionClosedError",
+        "ProxyConnectionError",
+        "_BedrockThrottlingError",
+        "ThrottlingException",
+        "ServiceUnavailableException",
+    }
+)
+
+
+def _has_sdk_outage_cause(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in _SDK_OUTAGE_ERROR_NAMES:
+            return True
+        cur = cur.__cause__
+    return False
+
+
 def exception_outage_class(exc: BaseException) -> str:
     """The outage code of an exception, or ``""`` when it is not an outage.
 
@@ -143,7 +171,7 @@ def exception_outage_class(exc: BaseException) -> str:
     if exc.code in _EXHAUSTED_CODES:
         from mira.llm.health import describe_failure
 
-        if describe_failure(exc)[1] in _OUTAGE_CATEGORIES:
+        if describe_failure(exc)[1] in _OUTAGE_CATEGORIES or _has_sdk_outage_cause(exc):
             return "all_models_failed"
     return ""
 
@@ -976,7 +1004,10 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
 def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
     import re
 
-    from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
+    from mira.platforms.base_branch_policy import (
+        base_branch_is_filtered,
+        repo_policy_json_strict,
+    )
     from mira.platforms.mentions import mention_names
     from mira.providers import create_provider
 
@@ -1005,8 +1036,13 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             raise RuntimeError("merge request labels unknown")
         if PAUSE_LABEL in info.labels:
             return False
-        if base_branch_is_filtered_for_repo(
-            entry.owner, entry.repo, info.base_branch, load_config(), platform="gitlab"
+        # Read strictly: an unreadable policy raises (the row stays) instead of
+        # reading as "no filters".
+        if base_branch_is_filtered(
+            f"{entry.owner}/{entry.repo}",
+            info.base_branch,
+            load_config(require_dashboard=True),
+            repo_policy_json_strict(entry.owner, entry.repo, "gitlab"),
         ):
             return False
         result = await run_pr_review(

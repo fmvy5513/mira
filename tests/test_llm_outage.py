@@ -791,7 +791,7 @@ class TestHooksRound1:
         with (
             patch("mira.providers.create_provider", return_value=provider),
             patch(
-                "mira.platforms.base_branch_policy.base_branch_is_filtered_for_repo",
+                "mira.platforms.base_branch_policy.base_branch_is_filtered",
                 return_value=True,
             ),
             patch("mira.platforms.handlers.run_pr_review", AsyncMock()) as review,
@@ -1441,3 +1441,100 @@ class TestRound4:
         off = OutageConfig(enabled=False)
         assert await lo.on_review_outage(MagicMock(), cfg=off, **kw) is False
         assert await lo.on_review_outage(MagicMock(), cfg=CFG, **{**kw, "head_sha": ""}) is False
+
+
+# ── review round 5 ──────────────────────────────────────────────────────
+
+
+class TestRound5:
+    @pytest.mark.parametrize("name", ["ReadTimeoutError", "EndpointConnectionError"])
+    def test_bedrock_transport_failures_are_outages(self, name):
+        cause = type(name, (Exception,), {})("x")
+        exc = LLMError("bedrock_api_error", model="m", error="x")
+        exc.__cause__ = cause
+        assert lo.exception_outage_class(exc) == "all_models_failed"
+        plain = LLMError("bedrock_api_error", model="m", error="x")
+        plain.__cause__ = ValueError("bad")
+        assert lo.exception_outage_class(plain) == ""
+
+    async def test_gitlab_replay_keeps_the_row_when_policy_cannot_be_read(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        provider = MagicMock()
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="u",
+            number=5,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+            pr_state="open",
+            labels=[],
+        )
+        provider.get_pr_info = AsyncMock(return_value=info)
+        entry = TestHooksRound1()._entry(platform="gitlab")
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", side_effect=RuntimeError("dashboard down")),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock()) as review,
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            with pytest.raises(RuntimeError):
+                await hooks["gitlab"].redispatch(entry)
+        review.assert_not_awaited()
+
+    async def test_handler_reports_terminal_for_a_permanent_error(self):
+        from mira.platforms.github import webhook
+
+        payload = {
+            "pull_request": {"number": 5, "title": "t", "head": {"sha": "a" * 40}},
+            "repository": {"owner": {"login": "o"}, "name": "r", "private": False},
+            "installation": {"id": 7},
+            "sender": {"login": "u"},
+        }
+
+        def boom(*a, **k):
+            raise LLMError("no_api_key", api_key_env="K")
+
+        with (
+            patch.object(webhook, "run_with_retry", AsyncMock(side_effect=boom)),
+            patch.object(webhook, "create_provider", return_value=MagicMock()),
+            patch.object(webhook, "_record_pr_contribution"),
+            patch("mira.outbound_webhooks.dispatch_event", new=AsyncMock()),
+        ):
+            assert await webhook.handle_pull_request(payload, MagicMock(), "mira") == "terminal"
+
+    @patch("mira.platforms.handlers.ReviewEngine")
+    @patch("mira.platforms.handlers.create_llm")
+    @patch("mira.platforms.handlers.load_config")
+    async def test_unstored_total_failure_is_reported_failed_not_completed(
+        self, mock_config, _llm, engine_cls
+    ):
+        from mira.outbound_webhooks import REVIEW_COMPLETED, REVIEW_FAILED
+        from mira.platforms.handlers import run_pr_review
+
+        mock_config.return_value = MagicMock()
+        engine_cls.return_value = engine = AsyncMock()
+        engine.review_pr = AsyncMock(
+            return_value=ReviewResult(failed_chunks=[_failure()], total_chunks=1)
+        )
+        with (
+            patch.object(lo, "on_review_outage", new=AsyncMock(return_value=False)),
+            patch("mira.outbound_webhooks.dispatch_event", new=AsyncMock()) as dispatch,
+        ):
+            await run_pr_review(
+                MagicMock(),
+                "o",
+                "r",
+                1,
+                "https://example.test/o/r/pull/1",
+                False,
+                "mira",
+                expected_head_sha="a" * 40,
+            )
+        events = [c.args[0] for c in dispatch.await_args_list]
+        assert REVIEW_FAILED in events and REVIEW_COMPLETED not in events
