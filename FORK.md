@@ -24,7 +24,7 @@ Run `python scripts/upstream_sync_check.py` for the current numbers.
    - `providers/gitlab_delivery.py` and `platforms/gitlab/push_review.py`: GitLab delivery.
 2. **Keep the hook in an upstream file small.** A call into a fork module is a short hunk that is easy to merge again. Logic written inline in an upstream function is not.
 3. **Do not reformat or reorder code in upstream files.** Run `ruff format` on the lines you change only, and keep the import order as upstream has it. An unrelated hunk makes conflicts that have nothing to do with the change.
-4. **Add database columns at the end, with `ADD COLUMN IF NOT EXISTS`.** Do not change an upstream column or index. Upstream changes these tables too.
+4. **Add database columns as new columns, the way the table's migration code already does it.** Do not rename, retype or drop an upstream column or index. Upstream changes these tables too.
 5. **Name a pure fix that upstream can use.** Send it upstream as its own PR. Once upstream merges it, the next sync removes the fork's copy.
 
 These upstream files have the most fork changes. A change to them needs the most care:
@@ -49,7 +49,8 @@ These upstream files have the most fork changes. A change to them needs the most
    python scripts/upstream_sync_check.py
    ```
 
-   - It fetches `upstream/main` and merges it into a temporary detached worktree.
+   - It fetches `upstream/main` and `origin/rhet-production` with explicit refspecs, so neither can be a stale tracking ref.
+   - It merges upstream into a temporary detached worktree of `origin/rhet-production`, the same base the real sync uses, with `rerere` turned off so a recorded resolution cannot hide a conflict.
    - It lists the files both sides changed and the files that conflict.
    - It changes nothing in your checkout and commits nothing.
    - Exit codes: 0 means up to date or clean, 1 means conflicts, 2 means a setup error.
@@ -65,16 +66,14 @@ These upstream files have the most fork changes. A change to them needs the most
    - Keep upstream's code.
    - Put the fork's hook back on top of it.
    - Do not keep the fork's older copy of an upstream function.
-4. Run the full test suite. The known baseline on Windows is 20 failed and 7 errors, all in these seven files, and none of them come from fork code:
-   - `test_local_review`
-   - `test_codex_cli_provider`
-   - `test_default_admin`
-   - `test_index_context`
-   - `test_index_indexer`
-   - `test_org_wide_store`
-   - `test_package_search_groups`
+4. Compare the full test suite test by test, not by count or by file:
 
-   A new failure anywhere else blocks the merge.
+   ```
+   pytest -q -p no:cacheprovider -rfE | grep -E "^(FAILED|ERROR) " | cut -d" " -f2 | sort > after.txt
+   ```
+
+   - Run it once on `origin/rhet-production` (`before.txt`) and once on the sync branch (`after.txt`).
+   - `comm -13 before.txt after.txt` lists the tests that fail only after the merge. If it lists any test, the merge is blocked. This holds in every file, including the seven that already fail on Windows: `test_local_review`, `test_codex_cli_provider`, `test_default_admin`, `test_index_context`, `test_index_indexer`, `test_org_wide_store` and `test_package_search_groups`.
 5. Open a PR against `rhet-production`. Let Mira review it, then merge and deploy as usual.
 
 Take upstream releases often. A small merge every few weeks is cheaper than a large one twice a year.

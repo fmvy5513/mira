@@ -1,9 +1,11 @@
-"""Trial-merge miracodeai/mira into this fork and report what would conflict.
+"""Trial-merge miracodeai/mira into this fork's production branch and report.
 
 Read-only for the current checkout: the merge runs in a temporary detached
-worktree that is removed afterwards. Nothing is committed or pushed.
+worktree of the production branch, which is removed afterwards. Nothing is
+committed or pushed.
 
     python scripts/upstream_sync_check.py [--remote upstream] [--branch main]
+                                          [--base-remote origin] [--base rhet-production]
 
 Exit codes: 0 up to date or merges cleanly, 1 conflicts, 2 setup error.
 """
@@ -11,10 +13,13 @@ Exit codes: 0 up to date or merges cleanly, 1 conflicts, 2 setup error.
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 
 
 def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
@@ -24,17 +29,38 @@ def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
     return out.stdout.strip()
 
 
+def fetch(remote: str, branch: str) -> str:
+    """Fetch exactly ``remote``'s ``branch`` and return the commit it points at.
+
+    The refspec is explicit, so the result never depends on a remote's
+    configured fetch refspec (a stale tracking ref would test old code).
+    """
+    if remote not in git("remote").split():
+        raise RuntimeError(f"no remote named {remote!r}")
+    git("fetch", "-q", "--no-tags", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+    return git("rev-parse", "--verify", f"refs/remotes/{remote}/{branch}^{{commit}}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--remote", default="upstream")
     ap.add_argument("--branch", default="main")
+    ap.add_argument("--base-remote", default="origin")
+    ap.add_argument("--base", default="rhet-production")
     opts = ap.parse_args()
-    ref = f"{opts.remote}/{opts.branch}"
+    for value in (opts.remote, opts.branch, opts.base_remote, opts.base):
+        if not _NAME.fullmatch(value) or ".." in value:
+            print(f"invalid name: {value!r}", file=sys.stderr)
+            return 2
 
     try:
-        git("fetch", "-q", opts.remote, opts.branch)
-        base = git("merge-base", "HEAD", ref)
-        ahead, behind = git("rev-list", "--left-right", "--count", f"HEAD...{ref}").split()
+        theirs_sha = fetch(opts.remote, opts.branch)
+        # Trial on the branch the real sync merges into, not this checkout.
+        base_sha = fetch(opts.base_remote, opts.base)
+        merge_base = git("merge-base", base_sha, theirs_sha)
+        ahead, behind = git(
+            "rev-list", "--left-right", "--count", f"{base_sha}...{theirs_sha}"
+        ).split()
     except RuntimeError as exc:
         print(exc, file=sys.stderr)
         print(
@@ -44,42 +70,54 @@ def main() -> int:
         )
         return 2
 
-    print(f"merge-base {base[:10]}  fork ahead {ahead}  upstream ahead {behind}")
+    print(
+        f"{opts.base_remote}/{opts.base} {base_sha[:10]}  "
+        f"{opts.remote}/{opts.branch} {theirs_sha[:10]}  merge-base {merge_base[:10]}"
+    )
+    print(f"fork ahead {ahead}  upstream ahead {behind}")
     if behind == "0":
         print("Up to date with upstream: nothing to merge.")
         return 0
 
-    ours = set(git("diff", "--name-only", base, "HEAD").splitlines())
-    theirs = set(git("diff", "--name-only", base, ref).splitlines())
+    ours = set(git("diff", "--name-only", merge_base, base_sha).splitlines())
+    theirs = set(git("diff", "--name-only", merge_base, theirs_sha).splitlines())
     both = sorted(ours & theirs)
     print(f"\nFiles changed on both sides ({len(both)}):")
     for path in both:
         print(f"  {path}")
 
-    tmp = Path(tempfile.mkdtemp(prefix="mira-sync-")) / "wt"
-    git("worktree", "add", "-q", "--detach", str(tmp), "HEAD")
-    try:
-        merged = subprocess.run(
-            ["git", "merge", "--no-commit", "--no-ff", "-q", ref],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-        )
-        conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=str(tmp)).splitlines()
-        if merged.returncode != 0 and not conflicts:
-            print(merged.stderr.strip(), file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="mira-sync-") as tmpdir:
+        tree = str(Path(tmpdir) / "wt")
+        try:
+            git("worktree", "add", "-q", "--detach", tree, base_sha)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
             return 2
-    finally:
-        git("merge", "--abort", cwd=str(tmp), check=False)
-        git("worktree", "remove", "--force", str(tmp), check=False)
+        try:
+            # rerere off: a recorded resolution must not hide a conflict.
+            merged = subprocess.run(
+                ["git", "-c", "rerere.enabled=false"]
+                + ["merge", "--no-commit", "--no-ff", "-q", theirs_sha],
+                cwd=tree,
+                capture_output=True,
+                text=True,
+            )
+            conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=tree).splitlines()
+            if merged.returncode != 0 and not conflicts:
+                print(merged.stderr.strip(), file=sys.stderr)
+                return 2
+        finally:
+            git("merge", "--abort", cwd=tree, check=False)
+            git("worktree", "remove", "--force", tree, check=False)
+            git("worktree", "prune", check=False)
 
     if conflicts:
         print(f"\nTrial merge CONFLICTS ({len(conflicts)}):")
         for path in conflicts:
             print(f"  {path}")
         print(
-            "\nResolve on a branch: git checkout -b sync/upstream-<date> && "
-            f"git merge {ref}  (see FORK.md)"
+            f"\nResolve on a branch: git checkout -b sync/upstream-<date> {opts.base_remote}/"
+            f"{opts.base} && git merge {opts.remote}/{opts.branch}  (see FORK.md)"
         )
         return 1
     print("\nTrial merge is clean. Merge on a branch and run the full suite (see FORK.md).")
