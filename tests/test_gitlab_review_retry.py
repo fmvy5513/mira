@@ -392,7 +392,7 @@ async def test_unreadable_visibility_fails_the_attempt_and_is_reported(auth):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("visibility", "private"), [("public", False), ("internal", False), ("private", True)]
+    ("visibility", "private"), [("public", False), ("internal", None), ("private", True)]
 )
 async def test_provider_reads_project_visibility(visibility, private):
     from mira.providers.gitlab import GitLabProvider
@@ -452,3 +452,18 @@ async def test_provider_reads_label_names():
     resp.json.return_value = {"labels": ["mira-paused", {"name": "x"}, {"title": "y"}]}
     with patch.object(provider, "_request", new=AsyncMock(return_value=resp)):
         assert await provider.get_pr_labels(URL) == ["mira-paused", "x", "y"]
+
+
+@pytest.mark.asyncio
+async def test_exhausted_partial_review_posts_a_failure_note(auth):
+    from mira.models import ChunkFailure, ReviewResult
+
+    provider = _provider()
+    partial = ReviewResult(
+        failed_paths=["a.py"],
+        failed_chunks=[ChunkFailure(chunk_index=0, paths=["a.py"], reason="timeout")],
+    )
+    review = AsyncMock(return_value=partial)
+    await _run(auth, provider, review)
+    body = _note(provider)
+    assert "could not be reviewed" in body

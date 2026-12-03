@@ -209,6 +209,22 @@ async def test_ignore_in_description_skips_review(gitlab_auth):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("visibility", "expected"), [("internal", None), ("public", False)])
+async def test_internal_visibility_is_unknown(gitlab_auth, visibility, expected):
+    from mira.platforms.gitlab import webhook as gw
+
+    payload = _mr_payload(action="open")
+    payload["project"]["visibility"] = visibility
+    with (
+        patch("mira.platforms.index_handlers._get_app_db"),
+        patch("mira.platforms.gitlab.webhook.create_provider", return_value=AsyncMock()),
+        patch("mira.platforms.gitlab.webhook.run_gitlab_mr_review", new=AsyncMock()) as run,
+    ):
+        await gw.handle_merge_request(payload, gitlab_auth, "mira-bot")
+    assert run.await_args.kwargs["is_private"] is expected
+
+
+@pytest.mark.asyncio
 async def test_missing_visibility_is_unknown_not_private(gitlab_auth):
     from mira.platforms.gitlab import webhook as gw
 

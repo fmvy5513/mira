@@ -144,8 +144,12 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
     # ── PR (MR) read ────────────────────────────────────────────────
 
-    async def get_project_private(self, owner: str, repo: str) -> bool:
-        """Whether the project is not public, read now. Raises when unknown."""
+    async def get_project_private(self, owner: str, repo: str) -> bool | None:
+        """Whether the project is private, read now. Raises when unreadable.
+
+        ``internal`` is ``None``: it is not private for what may be named on
+        its MR, and must not be cached as public either.
+        """
         pid = quote(f"{owner}/{repo}", safe="")
         try:
             visibility = (
@@ -157,9 +161,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             raise ProviderError(f"Failed to fetch project visibility: {e}") from e
         if visibility not in {"public", "internal", "private"}:
             raise ProviderError("Failed to fetch project visibility: unknown value")
-        # "internal" is readable by every instance user: not private for
-        # deciding what may be disclosed on the MR.
-        return visibility == "private"
+        return {"public": False, "private": True}.get(visibility)
 
     async def get_pr_labels(self, pr_url: str) -> list[str]:
         """The MR's current label names. Raises when they cannot be read."""
@@ -272,7 +274,9 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             raise ProviderError("MR review requires an exact source SHA")
         mr_url = self._mr(pr_info)
 
-        async def require_current_revision() -> None:
+        async def require_current_revision(
+            version_refs: tuple[str, str] | None = None,
+        ) -> None:
             current = (await self._request("GET", mr_url)).json()
             sha, target = current.get("sha"), current.get("target_branch")
             if not isinstance(sha, str) or not sha or not isinstance(target, str) or not target:
@@ -283,6 +287,15 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
                 or current.get("target_branch") != pr_info.base_branch
             ):
                 raise RevisionChanged("MR source or target changed during diff retrieval")
+            if version_refs is not None:
+                # A retarget keeps the source SHA, so the version picked by
+                # that SHA can still be the old target's diff: it must be the
+                # diff the MR currently shows.
+                refs = current.get("diff_refs")
+                if not isinstance(refs, dict) or not refs.get("base_sha"):
+                    raise ProviderError("MR revision could not be verified during diff retrieval")
+                if (refs.get("base_sha"), refs.get("start_sha")) != version_refs:
+                    raise RevisionChanged("MR diff version does not match the current target")
 
         await require_current_revision()
         version = None
@@ -333,7 +346,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         ):
             raise ProviderError("The exact input diff version has invalid revision references")
         partition = await self._partition_review_changes(pr_info, changes, data["base_commit_sha"])
-        await require_current_revision()
+        await require_current_revision((data["base_commit_sha"], data["start_commit_sha"]))
         return {
             "changes": changes,
             **partition,

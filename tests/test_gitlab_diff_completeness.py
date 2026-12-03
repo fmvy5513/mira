@@ -53,7 +53,9 @@ def version():
     }
 
 
-def provider_for(data=None, final_head=HEAD, versions=None, final_target="main"):
+def provider_for(
+    data=None, final_head=HEAD, versions=None, final_target="main", final_refs=(BASE, BASE)
+):
     provider = GitLabProvider("synthetic")
     payload = version() if data is None else data
     calls = []
@@ -77,9 +79,11 @@ def provider_for(data=None, final_head=HEAD, versions=None, final_target="main")
         elif url.endswith("/merge_requests/22"):
             count = sum(item.endswith("/merge_requests/22") for item in calls)
             first = count == 1
+            refs = (BASE, BASE) if first else final_refs
             value = {
                 "sha": HEAD if first else final_head,
                 "target_branch": "main" if first else final_target,
+                "diff_refs": {"base_sha": refs[0], "start_sha": refs[1]},
             }
         else:
             raise AssertionError(url)
@@ -150,6 +154,17 @@ async def test_missing_revision_metadata_is_not_a_move(head, target):
     with pytest.raises(ProviderError, match="could not be verified") as caught:
         await provider.get_pr_diff(pr())
     assert not isinstance(caught.value, RevisionChanged)
+
+
+@pytest.mark.asyncio
+async def test_old_target_version_at_the_same_source_sha_is_rejected():
+    # Retargeted without a push: the version matched by source SHA is the
+    # old target's diff, which the MR no longer shows.
+    from mira.exceptions import RevisionChanged
+
+    provider, _ = provider_for(final_refs=("c" * 40, "c" * 40))
+    with pytest.raises(RevisionChanged):
+        await provider.get_pr_diff(pr())
 
 
 @pytest.mark.asyncio

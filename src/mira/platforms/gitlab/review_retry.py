@@ -40,6 +40,7 @@ MAX_HEAD_RESTARTS = 2
 _CHANGED = "The merge request got new commits while the review was pending."
 _RETARGETED = "The target branch changed while the review was pending."
 _UNVERIFIED = "The commit under review could not be verified, so it was not retried."
+_INCOMPLETE = "Some files could not be reviewed after every retry."
 
 
 class RetryAbandoned(Exception):
@@ -172,7 +173,13 @@ async def run_gitlab_mr_review(
             label=mr_url,
         )
         if not moved:
-            if result is None or not getattr(result, "superseded", False):
+            if result is None:
+                return
+            if not getattr(result, "superseded", False):
+                if getattr(result, "failed_paths", None) or getattr(result, "failed_chunks", None):
+                    # The last attempt still left files unreviewed: say so on
+                    # the MR even when no walkthrough reports it.
+                    raise RetryAbandoned(_INCOMPLETE)
                 return
             # The engine saw the head or target move after the gate passed.
             current = await _gate(head, push, who)

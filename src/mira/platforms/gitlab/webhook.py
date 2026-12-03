@@ -101,12 +101,10 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
     mr_url = attrs.get("url") or f"{project.get('web_url', '')}/-/merge_requests/{iid}"
     # A missing field is unknown, not private: the retry reads the project's
     # real visibility instead of trusting a default.
-    # "internal" is readable by every instance user, who may lack access to
-    # private dependents: it is not private for disclosure. Anything else
-    # unrecognised is unknown.
-    is_private = {"public": False, "internal": False, "private": True}.get(
-        project.get("visibility")
-    )
+    # "internal" is unknown, not private: every instance user can read it,
+    # so private dependents must not be named on it, and it must not be
+    # cached as public either. Anything unrecognised is unknown too.
+    is_private = {"public": False, "private": True}.get(project.get("visibility"))
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.

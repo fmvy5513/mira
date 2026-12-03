@@ -1184,6 +1184,10 @@ class ReviewEngine:
         now = await self.provider.get_pr_info(pr_info.url)
         if now.head_sha and now.head_sha != pr_info.head_sha:
             raise _HeadMoved(now.head_sha)
+        # A retarget keeps the source SHA: the diff read belongs to the old
+        # target, so this attempt reviews nothing.
+        if now.base_branch and pr_info.base_branch and now.base_branch != pr_info.base_branch:
+            raise _HeadMoved(pr_info.head_sha)
 
     async def _review_pr(self, pr_info: PRInfo) -> ReviewResult:
         """Core review pipeline: review the fetched PR and post results.
@@ -1832,7 +1836,12 @@ class ReviewEngine:
         # after an incomplete review: narrowing a later review to commits
         # since this head would skip the files that failed here.
         carried = self.retry_info.state.carried_failures if self.retry_info else []
-        if pr_info.head_sha and not result.failed_paths and not carried:
+        if (
+            pr_info.head_sha
+            and not result.failed_paths
+            and not carried
+            and not result.security_failures
+        ):
             try:
                 from mira.dashboard.api import _app_db
 
