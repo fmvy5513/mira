@@ -224,8 +224,7 @@ async def run_pr_review(
     result_outage = llm_outage.result_outage_class(result)
     parked = False
     if result_outage and not will_retry:
-        parked = True
-        await llm_outage.on_review_outage(
+        parked = await llm_outage.on_review_outage(
             provider,
             platform=platform,
             owner=owner,

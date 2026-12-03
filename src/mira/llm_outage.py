@@ -115,6 +115,8 @@ _EXHAUSTED_CODES = frozenset(
         "completion_failed",
         "both_models_failed",
         "agentic_failed",
+        "tool_call_failed",
+        "bedrock_call_failed",
         "api_error",
         "bedrock_api_error",
         "codex_timeout",
@@ -568,20 +570,22 @@ async def on_review_outage(
     sender: str = "",
     cfg: OutageConfig | None = None,
     db: Any = None,
-) -> None:
+) -> bool:
     """A review was abandoned because every model failed: park it, count it,
-    and alert the administrators when the streak is long enough."""
+    and alert the administrators when the streak is long enough. Returns
+    whether the review was stored for a retry."""
+    stored = False
     try:
         cfg = cfg or load_config().outage
         if not cfg.enabled:
-            return
+            return False
         db = db or _app_db()
         if not head_sha:
             try:
                 head_sha = (await provider.get_pr_info(pr_url)).head_sha
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Could not read head of %s: %s", pr_url, type(exc).__name__)
-        defer_review(
+        stored = defer_review(
             db,
             platform=platform,
             owner=owner,
@@ -608,6 +612,7 @@ async def on_review_outage(
             await _dispatch(LLM_OUTAGE, payload)
     except Exception as exc:  # noqa: BLE001 - never into the review path
         logger.warning("Outage tracking failed: %s", type(exc).__name__)
+    return stored
 
 
 async def on_review_ok(
@@ -679,7 +684,7 @@ async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
             build_or_unavailable,
             create_backup,
         )
-        from mira.llm.health_probe import _probe_config
+        from mira.llm.health_probe import _NO_FALLBACK_MODEL_PROVIDERS, _probe_config
 
         # Built without ``create_llm``: its recording wrapper would file the
         # probe as the endpoint's most recent real call.
@@ -699,6 +704,14 @@ async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
         endpoints: list[Callable[[], Any]] = [
             lambda: build_or_unavailable(base, lambda: _create_single(base))
         ]
+        if (
+            configured.fallback_model
+            and configured.fallback_model != configured.model
+            and configured.provider not in _NO_FALLBACK_MODEL_PROVIDERS
+        ):
+            # The same-endpoint legacy fallback model a real review still uses.
+            legacy = base.model_copy(update={"model": configured.fallback_model})
+            endpoints.append(lambda: build_or_unavailable(legacy, lambda: _create_single(legacy)))
         endpoints += [_guarded(b) for b in configured.fallbacks]
     except Exception as exc:  # noqa: BLE001
         return False, str(getattr(exc, "code", "") or type(exc).__name__)[:64]
@@ -900,7 +913,8 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
 
     async def redispatch(entry: Deferral) -> bool:
         from mira import review_job_runner as runner
-        from mira.platforms.github.webhook import PR_NOT_RUN, handle_pull_request
+        from mira.platforms.base_branch_policy import repo_policy_json_strict
+        from mira.platforms.github.webhook import PR_FAILED, PR_NOT_RUN, handle_pull_request
         from mira.platforms.mentions import mention_names
 
         provider = _provider(entry)
@@ -908,13 +922,23 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
         # A new push has its own review; a closed PR needs none.
         if ref is None or ref.head_sha != entry.head_sha:
             return False
-        cfg = load_config()
+        # Read strictly: an unreadable policy raises (the row stays) instead
+        # of reading as "no filters".
+        cfg = load_config(require_dashboard=True)
+        repo_policy = repo_policy_json_strict(entry.owner, entry.repo, "github")
         try:
             names = mention_names(bot_name, await app_auth.get_bot_identity())
         except Exception:  # noqa: BLE001
             names = [bot_name]
         if runner._policy_reason(
-            ref, entry.owner, entry.repo, cfg, names, bot_name, sender=entry.sender
+            ref,
+            entry.owner,
+            entry.repo,
+            cfg,
+            names,
+            bot_name,
+            sender=entry.sender,
+            repo_policy=repo_policy,
         ):
             return False
         db = _app_db()
@@ -930,6 +954,13 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
             outcome = await handle_pull_request(payload, app_auth, bot_name, full_diff=True)
         else:
             outcome = await handle_pull_request(payload, app_auth, bot_name)
+        if outcome == PR_FAILED and not any(
+            e.id == entry.id and e.epoch != entry.epoch for e in list_deferrals(_app_db())
+        ):
+            # The review died before it reached the model (a hosting-API error
+            # inside the handler): not parked again, so this row is still the
+            # only retry.
+            raise RuntimeError("review failed to start")
         if outcome == PR_NOT_RUN:
             # The slot was busy, the retry was dropped or the head moved: no
             # review of this head happened, so the parked one stays.

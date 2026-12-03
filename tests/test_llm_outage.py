@@ -1365,3 +1365,79 @@ class TestStateCompareAndSet:
         with patch.object(lo, "_swap_state", racing):
             lo.note_failure(db, **kw)
         assert lo.load_state(db)["failures"] == 6
+
+
+# ── review round 4 ──────────────────────────────────────────────────────
+
+
+class TestRound4:
+    async def test_probe_tries_the_legacy_same_endpoint_fallback(self):
+        from mira.config import LLMConfig
+
+        cfg = LLMConfig(
+            model="down", fallback_model="up", base_url="https://x.example/v1", api_key="k"
+        )
+        seen = []
+
+        def make(c):
+            seen.append(c.model)
+            p = MagicMock()
+            if c.model == "down":
+                p.complete = AsyncMock(side_effect=_all_failed())
+            else:
+                p.complete = AsyncMock(return_value="ok")
+            return p
+
+        with (
+            patch("mira.dashboard.models_config.llm_config_for", return_value=cfg),
+            patch("mira.llm._create_single", side_effect=make),
+        ):
+            assert await lo.probe_model_service(timeout=1) == (True, "")
+        assert seen == ["down", "up"]
+
+    @pytest.mark.parametrize("code", ["tool_call_failed", "bedrock_call_failed"])
+    def test_other_exhausted_wrappers_with_a_service_cause_are_outages(self, code):
+        cause = _bare_http_error(503)
+        kw = {"model": "m", "error": cause}
+        exc = LLMError(code, **kw)
+        exc.__cause__ = cause
+        assert lo.exception_outage_class(exc) == "all_models_failed"
+
+    async def test_a_handler_failure_that_did_not_park_keeps_the_row(self, db):
+        entry_row = _defer(db, number=5)
+        assert entry_row
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(return_value=MagicMock(head_sha="a" * 40))
+        auth = MagicMock()
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        handler = AsyncMock(return_value="failed")
+        entry = lo.list_deferrals(db)[0]
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", return_value=MiraConfig()),
+            patch("mira.platforms.base_branch_policy.repo_policy_json_strict", return_value=None),
+            patch("mira.review_job_runner._policy_reason", return_value=None),
+            patch("mira.review_job_runner.build_payload", return_value={}),
+            patch("mira.review_job_runner._visibility", return_value=False),
+            patch.object(lo, "_app_db", return_value=db),
+            patch("mira.platforms.github.webhook.handle_pull_request", handler),
+        ):
+            hooks = lo.build_hooks(app_auth=auth, bot_name="mira")
+            with pytest.raises(RuntimeError):
+                await hooks["github"].redispatch(entry)
+
+    async def test_on_review_outage_reports_whether_it_stored_the_review(self, db):
+        kw = {
+            "platform": "github",
+            "owner": "o",
+            "repo": "r",
+            "number": 1,
+            "pr_url": "https://example.test/o/r/pull/1",
+            "head_sha": "a" * 40,
+            "error_class": "all_models_failed",
+            "db": db,
+        }
+        assert await lo.on_review_outage(MagicMock(), cfg=CFG, **kw) is True
+        off = OutageConfig(enabled=False)
+        assert await lo.on_review_outage(MagicMock(), cfg=off, **kw) is False
+        assert await lo.on_review_outage(MagicMock(), cfg=CFG, **{**kw, "head_sha": ""}) is False
