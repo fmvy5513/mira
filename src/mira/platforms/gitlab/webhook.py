@@ -16,11 +16,18 @@ from typing import Any
 import httpx
 
 from mira.config import load_config
+from mira.core.review_retry import safe_failure_reason
+from mira.models import PRInfo
 from mira.platforms import profiles
 from mira.platforms.auth import PlatformAuth
 from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.fetch import _next_link, make_fetcher
+from mira.platforms.gitlab.review_retry import (
+    RetryAbandoned,
+    mark_not_public,
+    run_gitlab_mr_review,
+)
 from mira.platforms.mentions import (
     author_is_filtered,
     has_mention,
@@ -28,6 +35,7 @@ from mira.platforms.mentions import (
     strip_mentions,
 )
 from mira.providers import create_provider
+from mira.providers.gitlab import gitlab_visibility
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +96,7 @@ def _split_project_path(path_with_namespace: str) -> tuple[str, str]:
 
 async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_name: str) -> None:
     """Review a merge request (open / reopen / new commits)."""
-    from mira.platforms.handlers import PAUSE_LABEL, run_pr_review
+    from mira.platforms.handlers import PAUSE_LABEL
     from mira.platforms.index_handlers import _get_app_db
 
     attrs = payload.get("object_attributes", {})
@@ -96,7 +104,10 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
     owner, repo = _split_project_path(project.get("path_with_namespace", ""))
     iid = attrs.get("iid")
     mr_url = attrs.get("url") or f"{project.get('web_url', '')}/-/merge_requests/{iid}"
-    is_private = project.get("visibility", "private") != "public"
+    # The payload's visibility may be stale, and the review caches what it is
+    # given for other MRs: pass it as unknown, so each attempt reads the
+    # project's current visibility from the API instead.
+    is_private = None
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.
@@ -117,19 +128,70 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
         _get_app_db().register_repo(owner, repo, platform="gitlab")
         token = await auth.get_token()
         provider = create_provider("gitlab", token)
-        await run_pr_review(
-            provider,
-            owner,
-            repo,
-            iid,
-            mr_url,
-            is_private,
-            bot_name,
-            platform="gitlab",
-            pr_title=attrs.get("title", "") or "",
-        )
     except Exception:
         logger.exception("Error handling GitLab merge_request event for %s/%s!%s", owner, repo, iid)
+        return
+
+    try:
+        await run_gitlab_mr_review(
+            provider,
+            owner=owner,
+            repo=repo,
+            iid=iid,
+            mr_url=mr_url,
+            is_private=is_private,
+            bot_name=bot_name,
+            names=names,
+            title=attrs.get("title", "") or "",
+            head_sha=str((attrs.get("last_commit") or {}).get("id") or ""),
+            target_branch=attrs.get("target_branch", "") or "",
+            # The actor the dispatcher checked against the author filters.
+            actor=payload.get("user", {}).get("username", "") or payload.get("user_username", ""),
+            # A push-triggered review stays gated on review_on_synchronize.
+            push_triggered=attrs.get("action") == "update",
+        )
+    except Exception as exc:
+        logger.exception("Error handling GitLab merge_request event for %s/%s!%s", owner, repo, iid)
+        await _post_review_failed(provider, owner, repo, iid, mr_url, names, exc)
+
+
+async def _post_review_failed(
+    provider: Any,
+    owner: str,
+    repo: str,
+    iid: int,
+    mr_url: str,
+    names: list[str],
+    exc: BaseException,
+) -> None:
+    """Best-effort note: an automatic review that gave up must not vanish silently.
+
+    GitLab has no check run to carry the failure, so the MR gets a note. Safe
+    wording only (``safe_failure_reason``), never the exception text.
+    """
+    mention = f"@{names[0]}" if names else "@mira"
+    reason = exc.safe_reason if isinstance(exc, RetryAbandoned) else safe_failure_reason(exc)
+    body = (
+        f"> Mira could not complete the automatic review. {reason} "
+        f"Comment `{mention} review` to retry."
+    )
+    pr_info = PRInfo(
+        title="",
+        description="",
+        base_branch="",
+        head_branch="",
+        url=mr_url,
+        number=iid,
+        owner=owner,
+        repo=repo,
+        platform="gitlab",
+    )
+    try:
+        await provider.post_comment(pr_info, body)
+    except Exception as note_exc:  # noqa: BLE001
+        logger.warning(
+            "Could not post the review-failed note on %s: %s", mr_url, type(note_exc).__name__
+        )
 
 
 async def handle_gitlab_push(payload: dict[str, Any], auth: PlatformAuth, bot_name: str) -> None:
@@ -339,6 +401,12 @@ async def dispatch_gitlab_event(
 
     Self-authored events (the bot's own notes/MRs) are ignored to avoid loops.
     """
+    project = payload.get("project") or {}
+    project_owner, project_repo = _split_project_path(project.get("path_with_namespace", ""))
+    if gitlab_visibility(project) in ("internal", "private") and project_owner and project_repo:
+        # Before every filter and early exit: any event proves the project is
+        # not public, and a stale "public" cache entry must not survive.
+        mark_not_public(project_owner, project_repo)
     actor = payload.get("user", {}).get("username", "") or payload.get("user_username", "")
     bot_identity = await auth.get_bot_identity()
     if actor and bot_identity and actor == bot_identity:

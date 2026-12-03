@@ -16,7 +16,8 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from mira.exceptions import ProviderError
+from mira.exceptions import ProviderError, RevisionChanged
+from mira.http_timeout import http_timeout
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
@@ -31,6 +32,7 @@ from mira.providers.formatting import format_comment_body, format_key_issues
 from mira.providers.gitlab_delivery import DeliveryReviewMixin
 
 logger = logging.getLogger(__name__)
+
 
 # https://gitlab.com/group/sub/project/-/merge_requests/123  or  group/project!123
 _MR_URL_PATTERN = re.compile(
@@ -104,6 +106,31 @@ def _gitlab_pr_state(state: object) -> str:
     )
 
 
+# GitLab's numeric ``visibility_level`` (some webhook payloads carry only this).
+_VISIBILITY_LEVELS = {0: "private", 10: "internal", 20: "public"}
+
+
+def gitlab_visibility(project: dict) -> str | None:
+    """The project's visibility name, from ``visibility`` or ``visibility_level``."""
+    name = project.get("visibility")
+    if isinstance(name, str):
+        return name
+    level = project.get("visibility_level")
+    if isinstance(level, int) and not isinstance(level, bool):
+        return _VISIBILITY_LEVELS.get(level)
+    return None
+
+
+def gitlab_visibility_private(visibility: object) -> bool | None:
+    """GitLab project visibility as a private flag.
+
+    ``internal`` is unknown, not private: every instance user can read it, so
+    private dependents must not be named on it, and it must not be cached as
+    public either. Anything unrecognised is unknown too.
+    """
+    return {"public": False, "private": True}.get(visibility)  # type: ignore[call-overload]
+
+
 class GitLabProvider(DeliveryReviewMixin, BaseProvider):
     """GitLab code hosting provider (REST v4)."""
 
@@ -127,21 +154,32 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         self, method: str, url: str, *, ok: tuple[int, ...] = (200, 201), **kw: Any
     ) -> httpx.Response:
         headers = {"PRIVATE-TOKEN": self._token, **kw.pop("headers", {})}
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
             resp = await client.request(method, url, headers=headers, **kw)
         if resp.status_code not in ok:
             raise ProviderError(f"GitLab {method} {url} → {resp.status_code}: {resp.text[:300]}")
         return resp
 
     async def _paginate(self, url: str) -> list[dict[str, Any]]:
+        """Collect every page of a list endpoint.
+
+        The next page is always requested on ``url``'s own host and path. GitLab
+        builds ``Link`` from its configured external URL, which can differ from
+        the (internal) API base Mira was pointed at, so only the query is taken
+        from it and the PRIVATE-TOKEN is never sent to the host it names.
+        """
         out: list[dict[str, Any]] = []
         next_url: str | None = url + ("&" if "?" in url else "?") + "per_page=100"
-        async with httpx.AsyncClient(timeout=30) as client:
+        seen: set[str] = set()
+        async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
             while next_url:
+                if next_url in seen or len(seen) >= _MAX_PAGES:
+                    raise ProviderError(f"GitLab pagination did not terminate for {url}")
+                seen.add(next_url)
                 resp = await client.get(next_url, headers={"PRIVATE-TOKEN": self._token})
                 resp.raise_for_status()
                 out.extend(resp.json())
-                next_url = _next_link(resp.headers.get("link", ""))
+                next_url = _next_page_url(next_url, resp.headers)
         return out
 
     async def _self_username(self) -> str:
@@ -161,6 +199,41 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         return self._username
 
     # ── PR (MR) read ────────────────────────────────────────────────
+
+    async def get_project_private(self, owner: str, repo: str) -> bool | None:
+        """Whether the project is private, read now. Raises when unreadable.
+
+        ``internal`` is ``None``: it is not private for what may be named on
+        its MR, and must not be cached as public either.
+        """
+        pid = quote(f"{owner}/{repo}", safe="")
+        try:
+            visibility = (
+                (await self._request("GET", f"{self._api}/projects/{pid}")).json().get("visibility")
+            )
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to fetch project visibility: {e}") from e
+        if visibility not in {"public", "internal", "private"}:
+            raise ProviderError("Failed to fetch project visibility: unknown value")
+        return gitlab_visibility_private(visibility)
+
+    async def get_pr_labels(self, pr_url: str) -> list[str]:
+        """The MR's current label names. Raises when they cannot be read."""
+        owner, repo, iid = parse_mr_url(pr_url)
+        pid = quote(f"{owner}/{repo}", safe="")
+        try:
+            resp = await self._request("GET", f"{self._api}/projects/{pid}/merge_requests/{iid}")
+            labels = resp.json().get("labels") or []
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to fetch MR labels: {e}") from e
+        return [
+            str(lbl.get("name") or lbl.get("title") or "") if isinstance(lbl, dict) else str(lbl)
+            for lbl in labels
+        ]
 
     async def get_pr_info(self, pr_url: str) -> PRInfo:
         owner, repo, iid = parse_mr_url(pr_url)
@@ -256,13 +329,33 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             raise ProviderError("MR review requires an exact source SHA")
         mr_url = self._mr(pr_info)
 
-        async def require_current_revision() -> None:
+        async def require_current_revision(
+            version_refs: tuple[str, str] | None = None,
+        ) -> None:
             current = (await self._request("GET", mr_url)).json()
-            if (
-                current.get("sha") != pr_info.head_sha
-                or current.get("target_branch") != pr_info.base_branch
-            ):
-                raise ProviderError("MR source or target changed during diff retrieval")
+            sha, target = current.get("sha"), current.get("target_branch")
+            if not isinstance(sha, str) or not sha or not isinstance(target, str) or not target:
+                # Unknown is not "moved": report an unverifiable diff instead.
+                raise ProviderError("MR revision could not be verified during diff retrieval")
+            if sha != pr_info.head_sha or target != pr_info.base_branch:
+                raise RevisionChanged("MR source or target changed during diff retrieval")
+            if version_refs is not None:
+                # A retarget keeps the source SHA, so the version picked by
+                # that SHA can still be the old target's diff: it must be the
+                # diff the MR currently shows.
+                refs = current.get("diff_refs")
+                if not isinstance(refs, dict) or not refs.get("base_sha"):
+                    # Not populated yet for the current target: transient.
+                    raise ProviderError(
+                        "MR diff version check failed: the current diff refs are not available yet"
+                    )
+                if (refs.get("base_sha"), refs.get("start_sha")) != version_refs:
+                    # The source SHA did not move: GitLab has not finished
+                    # collecting the current target's diff yet. Transient
+                    # (retried), not a new-commits supersede.
+                    raise ProviderError(
+                        "MR diff version check failed: the current target diff is not collected yet"
+                    )
 
         await require_current_revision()
         version = None
@@ -282,10 +375,14 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             )
             if version is not None or len(entries) < 100:
                 break
-        if version is None or not str(version.get("id", "")).isdigit():
+        # The head was just confirmed current: a missing or still-preparing
+        # version is transient (retried).
+        self._require_collected_version(version, None, pr_info.head_sha)
+        if not str(version.get("id", "")).isdigit():
             raise ProviderError("The exact input diff version is unavailable")
         data = (await self._request("GET", f"{mr_url}/versions/{int(version['id'])}")).json()
         changes = data.get("diffs")
+        self._require_collected_version(version, data, pr_info.head_sha)
         if (
             data.get("head_commit_sha") != pr_info.head_sha
             or data.get("state") != "collected"
@@ -313,7 +410,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         ):
             raise ProviderError("The exact input diff version has invalid revision references")
         partition = await self._partition_review_changes(pr_info, changes, data["base_commit_sha"])
-        await require_current_revision()
+        await require_current_revision((data["base_commit_sha"], data["start_commit_sha"]))
         return {
             "changes": changes,
             **partition,
@@ -378,7 +475,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         """Bound the streamed probe even when GitLab ignores the Range header."""
         url = f"{self._project(pr_info)}/repository/files/{quote(path, safe='')}/raw?ref={ref}"
         async with (
-            httpx.AsyncClient(timeout=10, follow_redirects=False) as client,
+            httpx.AsyncClient(timeout=http_timeout(10), follow_redirects=False) as client,
             client.stream(
                 "GET", url, headers={"PRIVATE-TOKEN": self._token, "Range": "bytes=0-7999"}
             ) as response,
@@ -536,7 +633,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
                 )
             return path, entries
 
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
             results = await asyncio.gather(*[_fetch_one(client, p) for p in paths])
         return {path: hist for path, hist in results if hist}
 
@@ -772,6 +869,44 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
     async def remove_label(self, pr_info: PRInfo, label: str) -> None:
         await self._request("PUT", self._mr(pr_info), data={"remove_labels": label})
+
+
+_MAX_PAGES = 1000
+_CONTINUATION_PARAMS = frozenset({"page", "cursor", "page_token", "id_after", "id_before"})
+
+
+def _next_page_url(current: str, headers: Any) -> str | None:
+    """The next page of ``current``, on ``current``'s host.
+
+    Takes only the continuation parameters (page, cursor, page_token, id_after,
+    id_before) from the ``Link`` header's rel="next" and merges them into
+    ``current``'s own query, so the request's filters (ref, per_page, ...) survive;
+    a Link without any falls back to ``X-Next-Page``. The Link's scheme, host and path are ignored. A next page that
+    is advertised but unusable is an error, never the end of the list.
+    """
+    base = httpx.URL(current)
+    link = _next_link(headers.get("link", ""))
+    if link:
+        try:
+            params = httpx.URL(link).params
+        except httpx.InvalidURL:
+            params = None
+        # Only the continuation parameters move the request forward; everything else in
+        # the Link (per_page, ref, ...) is the server echoing filters, and must neither
+        # count as "a usable next page" nor replace the caller's own.
+        cursor = (
+            {k: v for k, v in params.multi_items() if k in _CONTINUATION_PARAMS and v != ""}
+            if params is not None
+            else {}
+        )
+        if cursor:
+            return str(base.copy_merge_params(cursor))
+    page = (headers.get("x-next-page") or "").strip()
+    if page:
+        return str(base.copy_merge_params({"page": page}))
+    if link:
+        raise ProviderError("GitLab advertised a next page that cannot be followed")
+    return None
 
 
 def _next_link(link_header: str) -> str | None:

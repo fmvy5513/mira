@@ -184,7 +184,15 @@ async def resolve_verified_threads(
             logger.info("Dry run: would resolve %d thread(s): %s", resolved, verified_ids)
         else:
             resolved = await provider.resolve_threads(pr_info, verified_ids)
-            if resolved < len(verified_ids):
+            denied = getattr(provider, "resolve_threads_denied", None)
+            if resolved < len(verified_ids) and callable(denied) and denied(pr_info) is True:
+                # The provider already said once why it cannot resolve; not an error.
+                logger.info(
+                    "Left %d verified-fixed thread(s) open on PR %s: no permission to resolve",
+                    len(verified_ids) - resolved,
+                    pr_info.url,
+                )
+            elif resolved < len(verified_ids):
                 logger.error(
                     "Failed to resolve %d/%d verified-fixed thread(s) on PR %s",
                     len(verified_ids) - resolved,

@@ -7,7 +7,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mira.core.git_snapshot import GitSnapshot
@@ -45,7 +45,13 @@ from mira.core.threads import (
     thread_severity,
     thread_title,
 )
-from mira.exceptions import LLMError, MiraError, ResponseParseError, StructuredOutputError
+from mira.exceptions import (
+    LLMError,
+    MiraError,
+    ResponseParseError,
+    RevisionChanged,
+    StructuredOutputError,
+)
 from mira.index.context import SourceFetcher, build_code_context
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -600,6 +606,57 @@ def filter_blast_radius_for_visibility(
     return [d for d in dependents if dependent_private(d["repo"]) is False]
 
 
+def dependent_private_any_platform(db: Any, name: str) -> bool | None:
+    """Visibility of a blast-radius dependent named "owner/repo".
+
+    The relationship edge does not say which platform the dependent is on, so
+    it is known public (False) only if every repo with that path, on any
+    platform, is known public. Anything else is unknown (None).
+    """
+    # GitLab stores "group/sub/project" as owner "group/sub", repo "project".
+    parts = name.rsplit("/", 1)
+    if len(parts) != 2:
+        return None
+    recs = db.get_repo_any_platform(*parts)
+    if not recs or any(r.private is not False for r in recs):
+        return None
+    return False
+
+
+def carried_progress(
+    prior: Any, head_sha: str, pr_paths: set[str] | None = None
+) -> tuple[set[str], set[str]]:
+    """(reviewed, skipped) paths of ``prior`` that still hold at ``head_sha``.
+
+    Coverage is carried only from this same head: a file reviewed at another
+    head may have changed since. Unreviewed paths are always carried: an
+    incremental review of a later head cannot contain an unchanged skipped
+    file, and dropping it would report the PR as fully covered. A path no
+    longer in the PR's diff (``pr_paths``, when known) has nothing left to
+    review and is dropped.
+    """
+    if not prior:
+        return set(), set()
+    skipped = set(prior.skipped_paths)
+    if pr_paths is not None:
+        skipped &= pr_paths
+    if not prior.head_sha or prior.head_sha != head_sha:
+        return set(), skipped
+    return set(prior.reviewed_paths), skipped
+
+
+def reviewed_repo_private(attempt: bool | None, cached: bool | None) -> bool | None:
+    """Visibility of the reviewed repo for the blast-radius filter.
+
+    Public from either source wins. Private (which lets private dependents be
+    named) needs this attempt's own value: a cached private flag alone may be
+    out of date. Anything else is unknown (None).
+    """
+    if attempt is False or cached is False:
+        return False
+    return True if attempt is True else None
+
+
 class ReviewEngine:
     """Orchestrates the full PR review pipeline."""
 
@@ -632,6 +689,11 @@ class ReviewEngine:
         self.retry_info: RetryAttempt | None = None
         # When set, the attempt reviews only this head commit (webhook retries).
         self.expected_head_sha: str = ""
+        # When set, also only against this target branch (GitLab retries).
+        self.expected_base_branch: str = ""
+        # Visibility of the reviewed repo verified for this attempt; it beats
+        # the dashboard cache, whose write may have failed or be stale.
+        self.repo_private: bool | None = None
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
@@ -743,7 +805,11 @@ class ReviewEngine:
             from mira.dashboard.api import _app_db
 
             progress = _app_db.get_pr_review_progress(
-                pr_info.owner, pr_info.repo, pr_info.number, platform=pr_info.platform
+                pr_info.owner,
+                pr_info.repo,
+                pr_info.number,
+                platform=pr_info.platform,
+                base_branch=pr_info.base_branch,
             )
             if progress and progress.skipped_paths:
                 return "review-rest"
@@ -1035,18 +1101,19 @@ class ReviewEngine:
         pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
 
-        if (
-            self.expected_head_sha
-            and pr_info.head_sha
-            and pr_info.head_sha != self.expected_head_sha
+        # An expected head that cannot be confirmed (no SHA read) is treated
+        # as moved: the attempt may be bound to state of that head.
+        if (self.expected_head_sha and pr_info.head_sha != self.expected_head_sha) or (
+            self.expected_base_branch and pr_info.base_branch != self.expected_base_branch
         ):
-            # The head moved after this attempt was queued; the newer head gets
-            # its own review, so this one reviews nothing.
+            # The head (or target) moved after this attempt was queued; the
+            # caller decides what the new revision gets, so this reviews nothing.
             logger.info("Review of %s superseded by a newer head commit", pr_url)
             held = self.retry_info.state.check_run_id if self.retry_info else None
             # The held check belongs to the commit this attempt was for, not to
             # the new head (status-based providers address it by SHA).
-            return await self._superseded(replace(pr_info, head_sha=self.expected_head_sha), held)
+            old_head = self.expected_head_sha or pr_info.head_sha
+            return await self._superseded(replace(pr_info, head_sha=old_head), held)
 
         delivery_handle = None
         if not self.dry_run:
@@ -1078,10 +1145,17 @@ class ReviewEngine:
             key = "retrying" if self._retry_pending() and is_transient_error(exc) else "failure"
             await self._finish_check(pr_info, run_id, key, None, error=exc)
             raise
-        if self.retry_info is not None and self.retry_info.state.carried_failures:
+        if self.retry_info is not None and (
+            self.retry_info.state.carried_failures
+            or self.retry_info.state.carried_security_failures
+        ):
             # A resumed attempt reviewed only the retryable paths; failures a
             # retry cannot fix still count against the final outcome.
-            merge_carried_failures(result, self.retry_info.state.carried_failures)
+            merge_carried_failures(
+                result,
+                self.retry_info.state.carried_failures,
+                self.retry_info.state.carried_security_failures,
+            )
         await finish_delivery(result)
         await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
         return result
@@ -1119,6 +1193,10 @@ class ReviewEngine:
         now = await self.provider.get_pr_info(pr_info.url)
         if now.head_sha and now.head_sha != pr_info.head_sha:
             raise _HeadMoved(now.head_sha)
+        # A retarget keeps the source SHA: the diff read belongs to the old
+        # target, so this attempt reviews nothing.
+        if now.base_branch and pr_info.base_branch and now.base_branch != pr_info.base_branch:
+            raise _HeadMoved(pr_info.head_sha)
 
     async def _review_pr(self, pr_info: PRInfo) -> ReviewResult:
         """Core review pipeline: review the fetched PR and post results.
@@ -1158,7 +1236,14 @@ class ReviewEngine:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
                 return 0, 0, [], []
 
-        diff_text = await self.provider.get_pr_diff(pr_info)
+        try:
+            diff_text = await self.provider.get_pr_diff(pr_info)
+        except RevisionChanged as exc:
+            # The provider saw the head or target move mid-read: superseded,
+            # not a failure, so the caller's moved-revision policy applies.
+            # A retarget needs no cleanup: saved progress is keyed to the
+            # target branch it was recorded against.
+            raise _HeadMoved("") from exc
         # Check the head before resolving anything: a superseded attempt must
         # not resolve conversations against code it is not reviewing.
         await self._ensure_head_unchanged(pr_info)
@@ -1255,11 +1340,14 @@ class ReviewEngine:
             try:
                 from mira.dashboard.api import _app_db
 
+                # Only a baseline recorded against this target branch: after
+                # a retarget, A..B misses files that differ only by target.
                 last_sha = _app_db.get_last_reviewed_sha(
                     pr_info.owner,
                     pr_info.repo,
                     pr_info.number,
                     platform=pr_info.platform,
+                    base_branch=pr_info.base_branch,
                 )
                 if last_sha and last_sha != pr_info.head_sha:
                     incremental = await self.provider.get_compare_diff(
@@ -1442,6 +1530,14 @@ class ReviewEngine:
                 if result.key_issues:
                     result.key_issues = _drop_orphan_key_issues(result.key_issues, kept)
 
+        if self.retry_info is not None:
+            # Failures an earlier attempt could not retry belong in this
+            # walkthrough too (merging again in review_pr is a no-op).
+            merge_carried_failures(
+                result,
+                self.retry_info.state.carried_failures,
+                self.retry_info.state.carried_security_failures,
+            )
         if result.walkthrough:
             unverified = (
                 result.unverified_findings if self.config.review.show_unverified_findings else []
@@ -1489,14 +1585,17 @@ class ReviewEngine:
                             from mira.dashboard.api import _app_db
 
                             def _dep_private(name: str) -> bool | None:
-                                parts = name.split("/", 1)
-                                rec = _app_db.get_repo(*parts) if len(parts) == 2 else None
-                                return rec.private if rec else None
+                                return dependent_private_any_platform(_app_db, name)
 
-                            reviewed = _app_db.get_repo(pr_info.owner, pr_info.repo)
+                            reviewed = _app_db.get_repo(
+                                pr_info.owner, pr_info.repo, platform=pr_info.platform
+                            )
+                            reviewed_private = reviewed_repo_private(
+                                self.repo_private, reviewed.private if reviewed else None
+                            )
                             kept = filter_blast_radius_for_visibility(
                                 dependents,
-                                reviewed.private if reviewed else None,
+                                reviewed_private,
                                 _dep_private,
                             )
                             if len(kept) != len(dependents):
@@ -1709,14 +1808,21 @@ class ReviewEngine:
                 from mira.dashboard.api import _app_db
                 from mira.dashboard.db import PRReviewProgress
 
+                # Progress for another target describes another diff: not merged.
                 prior = _app_db.get_pr_review_progress(
                     pr_info.owner,
                     pr_info.repo,
                     pr_info.number,
                     platform=pr_info.platform,
+                    base_branch=pr_info.base_branch,
                 )
-                prior_reviewed = set(prior.reviewed_paths) if prior else set()
-                prior_skipped = set(prior.skipped_paths) if prior else set()
+                # ... and so does progress for another head: a file reviewed
+                # there may have changed since, so its coverage is not carried.
+                try:
+                    pr_paths: set[str] | None = {f.path for f in parse_diff(full_diff_text).files}
+                except Exception:  # noqa: BLE001 — unknown keeps every outstanding path
+                    pr_paths = None
+                prior_reviewed, prior_skipped = carried_progress(prior, pr_info.head_sha, pr_paths)
                 failed_paths = set(result.failed_paths)
                 new_reviewed = (prior_reviewed | set(result.reviewed_paths)) - failed_paths
                 # Failed paths are retryable exactly like size-skipped paths.
@@ -1732,6 +1838,8 @@ class ReviewEngine:
                         reviewed_paths=sorted(new_reviewed),
                         skipped_paths=sorted(new_skipped),
                         chunk_index=(prior.chunk_index + 1) if prior else 1,
+                        base_branch=pr_info.base_branch,
+                        head_sha=pr_info.head_sha,
                     ),
                     platform=pr_info.platform,
                 )
@@ -1741,8 +1849,16 @@ class ReviewEngine:
             logger.debug("Failed to record review event: %s", exc)
 
         # Anchor the SHA even on zero-finding rounds; without it round 2 has
-        # nothing to compare against and falls back to a full review.
-        if pr_info.head_sha:
+        # nothing to compare against and falls back to a full review. Never
+        # after an incomplete review: narrowing a later review to commits
+        # since this head would skip the files that failed here.
+        carried = self.retry_info.state.carried_failures if self.retry_info else []
+        if (
+            pr_info.head_sha
+            and not result.failed_paths
+            and not carried
+            and not result.security_failures
+        ):
             try:
                 from mira.dashboard.api import _app_db
 
@@ -1752,6 +1868,7 @@ class ReviewEngine:
                     pr_info.number,
                     pr_info.head_sha,
                     platform=pr_info.platform,
+                    base_branch=pr_info.base_branch,
                 )
             except Exception as exc:
                 logger.debug("Failed to record last reviewed SHA: %s", exc)

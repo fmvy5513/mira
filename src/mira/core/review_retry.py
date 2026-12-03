@@ -54,6 +54,11 @@ _PERMANENT_LLM_CODES = frozenset(
 
 # Chunk failures that are about the size of the input, not about an outage.
 _PERMANENT_CHUNK_REASON_PREFIXES = ("Review chunk budget exceeded", "Input budget exceeded")
+# Security-pass failures a retry cannot fix: an over-budget hunk, a refusal.
+_PERMANENT_SECURITY_REASON_PREFIXES = (
+    "Security diff hunk exceeds the review token budget",
+    "security pass blocked",
+)
 
 _STATUS_RE = re.compile(r"(?:→|->)\s*(\d{3})\b")
 _TRANSIENT_HTTP = frozenset({408, 425, 429})
@@ -92,6 +97,8 @@ class RetryState:
     # Failures a retry cannot fix (e.g. chunk budget): carried forward so the
     # final outcome still reports them as incomplete.
     carried_failures: list[ChunkFailure] = field(default_factory=list)
+    # The same for the security pass (an over-budget hunk, a refusal).
+    carried_security_failures: list[ChunkFailure] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -198,16 +205,20 @@ def retryable_paths(result: object) -> frozenset[str]:
     """Paths a returned-but-incomplete review can resume (empty = not retryable)."""
     from mira.models import ReviewResult
 
-    if not isinstance(result, ReviewResult) or not result.failed_chunks:
+    if not isinstance(result, ReviewResult):
         return frozenset()
-    transient = [
-        f
-        for f in result.failed_chunks
-        if not (f.reason or "").startswith(_PERMANENT_CHUNK_REASON_PREFIXES)
-    ]
-    paths = {p for f in transient for p in f.paths if p}
+
+    def transient(failures: list[ChunkFailure], permanent: tuple[str, ...]) -> set[str]:
+        return {
+            p for f in failures if not (f.reason or "").startswith(permanent) for p in f.paths if p
+        }
+
+    paths = transient(result.failed_chunks, _PERMANENT_CHUNK_REASON_PREFIXES)
     if result.failed_paths:
         paths &= set(result.failed_paths)
+    # A transiently failed security pass is retried on its paths too: a
+    # review that only lost its security pass is not complete.
+    paths |= transient(result.security_failures, _PERMANENT_SECURITY_REASON_PREFIXES)
     return frozenset(paths)
 
 
@@ -224,8 +235,30 @@ def non_retryable_failures(result: object) -> list[ChunkFailure]:
     ]
 
 
-def merge_carried_failures(result: ReviewResult, carried: list[ChunkFailure]) -> None:
+def non_retryable_security_failures(result: object) -> list[ChunkFailure]:
+    """Security-pass failures a retry cannot fix."""
+    from mira.models import ReviewResult
+
+    if not isinstance(result, ReviewResult):
+        return []
+    return [
+        f
+        for f in result.security_failures
+        if (f.reason or "").startswith(_PERMANENT_SECURITY_REASON_PREFIXES)
+    ]
+
+
+def merge_carried_failures(
+    result: ReviewResult,
+    carried: list[ChunkFailure],
+    security: list[ChunkFailure] | None = None,
+) -> None:
     """Add failures from earlier attempts to ``result`` (no duplicates)."""
+    known = {(tuple(f.paths), f.reason) for f in result.security_failures}
+    for f in security or []:
+        if (tuple(f.paths), f.reason) not in known:
+            known.add((tuple(f.paths), f.reason))
+            result.security_failures.append(f)
     seen = {(tuple(f.paths), f.reason) for f in result.failed_chunks}
     for f in carried:
         key = (tuple(f.paths), f.reason)
@@ -306,6 +339,7 @@ async def run_with_retry(
             reason = type(exc).__name__
         else:
             state.carried_failures = non_retryable_failures(result)
+            state.carried_security_failures = non_retryable_security_failures(result)
             paths = retryable_paths(result)
             if last or not paths:
                 return result

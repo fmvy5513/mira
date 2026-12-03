@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mira.core.diff_parser import parse_diff
-from mira.exceptions import ProviderError
+from mira.exceptions import ProviderError, RevisionChanged
 from mira.models import PRInfo
 from mira.providers.gitlab import GitLabProvider
 
@@ -53,7 +53,9 @@ def version():
     }
 
 
-def provider_for(data=None, final_head=HEAD, versions=None):
+def provider_for(
+    data=None, final_head=HEAD, versions=None, final_target="main", final_refs=(BASE, BASE)
+):
     provider = GitLabProvider("synthetic")
     payload = version() if data is None else data
     calls = []
@@ -76,7 +78,13 @@ def provider_for(data=None, final_head=HEAD, versions=None):
             }
         elif url.endswith("/merge_requests/22"):
             count = sum(item.endswith("/merge_requests/22") for item in calls)
-            value = {"sha": HEAD if count == 1 else final_head, "target_branch": "main"}
+            first = count == 1
+            refs = (BASE, BASE) if first else final_refs
+            value = {
+                "sha": HEAD if first else final_head,
+                "target_branch": "main" if first else final_target,
+                "diff_refs": {"base_sha": refs[0], "start_sha": refs[1]} if refs else None,
+            }
         else:
             raise AssertionError(url)
         return SimpleNamespace(json=lambda: copy.deepcopy(value))
@@ -125,6 +133,84 @@ async def test_source_moving_during_fetch_fails_closed():
     provider, _ = provider_for(final_head="c" * 40)
     with pytest.raises(ProviderError, match="changed"):
         await provider.get_pr_diff(pr())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("head", "target"), [("c" * 40, "main"), (HEAD, "release")], ids=["push", "retarget"]
+)
+async def test_confirmed_move_during_fetch_is_a_revision_change(head, target):
+    provider, _ = provider_for(final_head=head, final_target=target)
+    with pytest.raises(RevisionChanged):
+        await provider.get_pr_diff(pr())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("head", "target"), [(None, "main"), (HEAD, None), ("", "main")], ids=["sha", "target", "empty"]
+)
+async def test_missing_revision_metadata_is_not_a_move(head, target):
+    provider, _ = provider_for(final_head=head, final_target=target)
+    with pytest.raises(ProviderError, match="could not be verified") as caught:
+        await provider.get_pr_diff(pr())
+    assert not isinstance(caught.value, RevisionChanged)
+
+
+@pytest.mark.asyncio
+async def test_old_target_version_at_the_same_source_sha_is_rejected():
+    # Retargeted without a push: the version matched by source SHA is the
+    # old target's diff, which the MR no longer shows.
+    # The source did not move, so it is not a new-commits supersede: it is a
+    # transient "not collected yet", retried rather than reported as moved.
+    from mira.core.review_retry import is_transient_error
+
+    provider, _ = provider_for(final_refs=("c" * 40, "c" * 40))
+    with pytest.raises(ProviderError) as info:
+        await provider.get_pr_diff(pr())
+    assert not isinstance(info.value, RevisionChanged)
+    assert is_transient_error(info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", ["no_version", "collecting"])
+async def test_a_diff_still_being_prepared_is_transient(pending):
+    # A new MR: GitLab has not created or collected the version yet.
+    from mira.core.review_retry import is_transient_error
+
+    data = version()
+    if pending == "collecting":
+        data["state"] = "empty"
+        data["diffs"] = []
+    provider, _ = provider_for(data=data, versions=[] if pending == "no_version" else None)
+    with pytest.raises(ProviderError) as info:
+        await provider.get_pr_diff(pr())
+    assert is_transient_error(info.value)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_non_collected_state_is_not_retried():
+    # Only GitLab's initial "empty" state is pending; a finished state such
+    # as "without_files" is reported, not retried.
+    from mira.core.review_retry import is_transient_error
+
+    data = version()
+    data["state"] = "without_files"
+    provider, _ = provider_for(data=data)
+    with pytest.raises(ProviderError) as info:
+        await provider.get_pr_diff(pr())
+    assert not is_transient_error(info.value)
+
+
+@pytest.mark.asyncio
+async def test_absent_current_diff_refs_are_transient():
+    # GitLab has not populated the current diff refs yet: retried, not failed.
+    from mira.core.review_retry import is_transient_error
+
+    provider, _ = provider_for(final_refs=None)
+    with pytest.raises(ProviderError) as info:
+        await provider.get_pr_diff(pr())
+    assert not isinstance(info.value, RevisionChanged)
+    assert is_transient_error(info.value)
 
 
 @pytest.mark.asyncio
@@ -287,7 +373,9 @@ async def test_binary_probe_stops_at_bounded_prefix_even_when_range_is_ignored(m
 
     class Client:
         def __init__(self, **kwargs):
-            assert kwargs == {"timeout": 10, "follow_redirects": False}
+            assert kwargs["follow_redirects"] is False
+            assert (kwargs["timeout"].read, kwargs["timeout"].connect) == (10, 10.0)
+            assert set(kwargs) == {"timeout", "follow_redirects"}
 
         async def __aenter__(self):
             return self

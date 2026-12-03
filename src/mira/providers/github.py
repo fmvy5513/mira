@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
+import hashlib
 import itertools
 import logging
 import os
 import re
+import time
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -17,6 +21,7 @@ from github import Github, GithubException
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from mira.exceptions import ProviderError
+from mira.http_timeout import http_timeout
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
@@ -46,6 +51,70 @@ from mira.providers.formatting import (
 _RETRYABLE = (ConnectionError, TimeoutError, httpx.TransportError, GithubException)
 
 logger = logging.getLogger(__name__)
+
+# Resolving a review thread needs the App's "Pull requests: write" permission. When
+# GitHub says it is missing, every thread of every review fails the same way, so
+# remember it per owner for a while (process level, so across reviews) instead of
+# trying -- and logging -- once per thread. Re-tried after the cooldown in case
+# the permission was granted meanwhile.
+RESOLVE_DENIED_COOLDOWN_SECONDS = 3600.0
+_resolve_denied_until: dict[Any, float] = {}
+
+
+def _is_permission_denied(exc: BaseException) -> bool:
+    text = str(exc)
+    return "FORBIDDEN" in text or "Resource not accessible by integration" in text
+
+
+_MAX_DENIAL_ENTRIES = 256
+_PROCESS_SALT = os.urandom(16)
+
+
+def _denial_key(owner: str, repo: str, credential: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Cooldown key. App permissions are per installation, so every repo under one
+    installation shares the denial (owner + credential). Any other credential (a PAT
+    may write to one repo and not another) stays scoped to the repository."""
+    if credential and credential[0] == "installation":
+        return (owner, credential)
+    return (owner, repo, credential)
+
+
+def _token_fingerprint(token: str) -> str:
+    """Stable, non-secret identity of a string token (salted per process)."""
+    return hashlib.sha256(_PROCESS_SALT + token.encode()).hexdigest()[:24]
+
+
+def _prune_denials(now: float, keep: Any = None) -> None:
+    for k in [k for k, until in _resolve_denied_until.items() if until <= now]:
+        del _resolve_denied_until[k]
+    while len(_resolve_denied_until) >= _MAX_DENIAL_ENTRIES and keep not in _resolve_denied_until:
+        del _resolve_denied_until[min(_resolve_denied_until, key=_resolve_denied_until.__getitem__)]
+
+
+def resolve_threads_denied(key: Any) -> bool:
+    """True while thread resolving is known to be forbidden for this repo + credential."""
+    until = _resolve_denied_until.get(key)
+    if until is None:
+        return False
+    if time.monotonic() >= until:
+        del _resolve_denied_until[key]
+        return False
+    return True
+
+
+def _note_resolve_denied(key: Any, label: str) -> None:
+    first = not resolve_threads_denied(key)
+    _prune_denials(time.monotonic(), keep=key)
+    _resolve_denied_until[key] = time.monotonic() + RESOLVE_DENIED_COOLDOWN_SECONDS
+    if first:
+        logger.warning(
+            "GitHub App lacks Pull requests write permission for %s: cannot resolve "
+            "review threads automatically. Grant it to stop this; resolving is skipped "
+            "for %d minutes.",
+            label,
+            int(RESOLVE_DENIED_COOLDOWN_SECONDS // 60),
+        )
+
 
 _retry_transient = retry(
     stop=stop_after_attempt(3),
@@ -256,6 +325,17 @@ def _open_pr_ref(pr: Any) -> OpenPRRef:
     )
 
 
+def _credential_identity(token: Any) -> tuple[Any, ...]:
+    if isinstance(token, str):
+        return ("token", _token_fingerprint(token))
+    if isinstance(token, functools.partial) and getattr(token.func, "__name__", "") == (
+        "get_installation_token"
+    ):
+        # An App installation: ids are globally unique, a reinstall gets a new one.
+        return ("installation", token.args, tuple(sorted(token.keywords.items())))
+    return ("provider", uuid.uuid4().hex)
+
+
 class GitHubProvider(BaseProvider):
     """GitHub code hosting provider."""
 
@@ -263,6 +343,7 @@ class GitHubProvider(BaseProvider):
         if not token:
             raise ProviderError("GitHub token is required")
         self._token_supplier = _async_constant(token) if isinstance(token, str) else token
+        self._credential_id = _credential_identity(token)
         # Set by the caller: yields this GitHub App's id, since only its check
         # runs are Mira's. Unset or unknown, check-run cleanup fails closed.
         self.app_id_supplier: Callable[[], Awaitable[int | None]] | None = None
@@ -717,7 +798,7 @@ class GitHubProvider(BaseProvider):
         whole = False
         for page in range(1, _CHECK_RUN_PAGES + 1):
             try:
-                async with httpx.AsyncClient(timeout=10) as client:
+                async with httpx.AsyncClient(timeout=http_timeout(10)) as client:
                     resp = await client.get(
                         url, params={**params, "page": page}, headers=self._check_run_headers(token)
                     )
@@ -742,7 +823,7 @@ class GitHubProvider(BaseProvider):
         token = await self._resolve_token()
         url = f"{_GITHUB_API_URL}/repos/{owner}/{repo}/check-runs/{run_id}"
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=http_timeout(10)) as client:
                 resp = await client.get(url, headers=self._check_run_headers(token))
         except (ConnectionError, TimeoutError, httpx.TransportError) as e:
             raise ProviderError(f"GitHub GET {url} failed: {e}") from e
@@ -783,7 +864,7 @@ class GitHubProvider(BaseProvider):
         if details_url:
             payload["details_url"] = details_url
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=http_timeout(10)) as client:
                 resp = await client.post(
                     url,
                     json=payload,
@@ -823,7 +904,7 @@ class GitHubProvider(BaseProvider):
             "output": {"title": title or CHECK_RUN_NAME, "summary": summary, "text": ""},
         }
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=http_timeout(10)) as client:
                 resp = await client.patch(
                     url,
                     json=payload,
@@ -865,7 +946,7 @@ class GitHubProvider(BaseProvider):
             },
         }
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=http_timeout(10)) as client:
                 resp = await client.patch(
                     url,
                     json=payload,
@@ -971,6 +1052,10 @@ class GitHubProvider(BaseProvider):
                     "Content-Type": "application/json",
                 },
             )
+            if resp.status_code == 403 and "Resource not accessible by integration" in resp.text:
+                raise ProviderError(
+                    "GraphQL FORBIDDEN: Resource not accessible by integration (HTTP 403)"
+                )
             resp.raise_for_status()
             data = resp.json()
             if "errors" in data:
@@ -1026,10 +1111,22 @@ class GitHubProvider(BaseProvider):
                 len(thread_ids),
             )
 
+            if thread_ids and resolve_threads_denied(self._denial_key(pr_info)):
+                return 0
+            done = 0
             for thread_id in thread_ids:
-                await self._graphql_request(_RESOLVE_THREAD_MUTATION, {"threadId": thread_id})
+                try:
+                    await self._graphql_request(_RESOLVE_THREAD_MUTATION, {"threadId": thread_id})
+                except Exception as exc:
+                    if not _is_permission_denied(exc):
+                        raise
+                    _note_resolve_denied(
+                        self._denial_key(pr_info), f"{pr_info.owner}/{pr_info.repo}"
+                    )
+                    break
+                done += 1
 
-            return len(thread_ids)
+            return done
 
         try:
             return await _resolve()
@@ -1256,21 +1353,43 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to fetch file content: {e}") from e
 
+    def _denial_key(self, pr_info: PRInfo) -> tuple[Any, ...]:
+        """Owner + credential. The credential is the App installation id, a token
+        fingerprint, or (opaque supplier) this provider instance -- never an object id
+        or a bound method, so nothing is retained and nothing can be recycled."""
+        credential = getattr(self, "_credential_id", None)
+        if credential is None:
+            credential = _credential_identity(self._token_supplier)
+            self._credential_id = credential
+        return _denial_key(pr_info.owner, pr_info.repo, credential)
+
+    def resolve_threads_denied(self, pr_info: PRInfo) -> bool:
+        return resolve_threads_denied(self._denial_key(pr_info))
+
     async def resolve_threads(self, pr_info: PRInfo, thread_ids: list[str]) -> int:
         """Resolve review threads by ID. Returns count of successfully resolved."""
+        if thread_ids and resolve_threads_denied(self._denial_key(pr_info)):
+            logger.debug("Skipping thread resolve on %s: permission denied earlier", pr_info.url)
+            return 0
         resolved = 0
         for tid in thread_ids:
             try:
                 await self._graphql_request(_RESOLVE_THREAD_MUTATION, {"threadId": tid})
                 resolved += 1
             except Exception as exc:
+                if _is_permission_denied(exc):
+                    # One warning for the whole process; the rest would fail alike.
+                    _note_resolve_denied(
+                        self._denial_key(pr_info), f"{pr_info.owner}/{pr_info.repo}"
+                    )
+                    break
                 logger.warning(
                     "Failed to resolve thread %s on PR %s: %s",
                     tid,
                     pr_info.url,
                     exc,
                 )
-        if resolved < len(thread_ids):
+        if resolved < len(thread_ids) and not resolve_threads_denied(self._denial_key(pr_info)):
             logger.warning(
                 "Resolved %d/%d threads on PR %s (%d failed)",
                 resolved,
@@ -1456,7 +1575,7 @@ class GitHubProvider(BaseProvider):
                 )
             return path, entries
 
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
             results = await asyncio.gather(
                 *[_fetch_one(client, p) for p in paths],
                 return_exceptions=False,

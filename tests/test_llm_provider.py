@@ -713,7 +713,8 @@ class TestComplete:
 
             await provider.complete([{"role": "user", "content": "hi"}])
 
-            assert mock_client_cls.call_args.kwargs["timeout"] == 300
+            timeout = mock_client_cls.call_args.kwargs["timeout"]
+            assert (timeout.read, timeout.connect) == (300, 10.0)
 
     @pytest.mark.asyncio
     async def test_config_retries_count(self):

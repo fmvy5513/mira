@@ -23,6 +23,8 @@ from urllib.parse import ParseResult, urlparse
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
+from mira.http_timeout import http_timeout
+
 logger = logging.getLogger(__name__)
 
 # ── Event types ──────────────────────────────────────────────────────────────
@@ -373,7 +375,7 @@ async def deliver_one(
     for attempt in (1, 2):
         target, headers, extensions = _pinned_request(url, addresses, attempt)
         try:
-            async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
+            async with httpx.AsyncClient(timeout=http_timeout(_TIMEOUT_SECONDS)) as client:
                 resp = await client.post(
                     target, json=payload, headers=headers, extensions=extensions
                 )
