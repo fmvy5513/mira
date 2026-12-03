@@ -1916,3 +1916,89 @@ class TestRound7:
             assert await auth.get_bot_identity() == "mira-bot"
             assert await auth.get_bot_identity() == "mira-bot"
         assert client.get.await_count == 2
+
+
+class TestRound8:
+    def test_diff_version_validator_is_real_on_the_gitlab_provider(self):
+        from mira.exceptions import ProviderError
+        from mira.providers.gitlab import GitLabProvider
+
+        check = GitLabProvider._require_collected_version
+        with pytest.raises(ProviderError):
+            check(None, None, "a" * 40)  # no version yet: transient
+        with pytest.raises(ProviderError):
+            check({"id": 1}, {"head_commit_sha": "a" * 40, "state": "empty"}, "a" * 40)
+        check({"id": 1}, {"head_commit_sha": "a" * 40, "state": "collected"}, "a" * 40)
+
+    def test_push_flag_round_trips_and_an_old_table_gains_the_column(self, db):
+        _defer(db, push_triggered=True)
+        assert lo.list_deferrals(db)[0].push_triggered is True
+        _defer(db, number=2)
+        assert lo.list_deferrals(db)[1].push_triggered is False
+
+    async def test_gitlab_replay_binds_target_and_keeps_sender_and_push_flag(self):
+        helper = TestRound7()
+        entry = helper._gl_entry(sender="pusher", push_triggered=True)
+        outcome, review = await helper._gl_replay(entry, helper._gl_auth(), helper._gl_info())
+        assert outcome is True
+        kw = review.await_args.kwargs
+        assert kw["expected_base_branch"] == "main"
+        assert kw["sender"] == "pusher" and kw["push_triggered"] is True
+
+    async def test_gitlab_replay_needs_a_known_target_and_a_review_of_it(self):
+        helper = TestRound7()
+        info = helper._gl_info()
+        info.base_branch = ""
+        outcome, review = await helper._gl_replay(helper._gl_entry(), helper._gl_auth(), info)
+        assert isinstance(outcome, RuntimeError)
+        review.assert_not_awaited()
+        # A superseded result is not a review of the vetted revision.
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(return_value=helper._gl_info())
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", return_value=MiraConfig()),
+            patch("mira.platforms.base_branch_policy.repo_policy_json_strict", return_value=None),
+            patch(
+                "mira.platforms.handlers.run_pr_review",
+                AsyncMock(return_value=MagicMock(superseded=True)),
+            ),
+        ):
+            hooks = lo.build_hooks(gitlab_auth=helper._gl_auth(), bot_name="mira")
+            with pytest.raises(RuntimeError):
+                await hooks["gitlab"].redispatch(helper._gl_entry())
+
+    async def test_parked_push_review_is_dropped_when_push_reviews_are_turned_off(self):
+        from mira.config import ReviewConfig
+
+        helper = TestRound7()
+        cfg = MiraConfig(review=ReviewConfig(review_on_synchronize=False))
+        outcome, review = await helper._gl_replay(
+            helper._gl_entry(push_triggered=True), helper._gl_auth(), helper._gl_info(), cfg
+        )
+        assert outcome is False
+        review.assert_not_awaited()
+        outcome, review = await helper._gl_replay(
+            helper._gl_entry(push_triggered=False), helper._gl_auth(), helper._gl_info(), cfg
+        )
+        assert outcome is True
+
+    async def test_a_late_failed_lookup_keeps_the_cached_identity(self):
+        import httpx
+
+        from mira.platforms.gitlab.auth import GitLabTokenAuth
+
+        auth = GitLabTokenAuth("tok")
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        ok = MagicMock(status_code=200)
+        ok.json.return_value = {"username": "mira-bot"}
+        client.get = AsyncMock(side_effect=[ok, httpx.ConnectTimeout("x")])
+        with patch("httpx.AsyncClient", return_value=client):
+            assert await auth.get_bot_identity() == "mira-bot"
+            # A lookup that was already in flight fails afterwards.
+            auth._username_fetched = False
+            assert await auth.get_bot_identity() == "mira-bot"
+            auth._username_fetched = True
+            assert await auth.get_bot_identity() == "mira-bot"

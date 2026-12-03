@@ -27,9 +27,12 @@ class GitLabTokenAuth:
                 resp = await client.get(f"{self._base_url}/user", headers=headers, timeout=10.0)
                 if resp.status_code == 200:
                     username = resp.json().get("username")
-                    self._username = username if isinstance(username, str) and username else None
-                    # A failed lookup is not cached: the next call tries again.
-                    self._username_fetched = True
+                    # Only a real answer is cached; a failed lookup (even one
+                    # racing a successful one) leaves the cache as it was and
+                    # the next call tries again.
+                    if isinstance(username, str) and username:
+                        self._username = username
+                        self._username_fetched = True
         except (httpx.HTTPError, ValueError):
-            self._username = None
+            pass
         return self._username

@@ -121,6 +121,7 @@ async def run_pr_review(
     installation_id: int = 0,
     expected_base_branch: str = "",
     sender: str = "",
+    push_triggered: bool = False,
 ) -> ReviewResult | None:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -214,6 +215,7 @@ async def run_pr_review(
                 error_class=outage,
                 full_diff=full_diff,
                 sender=sender or review_jobs.attempt_sender(),
+                push_triggered=push_triggered,
             )
             if parked_exc:
                 # Recovery is pending: the failure is not final.
@@ -245,6 +247,7 @@ async def run_pr_review(
             error_class=result_outage,
             full_diff=full_diff,
             sender=sender or review_jobs.attempt_sender(),
+            push_triggered=push_triggered,
         )
     elif llm_outage.result_proves_model_up(result):
         # A partial review ends the outage but leaves the parked review be, and

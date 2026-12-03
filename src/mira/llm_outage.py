@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS review_deferrals (
     epoch INTEGER NOT NULL DEFAULT 0,
     full_diff INTEGER NOT NULL DEFAULT 0,
     sender TEXT NOT NULL DEFAULT '',
+    push_triggered INTEGER NOT NULL DEFAULT 0,
     claimed_by TEXT NOT NULL DEFAULT '',
     claimed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -76,7 +77,7 @@ _PG_DDL = _SQLITE_DDL.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMA
 
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, pr_url, "
-    "error_class, epoch, created_at, expires_at, full_diff, sender"
+    "error_class, epoch, created_at, expires_at, full_diff, sender, push_triggered"
 )
 
 # A claim older than this is a worker that died: another may take the row.
@@ -107,6 +108,8 @@ class Deferral:
     # Login of the event's sender (the pusher), re-checked against the author
     # filters when the review is replayed. Empty = unknown.
     sender: str = ""
+    # The review was triggered by a push (gated on ``review_on_synchronize``).
+    push_triggered: bool = False
 
 
 # ── classification ──────────────────────────────────────────────────────
@@ -241,21 +244,25 @@ def _ensure(db: Any) -> None:
 
 
 def _add_missing_columns(db: Any) -> None:
-    """A table made before the ``sender`` column existed gets it (best effort)."""
+    """A table made before the ``sender`` / ``push_triggered`` columns existed
+    gets them (best effort)."""
+    added = {
+        "sender": "TEXT NOT NULL DEFAULT ''",
+        "push_triggered": "INTEGER NOT NULL DEFAULT 0",
+    }
     try:
         if _is_sqlite(db):
             cols = {r[1] for r in db._sqlite_conn.execute("PRAGMA table_info(review_deferrals)")}
-            if "sender" not in cols:
-                db._sqlite_conn.execute(
-                    "ALTER TABLE review_deferrals ADD COLUMN sender TEXT NOT NULL DEFAULT ''"
-                )
-                db._sqlite_conn.commit()
+            for name, ddl in added.items():
+                if name not in cols:
+                    db._sqlite_conn.execute(f"ALTER TABLE review_deferrals ADD COLUMN {name} {ddl}")
+            db._sqlite_conn.commit()
         else:
             with db._pg_cursor() as cur:
-                cur.execute(
-                    "ALTER TABLE review_deferrals ADD COLUMN IF NOT EXISTS "
-                    "sender TEXT NOT NULL DEFAULT ''"
-                )
+                for name, ddl in added.items():
+                    cur.execute(
+                        f"ALTER TABLE review_deferrals ADD COLUMN IF NOT EXISTS {name} {ddl}"
+                    )
             db._pg_commit()
     except Exception as exc:  # noqa: BLE001
         logger.warning("review deferral schema update failed: %s", type(exc).__name__)
@@ -299,6 +306,7 @@ def defer_review(
     error_class: str = "",
     full_diff: bool = False,
     sender: str = "",
+    push_triggered: bool = False,
     max_wait_seconds: float = 86400.0,
     now: float | None = None,
 ) -> bool:
@@ -316,12 +324,14 @@ def defer_review(
             db,
             "INSERT INTO review_deferrals (platform, owner, repo, pr_number, head_sha, "
             "installation_id, pr_title, pr_url, error_class, epoch, full_diff, sender, "
-            "created_at, expires_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,?) "
+            "push_triggered, created_at, expires_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?) "
             "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
             "head_sha=excluded.head_sha, installation_id=excluded.installation_id, "
             "pr_title=excluded.pr_title, pr_url=excluded.pr_url, "
             "error_class=excluded.error_class, "
-            "full_diff=excluded.full_diff, sender=excluded.sender, claimed_by='', claimed_at=0, "
+            "full_diff=excluded.full_diff, sender=excluded.sender, "
+            "push_triggered=excluded.push_triggered, claimed_by='', claimed_at=0, "
             "epoch=review_deferrals.epoch + 1, "
             "created_at=CASE WHEN review_deferrals.head_sha=excluded.head_sha "
             "THEN review_deferrals.created_at ELSE excluded.created_at END, "
@@ -340,6 +350,7 @@ def defer_review(
                 error_class[:64],
                 1 if full_diff else 0,
                 (sender or "")[:100],
+                1 if push_triggered else 0,
                 t,
                 t + max_wait_seconds,
                 t,
@@ -353,7 +364,7 @@ def defer_review(
 
 def list_deferrals(db: Any) -> list[Deferral]:
     rows = _run(db, f"SELECT {_COLS} FROM review_deferrals ORDER BY id", fetch=True)
-    return [Deferral(*r[:-2], bool(r[-2]), str(r[-1] or "")) for r in rows]
+    return [Deferral(*r[:-3], bool(r[-3]), str(r[-2] or ""), bool(r[-1])) for r in rows]
 
 
 def count_deferrals(db: Any) -> int:
@@ -639,6 +650,7 @@ async def on_review_outage(
     error_class: str,
     full_diff: bool = False,
     sender: str = "",
+    push_triggered: bool = False,
     cfg: OutageConfig | None = None,
     db: Any = None,
 ) -> bool:
@@ -669,6 +681,7 @@ async def on_review_outage(
             error_class=error_class,
             full_diff=full_diff,
             sender=sender,
+            push_triggered=push_triggered,
             max_wait_seconds=cfg.max_wait_hours * 3600,
         )
         payload = note_failure(
@@ -1139,12 +1152,18 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
         # Read strictly: an unreadable policy raises (the row stays) instead of
         # reading as "no filters".
         cfg = load_config(require_dashboard=True)
+        # A push-triggered review stays gated on push reviews being on.
+        if entry.push_triggered and not cfg.review.review_on_synchronize:
+            return False
         # The author filters judge the event's sender (stored with the row),
         # as the GitHub replay does; with filters on, an unknown sender is not
         # reviewed.
         filters = (cfg.filter.allowed_authors, cfg.filter.blocked_authors)
         if any(filters) and (not entry.sender or author_is_filtered(entry.sender, *filters)):
             return False
+        # The replay is bound to the target that passed the policy below.
+        if not info.base_branch:
+            raise RuntimeError("merge request target branch unknown")
         if base_branch_is_filtered(
             f"{entry.owner}/{entry.repo}",
             info.base_branch,
@@ -1163,11 +1182,20 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             platform="gitlab",
             pr_title=entry.pr_title,
             expected_head_sha=entry.head_sha,
+            expected_base_branch=info.base_branch,
             full_diff=entry.full_diff,
+            # Kept if the replay parks itself again: the next replay re-checks
+            # the same actor and push policy.
+            sender=entry.sender,
+            push_triggered=entry.push_triggered,
         )
         if result is None:
             # Another review holds the PR's slot: not started, try again later.
             raise RuntimeError("review slot busy")
+        if getattr(result, "superseded", False) is True:
+            # The head or target moved after the checks: not a review of the
+            # vetted revision, so the row stays.
+            raise RuntimeError("review superseded")
         return True
 
     async def expire(entry: Deferral) -> None:
