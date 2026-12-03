@@ -330,10 +330,21 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             )
             if version is not None or len(entries) < 100:
                 break
-        if version is None or not str(version.get("id", "")).isdigit():
+        if version is None:
+            # The head was just confirmed current: GitLab has not created its
+            # diff version yet. Transient (retried).
+            raise ProviderError("MR diff version lookup failed: not created yet")
+        if not str(version.get("id", "")).isdigit():
             raise ProviderError("The exact input diff version is unavailable")
         data = (await self._request("GET", f"{mr_url}/versions/{int(version['id'])}")).json()
         changes = data.get("diffs")
+        if (
+            data.get("head_commit_sha") == pr_info.head_sha
+            and not data.get("overflow")
+            and data.get("state") != "collected"
+        ):
+            # Still being collected: transient (retried), not incomplete.
+            raise ProviderError("MR diff version check failed: the diff is not collected yet")
         if (
             data.get("head_commit_sha") != pr_info.head_sha
             or data.get("state") != "collected"

@@ -96,11 +96,16 @@ class TestClassification:
         assert retryable_paths(result) == frozenset({"a.py"})
         permanent = ReviewResult(
             security_failures=[
-                ChunkFailure(0, ["a.py"], "Review chunk budget exceeded; this fragment ...")
+                ChunkFailure(0, ["a.py"], "Security diff hunk exceeds the review token budget")
             ],
             total_chunks=1,
         )
         assert retryable_paths(permanent) == frozenset()
+        refused = ReviewResult(
+            security_failures=[ChunkFailure(0, ["a.py"], "security pass blocked")],
+            total_chunks=1,
+        )
+        assert retryable_paths(refused) == frozenset()
 
     def test_safe_reason_never_echoes_exception_text(self) -> None:
         for exc in (

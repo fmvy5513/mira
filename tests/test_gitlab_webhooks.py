@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -198,18 +198,20 @@ async def test_paused_label_skips_review(gitlab_auth):
 
 
 @pytest.mark.asyncio
-async def test_paused_internal_mr_still_marks_project_not_public(gitlab_auth):
+@pytest.mark.parametrize("action", ["close", "update"])
+async def test_filtered_internal_mr_event_still_marks_project_not_public(gitlab_auth, action):
+    # Every event marks an internal project, before any filter or early exit.
     from mira.platforms.gitlab import webhook as gw
 
-    payload = _mr_payload(action="open")
-    payload["labels"] = [{"title": "mira-paused"}]
+    payload = _mr_payload(action=action)
     payload["project"]["visibility"] = "internal"
-    with (
-        patch("mira.platforms.handlers.run_pr_review", new=AsyncMock()) as rpr,
-        patch("mira.platforms.gitlab.webhook.mark_not_public") as mark,
-    ):
-        await gw.handle_merge_request(payload, gitlab_auth, "mira-bot")
-    rpr.assert_not_called()
+    tasks = MagicMock()
+    with patch("mira.platforms.gitlab.webhook.mark_not_public") as mark:
+        status = await gw.dispatch_gitlab_event(
+            "Merge Request Hook", payload, gitlab_auth, "mira-bot", tasks
+        )
+    assert status == "ignored"
+    tasks.add_task.assert_not_called()
     mark.assert_called_once()
 
 

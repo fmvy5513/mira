@@ -110,10 +110,6 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
 
     # Same opt-outs as GitHub: `@mira ignore` in the description and the
     # mira-paused label both skip auto-review.
-    if project.get("visibility") == "internal":
-        # Before the pause/ignore exits: a skipped MR still proves the project
-        # is not public, and a stale "public" cache entry must not survive.
-        mark_not_public(owner, repo)
     names = mention_names(bot_name, await auth.get_bot_identity())
     description = attrs.get("description", "") or ""
     if any(re.search(rf"@{re.escape(n)}[ \t]+ignore\b", description, re.IGNORECASE) for n in names):
@@ -404,6 +400,12 @@ async def dispatch_gitlab_event(
 
     Self-authored events (the bot's own notes/MRs) are ignored to avoid loops.
     """
+    project = payload.get("project") or {}
+    project_owner, project_repo = _split_project_path(project.get("path_with_namespace", ""))
+    if project.get("visibility") == "internal" and project_owner and project_repo:
+        # Before every filter and early exit: any event proves the project is
+        # not public, and a stale "public" cache entry must not survive.
+        mark_not_public(project_owner, project_repo)
     actor = payload.get("user", {}).get("username", "") or payload.get("user_username", "")
     bot_identity = await auth.get_bot_identity()
     if actor and bot_identity and actor == bot_identity:

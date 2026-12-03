@@ -747,7 +747,8 @@ async def _security_scan_once(
             return _SecurityScanOutcome(
                 failure=_chunk_failure(
                     files,
-                    "security pass failed",
+                    # A refusal is an answer, not a transient failure.
+                    "security pass blocked" if is_blocked(exc) else "security pass failed",
                     hops=hops,
                     excerpt=f"{exc} {loop_error}".strip(),
                 )

@@ -172,6 +172,22 @@ async def test_old_target_version_at_the_same_source_sha_is_rejected():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pending", ["no_version", "collecting"])
+async def test_a_diff_still_being_prepared_is_transient(pending):
+    # A new MR: GitLab has not created or collected the version yet.
+    from mira.core.review_retry import is_transient_error
+
+    data = version()
+    if pending == "collecting":
+        data["state"] = "preparing"
+        data["diffs"] = []
+    provider, _ = provider_for(data=data, versions=[] if pending == "no_version" else None)
+    with pytest.raises(ProviderError) as info:
+        await provider.get_pr_diff(pr())
+    assert is_transient_error(info.value)
+
+
+@pytest.mark.asyncio
 async def test_absent_current_diff_refs_are_transient():
     # GitLab has not populated the current diff refs yet: retried, not failed.
     from mira.core.review_retry import is_transient_error

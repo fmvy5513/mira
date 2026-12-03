@@ -54,6 +54,11 @@ _PERMANENT_LLM_CODES = frozenset(
 
 # Chunk failures that are about the size of the input, not about an outage.
 _PERMANENT_CHUNK_REASON_PREFIXES = ("Review chunk budget exceeded", "Input budget exceeded")
+# Security-pass failures a retry cannot fix: an over-budget hunk, a refusal.
+_PERMANENT_SECURITY_REASON_PREFIXES = (
+    "Security diff hunk exceeds the review token budget",
+    "security pass blocked",
+)
 
 _STATUS_RE = re.compile(r"(?:→|->)\s*(\d{3})\b")
 _TRANSIENT_HTTP = frozenset({408, 425, 429})
@@ -144,21 +149,17 @@ def retryable_paths(result: object) -> frozenset[str]:
     if not isinstance(result, ReviewResult):
         return frozenset()
 
-    def transient(failures: list[ChunkFailure]) -> set[str]:
+    def transient(failures: list[ChunkFailure], permanent: tuple[str, ...]) -> set[str]:
         return {
-            p
-            for f in failures
-            if not (f.reason or "").startswith(_PERMANENT_CHUNK_REASON_PREFIXES)
-            for p in f.paths
-            if p
+            p for f in failures if not (f.reason or "").startswith(permanent) for p in f.paths if p
         }
 
-    paths = transient(result.failed_chunks)
+    paths = transient(result.failed_chunks, _PERMANENT_CHUNK_REASON_PREFIXES)
     if result.failed_paths:
         paths &= set(result.failed_paths)
     # A transiently failed security pass is retried on its paths too: a
     # review that only lost its security pass is not complete.
-    paths |= transient(result.security_failures)
+    paths |= transient(result.security_failures, _PERMANENT_SECURITY_REASON_PREFIXES)
     return frozenset(paths)
 
 
