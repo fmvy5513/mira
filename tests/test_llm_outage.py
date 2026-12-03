@@ -2149,3 +2149,68 @@ class TestRound9:
         finally:
             database._sqlite_conn = real
             database.close()
+
+
+class TestRound10:
+    _PAYLOAD = {
+        "action": "synchronize",
+        "pull_request": {"number": 5, "title": "t", "head": {"sha": "a" * 40}},
+        "repository": {"owner": {"login": "o"}, "name": "r", "private": False},
+        "installation": {"id": 7},
+        "sender": {"login": "u"},
+    }
+
+    async def _still_current(self, push_triggered, review_on_synchronize):
+        """Run the handler with a fake retry loop that calls its policy gate."""
+        from mira.config import ReviewConfig
+        from mira.platforms.github import webhook
+
+        seen = {}
+
+        async def fake_loop(attempt, *, still_current, **kw):
+            seen["ok"] = await still_current()
+
+        provider = MagicMock()
+        provider.get_pr_info = AsyncMock(
+            return_value=PRInfo(
+                title="t",
+                description="",
+                base_branch="main",
+                head_branch="f",
+                url="u",
+                number=5,
+                owner="o",
+                repo="r",
+                head_sha="a" * 40,
+                pr_state="open",
+            )
+        )
+        cfg = MiraConfig(review=ReviewConfig(review_on_synchronize=review_on_synchronize))
+        auth = MagicMock()
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        with (
+            patch.object(webhook, "run_with_retry", fake_loop),
+            patch.object(webhook, "create_provider", return_value=provider),
+            patch.object(webhook, "_record_pr_contribution"),
+            patch.object(webhook, "load_config", return_value=cfg),
+            patch.object(webhook, "repo_policy_json_strict", return_value=None),
+            patch("mira.outbound_webhooks.dispatch_event", new=AsyncMock()),
+        ):
+            await webhook.handle_pull_request(
+                self._PAYLOAD, auth, "mira", push_triggered=push_triggered
+            )
+        return seen.get("ok")
+
+    async def test_a_push_retry_stops_when_push_reviews_are_turned_off(self):
+        assert await self._still_current(True, review_on_synchronize=False) is False
+        assert await self._still_current(True, review_on_synchronize=True) is True
+        # A review that was not a push stays eligible.
+        assert await self._still_current(False, review_on_synchronize=False) is True
+
+    async def test_recovered_retarget_and_sweep_reviews_are_not_pushes(self):
+        from mira import review_job_runner as runner
+
+        assert {
+            runner.review_jobs.RETARGET_SOURCE,
+            runner.review_jobs.SWEEP_SOURCE,
+        } == runner._NOT_PUSH_SOURCES

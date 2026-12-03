@@ -805,6 +805,9 @@ async def handle_pull_request(
                 return False
             if branch_off:
                 return False
+            # A push review is only retried while push reviews are on.
+            if push and not cfg.review.review_on_synchronize:
+                return False
             return not await _ignored(info)
 
         async def _ignored(info: Any) -> bool:
@@ -904,8 +907,10 @@ async def handle_pull_request(
                 deferred = True
                 break
             filters = (strict.filter.allowed_authors, strict.filter.blocked_authors)
-            if branch_off or (
-                any(filters) and (not sender or author_is_filtered(sender, *filters))
+            if (
+                branch_off
+                or (push and not strict.review.review_on_synchronize)
+                or (any(filters) and (not sender or author_is_filtered(sender, *filters)))
             ):
                 break
             visibility[0] = ref.private

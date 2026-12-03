@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 INTERRUPTED_TITLE = "Review interrupted"
 
 PayloadHandler = Callable[..., Awaitable[None]]
+# Review jobs whose review was not triggered by a push.
+_NOT_PUSH_SOURCES = frozenset({review_jobs.RETARGET_SOURCE, review_jobs.SWEEP_SOURCE})
 
 
 def _db() -> Any:
@@ -544,10 +546,16 @@ async def recover_interrupted_jobs(
             )
             logger.info("Resuming interrupted review %s/%s#%s", job.owner, job.repo, job.pr_number)
             handed_over = True
+            # The payload's action is synthetic ("synchronize"): a retarget or
+            # sweep review was never a push; any other job keeps the
+            # conservative reading (a push).
+            not_push = {"push_triggered": False} if requeued.source in _NOT_PUSH_SOURCES else {}
             if retarget:
-                await handler(payload, app_auth, bot_name, full_diff=True, job_id=job.id)
+                await handler(
+                    payload, app_auth, bot_name, full_diff=True, job_id=job.id, **not_push
+                )
             else:
-                await handler(payload, app_auth, bot_name, job_id=job.id)
+                await handler(payload, app_auth, bot_name, job_id=job.id, **not_push)
             stats["resumed"] += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -852,6 +860,7 @@ async def sweep_once(
                     app_auth,
                     bot_name,
                     job_id=job_id,
+                    push_triggered=False,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Sweep review failed: %s", review_jobs.error_code(exc))
