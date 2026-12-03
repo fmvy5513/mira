@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote
 import httpx
 
 from mira.exceptions import ProviderError
+from mira.http_timeout import http_timeout
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
@@ -107,21 +108,32 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         self, method: str, url: str, *, ok: tuple[int, ...] = (200, 201), **kw: Any
     ) -> httpx.Response:
         headers = {"PRIVATE-TOKEN": self._token, **kw.pop("headers", {})}
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
             resp = await client.request(method, url, headers=headers, **kw)
         if resp.status_code not in ok:
             raise ProviderError(f"GitLab {method} {url} → {resp.status_code}: {resp.text[:300]}")
         return resp
 
     async def _paginate(self, url: str) -> list[dict[str, Any]]:
+        """Collect every page of a list endpoint.
+
+        The next page is always requested on ``url``'s own host and path. GitLab
+        builds ``Link`` from its configured external URL, which can differ from
+        the (internal) API base Mira was pointed at, so only the query is taken
+        from it and the PRIVATE-TOKEN is never sent to the host it names.
+        """
         out: list[dict[str, Any]] = []
         next_url: str | None = url + ("&" if "?" in url else "?") + "per_page=100"
-        async with httpx.AsyncClient(timeout=30) as client:
+        seen: set[str] = set()
+        async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
             while next_url:
+                if next_url in seen or len(seen) >= _MAX_PAGES:
+                    raise ProviderError(f"GitLab pagination did not terminate for {url}")
+                seen.add(next_url)
                 resp = await client.get(next_url, headers={"PRIVATE-TOKEN": self._token})
                 resp.raise_for_status()
                 out.extend(resp.json())
-                next_url = _next_link(resp.headers.get("link", ""))
+                next_url = _next_page_url(next_url, resp.headers)
         return out
 
     async def _self_username(self) -> str:
@@ -356,7 +368,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         """Bound the streamed probe even when GitLab ignores the Range header."""
         url = f"{self._project(pr_info)}/repository/files/{quote(path, safe='')}/raw?ref={ref}"
         async with (
-            httpx.AsyncClient(timeout=10, follow_redirects=False) as client,
+            httpx.AsyncClient(timeout=http_timeout(10), follow_redirects=False) as client,
             client.stream(
                 "GET", url, headers={"PRIVATE-TOKEN": self._token, "Range": "bytes=0-7999"}
             ) as response,
@@ -514,7 +526,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
                 )
             return path, entries
 
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=http_timeout(30)) as client:
             results = await asyncio.gather(*[_fetch_one(client, p) for p in paths])
         return {path: hist for path, hist in results if hist}
 
@@ -750,6 +762,44 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
     async def remove_label(self, pr_info: PRInfo, label: str) -> None:
         await self._request("PUT", self._mr(pr_info), data={"remove_labels": label})
+
+
+_MAX_PAGES = 1000
+_CONTINUATION_PARAMS = frozenset({"page", "cursor", "page_token", "id_after", "id_before"})
+
+
+def _next_page_url(current: str, headers: Any) -> str | None:
+    """The next page of ``current``, on ``current``'s host.
+
+    Takes only the continuation parameters (page, cursor, page_token, id_after,
+    id_before) from the ``Link`` header's rel="next" and merges them into
+    ``current``'s own query, so the request's filters (ref, per_page, ...) survive;
+    a Link without any falls back to ``X-Next-Page``. The Link's scheme, host and path are ignored. A next page that
+    is advertised but unusable is an error, never the end of the list.
+    """
+    base = httpx.URL(current)
+    link = _next_link(headers.get("link", ""))
+    if link:
+        try:
+            params = httpx.URL(link).params
+        except httpx.InvalidURL:
+            params = None
+        # Only the continuation parameters move the request forward; everything else in
+        # the Link (per_page, ref, ...) is the server echoing filters, and must neither
+        # count as "a usable next page" nor replace the caller's own.
+        cursor = (
+            {k: v for k, v in params.multi_items() if k in _CONTINUATION_PARAMS and v != ""}
+            if params is not None
+            else {}
+        )
+        if cursor:
+            return str(base.copy_merge_params(cursor))
+    page = (headers.get("x-next-page") or "").strip()
+    if page:
+        return str(base.copy_merge_params({"page": page}))
+    if link:
+        raise ProviderError("GitLab advertised a next page that cannot be followed")
+    return None
 
 
 def _next_link(link_header: str) -> str | None:
