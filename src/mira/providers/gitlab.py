@@ -770,21 +770,26 @@ _MAX_PAGES = 1000
 def _next_page_url(current: str, headers: Any) -> str | None:
     """The next page of ``current``, on ``current``'s host.
 
-    Takes the query from the ``Link`` header's rel="next" (page, id_after, ...), else
-    ``X-Next-Page``; the Link's scheme, host and path are ignored.
+    Takes the pagination parameters from the ``Link`` header's rel="next" (page,
+    id_after, page_token, ...) and merges them into ``current``'s own query, so the
+    request's filters (ref, recursive, ...) survive a cursor-only link; falls back to
+    ``X-Next-Page``. The Link's scheme, host and path are ignored. A next page that
+    is advertised but unusable is an error, never the end of the list.
     """
-    link = _next_link(headers.get("link", ""))
     base = httpx.URL(current)
+    link = _next_link(headers.get("link", ""))
     if link:
         try:
-            query = httpx.URL(link).query
+            params = httpx.URL(link).params
         except httpx.InvalidURL:
-            return None
-        if query:
-            return str(base.copy_with(query=query))
+            params = None
+        if params:
+            return str(base.copy_with(params=base.params.merge(params)))
     page = (headers.get("x-next-page") or "").strip()
     if page:
         return str(base.copy_merge_params({"page": page}))
+    if link:
+        raise ProviderError("GitLab advertised a next page that cannot be followed")
     return None
 
 

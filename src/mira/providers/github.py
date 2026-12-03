@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import itertools
 import logging
 import os
@@ -55,7 +56,7 @@ logger = logging.getLogger(__name__)
 # trying -- and logging -- once per thread. Re-tried after the cooldown in case
 # the permission was granted meanwhile.
 RESOLVE_DENIED_COOLDOWN_SECONDS = 3600.0
-_resolve_denied_until: dict[str, float] = {}
+_resolve_denied_until: dict[Any, float] = {}
 
 
 def _is_permission_denied(exc: BaseException) -> bool:
@@ -63,26 +64,30 @@ def _is_permission_denied(exc: BaseException) -> bool:
     return "FORBIDDEN" in text or "Resource not accessible by integration" in text
 
 
-def resolve_threads_denied(owner: str) -> bool:
-    """True while thread resolving is known to be forbidden for ``owner``."""
-    until = _resolve_denied_until.get(owner)
+def _denial_key(owner: str, repo: str, credential: Any) -> tuple[Any, ...]:
+    return (owner, repo, credential)
+
+
+def resolve_threads_denied(key: Any) -> bool:
+    """True while thread resolving is known to be forbidden for this repo + credential."""
+    until = _resolve_denied_until.get(key)
     if until is None:
         return False
     if time.monotonic() >= until:
-        del _resolve_denied_until[owner]
+        del _resolve_denied_until[key]
         return False
     return True
 
 
-def _note_resolve_denied(owner: str) -> None:
-    first = not resolve_threads_denied(owner)
-    _resolve_denied_until[owner] = time.monotonic() + RESOLVE_DENIED_COOLDOWN_SECONDS
+def _note_resolve_denied(key: Any, label: str) -> None:
+    first = not resolve_threads_denied(key)
+    _resolve_denied_until[key] = time.monotonic() + RESOLVE_DENIED_COOLDOWN_SECONDS
     if first:
         logger.warning(
             "GitHub App lacks Pull requests write permission for %s: cannot resolve "
             "review threads automatically. Grant it to stop this; resolving is skipped "
             "for %d minutes.",
-            owner,
+            label,
             int(RESOLVE_DENIED_COOLDOWN_SECONDS // 60),
         )
 
@@ -950,6 +955,10 @@ class GitHubProvider(BaseProvider):
                     "Content-Type": "application/json",
                 },
             )
+            if resp.status_code == 403 and "Resource not accessible by integration" in resp.text:
+                raise ProviderError(
+                    "GraphQL FORBIDDEN: Resource not accessible by integration (HTTP 403)"
+                )
             resp.raise_for_status()
             data = resp.json()
             if "errors" in data:
@@ -1005,7 +1014,7 @@ class GitHubProvider(BaseProvider):
                 len(thread_ids),
             )
 
-            if thread_ids and resolve_threads_denied(pr_info.owner):
+            if thread_ids and resolve_threads_denied(self._denial_key(pr_info)):
                 return 0
             done = 0
             for thread_id in thread_ids:
@@ -1014,7 +1023,9 @@ class GitHubProvider(BaseProvider):
                 except Exception as exc:
                     if not _is_permission_denied(exc):
                         raise
-                    _note_resolve_denied(pr_info.owner)
+                    _note_resolve_denied(
+                        self._denial_key(pr_info), f"{pr_info.owner}/{pr_info.repo}"
+                    )
                     break
                 done += 1
 
@@ -1245,12 +1256,25 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to fetch file content: {e}") from e
 
-    def resolve_threads_denied(self, owner: str) -> bool:
-        return resolve_threads_denied(owner)
+    def _denial_key(self, pr_info: PRInfo) -> tuple[Any, ...]:
+        """Repo + credential: an App installation (partial arg) or this provider's supplier."""
+        supplier = self._token_supplier
+        if isinstance(supplier, functools.partial):
+            credential: Any = (
+                supplier.func,
+                supplier.args,
+                tuple(sorted(supplier.keywords.items())),
+            )
+        else:
+            credential = id(supplier)
+        return _denial_key(pr_info.owner, pr_info.repo, credential)
+
+    def resolve_threads_denied(self, pr_info: PRInfo) -> bool:
+        return resolve_threads_denied(self._denial_key(pr_info))
 
     async def resolve_threads(self, pr_info: PRInfo, thread_ids: list[str]) -> int:
         """Resolve review threads by ID. Returns count of successfully resolved."""
-        if thread_ids and resolve_threads_denied(pr_info.owner):
+        if thread_ids and resolve_threads_denied(self._denial_key(pr_info)):
             logger.debug("Skipping thread resolve on %s: permission denied earlier", pr_info.url)
             return 0
         resolved = 0
@@ -1261,7 +1285,9 @@ class GitHubProvider(BaseProvider):
             except Exception as exc:
                 if _is_permission_denied(exc):
                     # One warning for the whole process; the rest would fail alike.
-                    _note_resolve_denied(pr_info.owner)
+                    _note_resolve_denied(
+                        self._denial_key(pr_info), f"{pr_info.owner}/{pr_info.repo}"
+                    )
                     break
                 logger.warning(
                     "Failed to resolve thread %s on PR %s: %s",
@@ -1269,7 +1295,7 @@ class GitHubProvider(BaseProvider):
                     pr_info.url,
                     exc,
                 )
-        if resolved < len(thread_ids) and not resolve_threads_denied(pr_info.owner):
+        if resolved < len(thread_ids) and not resolve_threads_denied(self._denial_key(pr_info)):
             logger.warning(
                 "Resolved %d/%d threads on PR %s (%d failed)",
                 resolved,

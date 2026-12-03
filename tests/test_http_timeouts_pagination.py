@@ -203,6 +203,51 @@ class TestGitLabPaginate:
         assert len(calls) == 1
 
 
+class TestPaginateEdgeCases:
+    @pytest.mark.asyncio
+    async def test_cursor_only_link_keeps_request_filters(self):
+        calls: list = []
+        responses = [
+            _Resp([{"id": 1}], {"link": '<https://pub/api/v4/x?page_token=abc>; rel="next"'}),
+            _Resp([]),
+        ]
+        with patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, calls)):
+            await GitLabProvider("t")._paginate(
+                "http://gl/api/v4/x/repository/tree?recursive=true&pagination=keyset&ref=dev"
+            )
+        p = httpx.URL(calls[1][0]).params
+        assert p["page_token"] == "abc"
+        assert (p["ref"], p["recursive"], p["pagination"], p["per_page"]) == (
+            "dev",
+            "true",
+            "keyset",
+            "100",
+        )
+
+    @pytest.mark.asyncio
+    async def test_unusable_link_falls_back_to_x_next_page(self):
+        calls: list = []
+        responses = [
+            _Resp([{"id": 1}], {"link": '<https://pub/api/v4/x>; rel="next"', "x-next-page": "2"}),
+            _Resp([{"id": 2}]),
+        ]
+        with patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, calls)):
+            out = await GitLabProvider("t")._paginate("http://gl/api/v4/x")
+        assert out == [{"id": 1}, {"id": 2}]
+        assert httpx.URL(calls[1][0]).params["page"] == "2"
+
+    @pytest.mark.asyncio
+    async def test_unusable_link_without_fallback_is_an_error(self):
+        from mira.exceptions import ProviderError
+
+        responses = [_Resp([{"id": 1}], {"link": '<https://pub/api/v4/x>; rel="next"'})]
+        with (
+            patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, [])),
+            pytest.raises(ProviderError),
+        ):
+            await GitLabProvider("t")._paginate("http://gl/api/v4/x")
+
+
 class TestRepoTreeKeepsConfiguredHost:
     @pytest.mark.asyncio
     async def test_link_on_public_host_requests_internal_host(self):
@@ -263,13 +308,13 @@ def _pr(owner="o1"):
     )
 
 
-def _provider():
+def _provider(supplier=None):
     p = GitHubProvider.__new__(GitHubProvider)
 
     async def _tok():
         return "t"
 
-    p._token_supplier = _tok
+    p._token_supplier = _tok if supplier is None else supplier
     return p
 
 
@@ -315,13 +360,64 @@ class TestResolveForbiddenOnce:
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert len(warnings) == 1
         assert "Pull requests write permission" in warnings[0].getMessage()
-        assert p.resolve_threads_denied("o1") is True
-        assert p.resolve_threads_denied("other") is False
+        assert p.resolve_threads_denied(_pr()) is True
+        assert p.resolve_threads_denied(_pr("other")) is False
+
+    @pytest.mark.asyncio
+    async def test_http_403_body_is_recognised(self, caplog):
+        attempts = 0
+
+        async def _post(self, url, **kw):
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(
+                403,
+                json={"message": "Resource not accessible by integration"},
+                request=httpx.Request("POST", url),
+            )
+
+        with (
+            patch.object(httpx.AsyncClient, "post", _post),
+            caplog.at_level(logging.WARNING, logger="mira.providers.github"),
+        ):
+            assert await _provider().resolve_threads(_pr(), ["A", "B"]) == 0
+        assert attempts == 1
+        assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+
+    @pytest.mark.asyncio
+    async def test_unrelated_403_is_not_a_denial(self):
+        async def _post(self, url, **kw):
+            return httpx.Response(
+                403, json={"message": "rate limited"}, request=httpx.Request("POST", url)
+            )
+
+        with patch.object(httpx.AsyncClient, "post", _post):
+            p = _provider()
+            await p.resolve_threads(_pr(), ["A"])
+        assert p.resolve_threads_denied(_pr()) is False
+
+    @pytest.mark.asyncio
+    async def test_denial_is_scoped_to_repo_and_installation(self):
+        import functools
+
+        async def _tok(installation_id):
+            return "t"
+
+        denied = _provider(functools.partial(_tok, 1))
+        gh._resolve_denied_until[denied._denial_key(_pr())] = 10**12
+        assert denied.resolve_threads_denied(_pr()) is True
+        # a reinstalled App (new installation id), a sibling repo, another provider
+        assert _provider(functools.partial(_tok, 2)).resolve_threads_denied(_pr()) is False
+        other_repo = _pr()
+        other_repo.repo = "other"
+        assert denied.resolve_threads_denied(other_repo) is False
+        # same installation id on a new provider instance still skips
+        assert _provider(functools.partial(_tok, 1)).resolve_threads_denied(_pr()) is True
 
     @pytest.mark.asyncio
     async def test_retries_after_cooldown(self):
-        gh._resolve_denied_until["o1"] = 0.0  # long expired
-        assert gh.resolve_threads_denied("o1") is False
+        gh._resolve_denied_until[_provider()._denial_key(_pr())] = 0.0  # long expired
+        assert _provider().resolve_threads_denied(_pr()) is False
 
         async def _post(self, url, **kw):
             return httpx.Response(
@@ -347,7 +443,7 @@ class TestResolveForbiddenOnce:
             caplog.at_level(logging.WARNING, logger="mira.providers.github"),
         ):
             assert await _provider().resolve_threads(_pr(), ["A", "B"]) == 0
-        assert gh.resolve_threads_denied("o1") is False
+        assert _provider().resolve_threads_denied(_pr()) is False
         assert len([r for r in caplog.records if "Failed to resolve thread" in r.getMessage()]) == 2
 
 

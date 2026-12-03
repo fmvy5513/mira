@@ -175,7 +175,7 @@ async def resolve_verified_threads(
         else:
             resolved = await provider.resolve_threads(pr_info, verified_ids)
             denied = getattr(provider, "resolve_threads_denied", None)
-            if resolved < len(verified_ids) and callable(denied) and denied(pr_info.owner) is True:
+            if resolved < len(verified_ids) and callable(denied) and denied(pr_info) is True:
                 # The provider already said once why it cannot resolve; not an error.
                 logger.info(
                     "Left %d verified-fixed thread(s) open on PR %s: no permission to resolve",
