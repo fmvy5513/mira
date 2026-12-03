@@ -14,6 +14,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm import provider_profiles as profiles
+from mira.llm.health import failure_summary, note_failover, note_fallback_failure
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 
 logger = logging.getLogger(__name__)
@@ -612,10 +613,11 @@ class OpenAICompatibleProvider:
             raise
         except Exception as primary_err:
             if self.config.fallback_model:
+                note_failover(primary_err)
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     self.config.model,
-                    primary_err,
+                    failure_summary(primary_err),
                     self.config.fallback_model,
                 )
                 try:
@@ -628,6 +630,7 @@ class OpenAICompatibleProvider:
                         omit_temperature=omit_temperature,
                     )
                 except Exception as fallback_err:
+                    note_fallback_failure(fallback_err)
                     _reraise_if_blocked(fallback_err)
                     raise LLMError(
                         "both_models_failed",
@@ -665,10 +668,11 @@ class OpenAICompatibleProvider:
             raise
         except Exception as primary_err:
             if self.config.fallback_model:
+                note_failover(primary_err)
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     self.config.model,
-                    primary_err,
+                    failure_summary(primary_err),
                     self.config.fallback_model,
                 )
                 try:
@@ -680,6 +684,7 @@ class OpenAICompatibleProvider:
                         force_tool=force_tool,
                     )
                 except Exception as fallback_err:
+                    note_fallback_failure(fallback_err)
                     _reraise_if_blocked(fallback_err)
                     if isinstance(primary_err, StructuredOutputError) or isinstance(
                         fallback_err, StructuredOutputError
@@ -717,10 +722,11 @@ class OpenAICompatibleProvider:
             raise
         except Exception as primary_err:
             if self.config.fallback_model:
+                note_failover(primary_err)
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     self.config.model,
-                    primary_err,
+                    failure_summary(primary_err),
                     self.config.fallback_model,
                 )
                 try:
@@ -728,6 +734,7 @@ class OpenAICompatibleProvider:
                         self.config.fallback_model, messages, tools, temperature=temperature
                     )
                 except Exception as fallback_err:
+                    note_fallback_failure(fallback_err)
                     _reraise_if_blocked(fallback_err)
                     raise LLMError(
                         "both_models_failed",

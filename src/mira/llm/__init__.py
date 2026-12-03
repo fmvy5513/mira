@@ -14,7 +14,10 @@ def create_llm(config: LLMConfig) -> LLMProviderProtocol:
     Returns an instance satisfying LLMProviderProtocol.
     """
     if not config.fallbacks:
-        return _create_single(config)
+        # Record each call's outcome for GET /api/llm-health.
+        from mira.llm.health import RecordingProvider
+
+        return RecordingProvider(_create_single(config))  # type: ignore[return-value]
     from mira.llm.fallback_chain import (
         FallbackChainProvider,
         build_or_unavailable,
