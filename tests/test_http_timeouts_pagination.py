@@ -248,6 +248,41 @@ class TestPaginateEdgeCases:
             await GitLabProvider("t")._paginate("http://gl/api/v4/x")
 
 
+class TestLinkVersusXNextPage:
+    @pytest.mark.asyncio
+    async def test_cursorless_link_does_not_override_x_next_page(self):
+        calls: list = []
+        responses = [
+            _Resp(
+                [{"id": 1}],
+                {"link": '<https://pub/api/v4/x?per_page=100>; rel="next"', "x-next-page": "2"},
+            ),
+            _Resp([{"id": 2}], {"x-next-page": ""}),
+        ]
+        with patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, calls)):
+            out = await GitLabProvider("t")._paginate("http://gl/api/v4/x?per_page=50")
+        assert out == [{"id": 1}, {"id": 2}]
+        assert httpx.URL(calls[1][0]).params["page"] == "2"
+        assert httpx.URL(calls[1][0]).params["per_page"] == "50"
+
+    @pytest.mark.asyncio
+    async def test_link_cannot_replace_callers_filters(self):
+        calls: list = []
+        responses = [
+            _Resp(
+                [{"id": 1}],
+                {"link": '<https://pub/api/v4/x?ref=evil&per_page=1&page_token=abc>; rel="next"'},
+            ),
+            _Resp([]),
+        ]
+        with patch("mira.providers.gitlab.httpx.AsyncClient", _client_recording(responses, calls)):
+            await GitLabProvider("t")._paginate("http://gl/api/v4/x?ref=main&per_page=100")
+        params = httpx.URL(calls[1][0]).params
+        assert params["page_token"] == "abc"
+        assert params["ref"] == "main"
+        assert params["per_page"] == "100"
+
+
 class TestRepoTreeKeepsConfiguredHost:
     @pytest.mark.asyncio
     async def test_link_on_public_host_requests_internal_host(self):
@@ -397,22 +432,49 @@ class TestResolveForbiddenOnce:
         assert p.resolve_threads_denied(_pr()) is False
 
     @pytest.mark.asyncio
-    async def test_denial_is_scoped_to_repo_and_installation(self):
+    async def test_denial_is_shared_by_repos_of_one_installation_only(self):
         import functools
 
-        async def _tok(installation_id):
+        class _Auth:
+            async def get_installation_token(self, installation_id):
+                return "t"
+
+        auth = _Auth()
+        denied = _provider(functools.partial(auth.get_installation_token, 1))
+        gh._note_resolve_denied(denied._denial_key(_pr()), "o1/r")
+        sibling = _pr()
+        sibling.repo = "other"
+        assert denied.resolve_threads_denied(_pr()) is True
+        assert denied.resolve_threads_denied(sibling) is True  # same installation
+        again = _provider(functools.partial(_Auth().get_installation_token, 1))
+        assert again.resolve_threads_denied(sibling) is True
+        reinstalled = _provider(functools.partial(auth.get_installation_token, 2))
+        assert reinstalled.resolve_threads_denied(_pr()) is False
+        assert denied.resolve_threads_denied(_pr("o2")) is False
+
+    def test_string_tokens_share_by_value_and_hold_no_secret(self):
+        a, b = GitHubProvider("tok-A"), GitHubProvider("tok-A")
+        c = GitHubProvider("tok-B")
+        gh._note_resolve_denied(a._denial_key(_pr()), "o1/r")
+        assert b.resolve_threads_denied(_pr()) is True
+        assert c.resolve_threads_denied(_pr()) is False
+        assert "tok-A" not in repr(list(gh._resolve_denied_until))
+
+    def test_opaque_supplier_is_scoped_to_its_provider(self):
+        async def _tok():
             return "t"
 
-        denied = _provider(functools.partial(_tok, 1))
-        gh._resolve_denied_until[denied._denial_key(_pr())] = 10**12
-        assert denied.resolve_threads_denied(_pr()) is True
-        # a reinstalled App (new installation id), a sibling repo, another provider
-        assert _provider(functools.partial(_tok, 2)).resolve_threads_denied(_pr()) is False
-        other_repo = _pr()
-        other_repo.repo = "other"
-        assert denied.resolve_threads_denied(other_repo) is False
-        # same installation id on a new provider instance still skips
-        assert _provider(functools.partial(_tok, 1)).resolve_threads_denied(_pr()) is True
+        a, b = GitHubProvider(_tok), GitHubProvider(_tok)
+        gh._note_resolve_denied(a._denial_key(_pr()), "o1/r")
+        assert a.resolve_threads_denied(_pr()) is True
+        assert b.resolve_threads_denied(_pr()) is False
+
+    def test_cache_is_bounded_and_drops_expired_without_a_lookup(self):
+        gh._resolve_denied_until[("old", "x")] = 0.0
+        for i in range(gh._MAX_DENIAL_ENTRIES + 50):
+            gh._note_resolve_denied(("o", ("k", i)), "o")
+        assert ("old", "x") not in gh._resolve_denied_until
+        assert len(gh._resolve_denied_until) <= gh._MAX_DENIAL_ENTRIES
 
     @pytest.mark.asyncio
     async def test_retries_after_cooldown(self):

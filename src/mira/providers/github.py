@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
 import itertools
 import logging
 import os
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -64,8 +66,26 @@ def _is_permission_denied(exc: BaseException) -> bool:
     return "FORBIDDEN" in text or "Resource not accessible by integration" in text
 
 
-def _denial_key(owner: str, repo: str, credential: Any) -> tuple[Any, ...]:
-    return (owner, repo, credential)
+_MAX_DENIAL_ENTRIES = 256
+_PROCESS_SALT = os.urandom(16)
+
+
+def _denial_key(owner: str, credential: Any) -> tuple[Any, ...]:
+    """Cooldown key: owner + credential. App permissions are per installation, so
+    every repo under one installation shares the denial; no repo in the key."""
+    return (owner, credential)
+
+
+def _token_fingerprint(token: str) -> str:
+    """Stable, non-secret identity of a string token (salted per process)."""
+    return hashlib.sha256(_PROCESS_SALT + token.encode()).hexdigest()[:24]
+
+
+def _prune_denials(now: float) -> None:
+    for k in [k for k, until in _resolve_denied_until.items() if until <= now]:
+        del _resolve_denied_until[k]
+    while len(_resolve_denied_until) >= _MAX_DENIAL_ENTRIES:
+        del _resolve_denied_until[min(_resolve_denied_until, key=_resolve_denied_until.get)]
 
 
 def resolve_threads_denied(key: Any) -> bool:
@@ -81,6 +101,7 @@ def resolve_threads_denied(key: Any) -> bool:
 
 def _note_resolve_denied(key: Any, label: str) -> None:
     first = not resolve_threads_denied(key)
+    _prune_denials(time.monotonic())
     _resolve_denied_until[key] = time.monotonic() + RESOLVE_DENIED_COOLDOWN_SECONDS
     if first:
         logger.warning(
@@ -287,6 +308,17 @@ def _open_pr_ref(pr: Any) -> OpenPRRef:
     )
 
 
+def _credential_identity(token: Any) -> tuple[Any, ...]:
+    if isinstance(token, str):
+        return ("token", _token_fingerprint(token))
+    if isinstance(token, functools.partial) and getattr(token.func, "__name__", "") == (
+        "get_installation_token"
+    ):
+        # An App installation: ids are globally unique, a reinstall gets a new one.
+        return ("installation", token.args, tuple(sorted(token.keywords.items())))
+    return ("provider", uuid.uuid4().hex)
+
+
 class GitHubProvider(BaseProvider):
     """GitHub code hosting provider."""
 
@@ -294,6 +326,7 @@ class GitHubProvider(BaseProvider):
         if not token:
             raise ProviderError("GitHub token is required")
         self._token_supplier = _async_constant(token) if isinstance(token, str) else token
+        self._credential_id = _credential_identity(token)
 
     async def _resolve_token(self) -> str:
         return await self._token_supplier()
@@ -1257,17 +1290,14 @@ class GitHubProvider(BaseProvider):
             raise ProviderError(f"Failed to fetch file content: {e}") from e
 
     def _denial_key(self, pr_info: PRInfo) -> tuple[Any, ...]:
-        """Repo + credential: an App installation (partial arg) or this provider's supplier."""
-        supplier = self._token_supplier
-        if isinstance(supplier, functools.partial):
-            credential: Any = (
-                supplier.func,
-                supplier.args,
-                tuple(sorted(supplier.keywords.items())),
-            )
-        else:
-            credential = id(supplier)
-        return _denial_key(pr_info.owner, pr_info.repo, credential)
+        """Owner + credential. The credential is the App installation id, a token
+        fingerprint, or (opaque supplier) this provider instance -- never an object id
+        or a bound method, so nothing is retained and nothing can be recycled."""
+        credential = getattr(self, "_credential_id", None)
+        if credential is None:
+            credential = _credential_identity(self._token_supplier)
+            self._credential_id = credential
+        return _denial_key(pr_info.owner, credential)
 
     def resolve_threads_denied(self, pr_info: PRInfo) -> bool:
         return resolve_threads_denied(self._denial_key(pr_info))

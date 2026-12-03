@@ -765,15 +765,16 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
 
 
 _MAX_PAGES = 1000
+_CONTINUATION_PARAMS = frozenset({"page", "cursor", "page_token", "id_after", "id_before"})
 
 
 def _next_page_url(current: str, headers: Any) -> str | None:
     """The next page of ``current``, on ``current``'s host.
 
-    Takes the pagination parameters from the ``Link`` header's rel="next" (page,
-    id_after, page_token, ...) and merges them into ``current``'s own query, so the
-    request's filters (ref, recursive, ...) survive a cursor-only link; falls back to
-    ``X-Next-Page``. The Link's scheme, host and path are ignored. A next page that
+    Takes only the continuation parameters (page, cursor, page_token, id_after,
+    id_before) from the ``Link`` header's rel="next" and merges them into
+    ``current``'s own query, so the request's filters (ref, per_page, ...) survive;
+    a Link without any falls back to ``X-Next-Page``. The Link's scheme, host and path are ignored. A next page that
     is advertised but unusable is an error, never the end of the list.
     """
     base = httpx.URL(current)
@@ -783,8 +784,16 @@ def _next_page_url(current: str, headers: Any) -> str | None:
             params = httpx.URL(link).params
         except httpx.InvalidURL:
             params = None
-        if params:
-            return str(base.copy_with(params=base.params.merge(params)))
+        # Only the continuation parameters move the request forward; everything else in
+        # the Link (per_page, ref, ...) is the server echoing filters, and must neither
+        # count as "a usable next page" nor replace the caller's own.
+        cursor = (
+            {k: v for k, v in params.multi_items() if k in _CONTINUATION_PARAMS}
+            if params is not None
+            else {}
+        )
+        if cursor:
+            return str(base.copy_merge_params(cursor))
     page = (headers.get("x-next-page") or "").strip()
     if page:
         return str(base.copy_merge_params({"page": page}))
