@@ -554,7 +554,7 @@ class OutageConfig(BaseModel):
     # A parked review older than this is dropped and the PR is told so.
     max_wait_hours: float = Field(default=24.0, gt=0)
     # Notify administrators after this many consecutive failures.
-    alert_after_failures: int = Field(default=2, ge=1)
+    alert_after_failures: int = Field(default=5, ge=1)
 
 
 class ProviderConfig(BaseModel):
