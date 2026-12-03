@@ -74,12 +74,16 @@ These upstream files have the most fork changes. A change to them needs the most
    ```bash
    set -euo pipefail
    BASE=<base sha from the check>
+   UPSTREAM=<upstream sha from the check>
    BRANCH=$(git symbolic-ref --short HEAD)  # the sync branch
    # The merge must be committed, with nothing left over, or SYNC is the base.
    ! git rev-parse -q --verify MERGE_HEAD >/dev/null || { echo "merge not committed"; exit 1; }
    git diff --quiet HEAD || { echo "uncommitted changes"; exit 1; }
    SYNC=$(git rev-parse HEAD)
    [ "$SYNC" != "$BASE" ] || { echo "the sync branch has no merge commit"; exit 1; }
+   # It must hold both commits the check tested.
+   git merge-base --is-ancestor "$BASE" "$SYNC" || { echo "base is not in the sync branch"; exit 1; }
+   git merge-base --is-ancestor "$UPSTREAM" "$SYNC" || { echo "upstream is not in the sync branch"; exit 1; }
    trap 'git checkout -q "$BRANCH"' EXIT    # always end back on the sync branch
    failing() {                              # $1 commit, $2 output file
      git checkout -q --detach "$1"

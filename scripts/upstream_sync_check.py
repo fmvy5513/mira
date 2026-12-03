@@ -1,7 +1,7 @@
 """Trial-merge miracodeai/mira into this fork's production branch and report.
 
 Read-only for the current checkout: the merge runs with ``git merge-tree``
-in the object database (git 2.38 or newer), so no working tree is touched.
+in the object database (git 2.40 or newer, for ``--attr-source``), so no working tree is touched.
 Nothing is committed or pushed; the fetched refs are private to the run and
 removed afterwards.
 
@@ -48,12 +48,15 @@ def fetch(remote: str, branch: str, name: str) -> str:
     if remote not in git("remote").split():
         raise RuntimeError(f"no remote named {remote!r}")
     ref = f"{_RUN_REFS}/{name}"
+    # Fetch by URL, not by remote name: git then updates no remote-tracking
+    # ref of that remote (no opportunistic update), only the run's own ref.
+    url = git("remote", "get-url", remote)
     git(
         "fetch",
         "-q",
         "--no-tags",
         "--no-write-fetch-head",
-        remote,
+        url,
         f"+refs/heads/{branch}:{ref}",
     )
     return git("rev-parse", "--verify", f"{ref}^{{commit}}")
@@ -75,6 +78,13 @@ def main() -> int:
         if not _NAME.fullmatch(value) or ".." in value:
             print(f"invalid name: {value!r}", file=sys.stderr)
             return 2
+    version = re.search(r"(\d+)\.(\d+)", git("--version"))
+    if not version or (int(version[1]), int(version[2])) < (2, 40):
+        print(
+            "git 2.40 or newer is required (merge-tree --write-tree, --attr-source)",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         return run(opts)
@@ -120,6 +130,16 @@ def run(opts: argparse.Namespace) -> int:
     # no hooks, no smudge/clean filters, no rerere. Attributes come from the
     # empty tree and no attributes file, so no custom merge driver runs either.
     empty_tree = git("hash-object", "-t", "tree", "-w", "--stdin", check=True, stdin="")
+    # A driver configured locally (or named in .git/info/attributes) is
+    # replaced by ``false``: it reports a conflict instead of running code.
+    drivers = {
+        key.rsplit(".", 1)[0]
+        for key in git(
+            "config", "--name-only", "--get-regexp", r"^merge\..*\.driver$", check=False
+        ).splitlines()
+        if key
+    }
+    no_drivers = [arg for d in sorted(drivers) for arg in ("-c", f"{d}.driver=false")]
     with tempfile.TemporaryDirectory(prefix="mira-sync-") as tmpdir:
         merged = subprocess.run(
             [
@@ -127,6 +147,7 @@ def run(opts: argparse.Namespace) -> int:
                 f"--attr-source={empty_tree}",
                 "-c",
                 f"core.attributesFile={Path(tmpdir) / 'none'}",
+                *no_drivers,
                 "merge-tree",
                 "--write-tree",
                 "--name-only",
@@ -141,8 +162,11 @@ def run(opts: argparse.Namespace) -> int:
     if merged.returncode not in (0, 1):
         print(merged.stderr.strip(), file=sys.stderr)
         return 2
-    # First line is the merged tree; the rest are conflicted paths.
+    # First line is the merged tree; the rest are conflicted paths. Exit 1
+    # is a conflict even if git lists no path for it.
     conflicts = sorted(set(merged.stdout.splitlines()[1:])) if merged.returncode == 1 else []
+    if merged.returncode == 1 and not conflicts:
+        conflicts = ["(git reported a conflict without naming a path)"]
 
     if conflicts:
         print(f"\nTrial merge CONFLICTS ({len(conflicts)}):")
