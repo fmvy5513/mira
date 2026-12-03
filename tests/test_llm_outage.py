@@ -1556,6 +1556,10 @@ class TestRound6:
         assert not is_terminal_error(
             ProviderError("MR revision could not be verified during diff retrieval")
         )
+        # A definite refusal is terminal; a throttle or server error is not.
+        assert is_terminal_error(ProviderError("GitLab GET /x -> 403"))
+        assert not is_terminal_error(ProviderError("GitLab GET /x -> 429"))
+        assert not is_terminal_error(ProviderError("GitLab GET /x -> 502"))
 
     async def test_a_database_error_during_setup_is_failed_not_terminal(self):
         import sqlite3

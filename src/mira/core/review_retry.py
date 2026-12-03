@@ -117,12 +117,17 @@ def is_terminal_error(exc: BaseException) -> bool:
     own errors that retrying cannot fix (a refusal, a bad credential). Anything
     unclassified (a database or network hiccup) is not terminal.
 
-    A platform (provider) error is never terminal: it reflects the PR's or
-    the platform's state at that moment (a diff not verified or collected
-    yet, a timeout), which can change, and the deferral's own expiry bounds
-    how long it is kept."""
+    A platform (provider) error is terminal only when the platform gave a
+    definite 4xx refusal (permission denied, not found): retrying gets the
+    same answer. Without a status it reflects the PR's state at that moment
+    (a diff not verified or collected yet), which can change; the deferral's
+    own expiry bounds how long it is kept."""
     if isinstance(exc, ProviderError):
-        return False
+        match = _STATUS_RE.search(str(exc))
+        if not match:
+            return False
+        status = int(match.group(1))
+        return 400 <= status < 500 and status not in _TRANSIENT_HTTP
     return isinstance(exc, MiraError) and not is_transient_error(exc)
 
 
