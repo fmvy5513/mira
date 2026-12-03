@@ -29,6 +29,7 @@ from mira.llm.response_parser import (
     parse_llm_response,
 )
 from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, SUBMIT_REVIEW_TOOL
+from mira.llm_outage import exception_outage_class
 from mira.models import ChunkFailure, HunkInfo, KeyIssue, ReviewComment, Severity, WalkthroughResult
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,8 @@ class AgenticLoopResult:
     error: str | None = None
     # The provider refused (content policy): nothing is forced or retried.
     blocked: bool = False
+    # Catalog code of the model error behind ``error`` (e.g. ``all_models_failed``).
+    error_code: str = ""
 
 
 class PassResult(list):
@@ -68,6 +71,22 @@ def _response_excerpt(text: object, limit: int = 300) -> str:
     return excerpt[:limit] + ("…" if len(excerpt) > limit else "")
 
 
+class _CodedError(str):
+    """An error string that also carries the model error's catalog code."""
+
+    code: str = ""
+
+
+def _coded(exc: BaseException, text: str) -> str:
+    err = _CodedError(text)
+    code = getattr(exc, "code", "")
+    code = code if isinstance(code, str) else ""
+    # A single provider's exhausted-retries error carries the same outage code
+    # the backup chain gives (so the review can be parked and retried).
+    err.code = exception_outage_class(exc) or code
+    return err
+
+
 def _agentic_result(value: object) -> AgenticLoopResult:
     """Accept the dataclass plus legacy string/duck-typed loop results."""
     if isinstance(value, AgenticLoopResult):
@@ -83,6 +102,7 @@ def _agentic_result(value: object) -> AgenticLoopResult:
         last_content=getattr(value, "last_content", "") or "",
         error=getattr(value, "error", None),
         blocked=bool(getattr(value, "blocked", False)),
+        error_code=str(getattr(value, "error_code", "") or ""),
     )
 
 
@@ -113,7 +133,7 @@ async def _force_submit_review(
             if is_blocked(exc):
                 raise
             logger.warning("Forced submit_review call failed: %s", exc)
-            return "", f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
+            return "", _coded(exc, f"{type(exc).__name__}: {_response_excerpt(str(exc))}")
         else:
             # Strict providers raise on prose, but validating here also catches
             # prompt-emulated providers (and mocked responses) that return prose.
@@ -339,6 +359,7 @@ async def _force_and_finish(
         tool_calls=calls_made,
         last_content=last_content,
         error=error,
+        error_code=getattr(error, "code", "") if error else "",
     )
 
 
@@ -383,7 +404,7 @@ async def agentic_review_loop(
             msg = await llm.complete_agentic(convo, tools=tools)
         except Exception as exc:
             logger.warning("Agentic hop %d failed: %s", hop + 1, exc)
-            error = f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
+            error = _coded(exc, f"{type(exc).__name__}: {_response_excerpt(str(exc))}")
             if is_blocked(exc) or not investigated:
                 # Nothing gathered yet: report it; the caller's single-shot
                 # path is the better recovery than forcing an empty transcript.
@@ -394,6 +415,7 @@ async def agentic_review_loop(
                     last_content=last_content,
                     error=error,
                     blocked=is_blocked(exc),
+                    error_code=getattr(error, "code", ""),
                 )
             # Evidence already gathered is worth a submission.
             return await _force_and_finish(

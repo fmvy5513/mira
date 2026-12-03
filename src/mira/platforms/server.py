@@ -22,6 +22,8 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from mira.llm_outage import build_hooks as build_outage_hooks
+from mira.llm_outage import run_forever as run_outage_worker
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.github.webhook import (
     _verify_signature,
@@ -166,9 +168,27 @@ def create_app(
             )
         )
 
+        # Model-service outages: probe the model service while abandoned
+        # reviews wait, re-run them once it answers, alert the admins.
+        outage_hooks = build_outage_hooks(
+            app_auth=app_auth, gitlab_auth=gitlab_auth, bot_name=bot_name
+        )
+        # Also with no hooks (Forgejo/Bitbucket only): the probe and the alerts
+        # still work, there is just nothing to re-run.
+        outage_task = asyncio.create_task(run_outage_worker(outage_hooks))
+        outage_task.add_done_callback(
+            lambda t: (
+                logger.warning("LLM outage worker crashed (%s)", type(t.exception()).__name__)
+                if not t.cancelled() and t.exception()
+                else None
+            )
+        )
+
         yield
         if not probe_task.done():
             probe_task.cancel()
+        if not outage_task.done():
+            outage_task.cancel()
         if jobs_task is not None and not jobs_task.done():
             jobs_task.cancel()
         if backfill_task is not None and not backfill_task.done():

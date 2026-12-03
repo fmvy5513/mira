@@ -46,6 +46,7 @@ from mira.core.threads import (
     thread_title,
 )
 from mira.exceptions import (
+    LLMError,
     MiraError,
     ResponseParseError,
     RevisionChanged,
@@ -64,6 +65,7 @@ from mira.llm.response_parser import (
     parse_llm_response,
     parse_walkthrough_response,
 )
+from mira.llm_outage import exception_outage_class
 from mira.models import (
     PR_SUMMARY_END,
     PR_SUMMARY_START,
@@ -2234,6 +2236,7 @@ class ReviewEngine:
             *,
             hops: int | None = None,
             excerpt: str = "",
+            code: str = "",
         ) -> ChunkFailure:
             failure = ChunkFailure(
                 chunk_index=idx,
@@ -2241,6 +2244,7 @@ class ReviewEngine:
                 reason=reason,
                 hops=hops,
                 excerpt=_response_excerpt(excerpt),
+                code=code,
             )
             audit.append(
                 {
@@ -2273,6 +2277,7 @@ class ReviewEngine:
                     )
                 )
             raw_response = ""
+            loop_error_code = ""
             hops: int | None = None
             async with semaphore:
                 logger.info(
@@ -2334,6 +2339,7 @@ class ReviewEngine:
                             raw_response = loop_result
                         else:
                             raw_response = loop_result.raw_arguments
+                            loop_error_code = getattr(loop_result, "error_code", "") or ""
                             hops = loop_result.hops or None
                             audit.append(
                                 {
@@ -2367,6 +2373,7 @@ class ReviewEngine:
                                 chunk,
                                 "structured output failed",
                                 hops=hops,
+                                code=loop_error_code,
                             )
                         )
 
@@ -2477,6 +2484,9 @@ class ReviewEngine:
                             f"review failed ({type(exc).__name__})",
                             hops=hops,
                             excerpt=raw_response or str(exc),
+                            code=(exception_outage_class(exc) or exc.code)
+                            if isinstance(exc, LLMError)
+                            else "",
                         )
                     )
 

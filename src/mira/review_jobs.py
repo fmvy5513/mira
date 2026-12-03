@@ -794,6 +794,22 @@ def unbind_attempt(token: contextvars.Token[int | None]) -> None:
     _attempt_job.reset(token)
 
 
+def attempt_sender() -> str:
+    """Login of the sender of the event the current owned attempt serves
+    (``""`` when there is none or it cannot be read). Best-effort."""
+    job_id = _attempt_job.get()
+    if job_id is None:
+        return ""
+    try:
+        from mira.platforms.index_handlers import _get_app_db
+
+        job = get_job(_get_app_db(), job_id)
+        return str(job.sender or "") if job is not None else ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("review job read failed: %s", error_code(exc))
+        return ""
+
+
 def note_check_run(run_id: int | None) -> None:
     """Record the check run the owned attempt started. Best-effort."""
     job_id = _attempt_job.get()

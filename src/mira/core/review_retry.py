@@ -119,6 +119,63 @@ class RetryAttempt:
         return self.next_delay is not None
 
 
+def is_terminal_error(exc: BaseException) -> bool:
+    """True when a failed review would fail the same way again: one of Mira's
+    own errors that retrying cannot fix (a refusal, a bad credential). Anything
+    unclassified (a database or network hiccup) is not terminal.
+
+    A platform (provider) error is terminal only when the platform gave a
+    definite 4xx refusal (permission denied, not found): retrying gets the
+    same answer. Without a status it reflects the PR's state at that moment
+    (a diff not verified or collected yet), which can change; the deferral's
+    own expiry bounds how long it is kept. A rate-limit 403 is a throttle,
+    not a refusal. Other Mira errors (a settings read that failed, say) are
+    not terminal either: only a model refusal or a bad model credential is."""
+    if isinstance(exc, ProviderError):
+        status = _http_status(exc)
+        if status is None or _is_rate_limited(exc):
+            return False
+        return 400 <= status < 500 and status not in _TRANSIENT_HTTP
+    return isinstance(exc, LLMError) and not is_transient_error(exc)
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    """Whether a provider error (or what it wraps) is a rate limit."""
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if "RateLimit" in type(cause).__name__ or "rate limit" in str(cause).lower():
+            return True
+        cause = cause.__cause__ or cause.__context__
+    return False
+
+
+def _http_status(exc: BaseException) -> int | None:
+    """The HTTP status behind a provider error, if one is known.
+
+    Read from the message (``... -> 403``) or from the wrapped exception: a
+    PyGithub ``GithubException`` carries ``status``, an ``httpx`` error its
+    ``response``.
+    """
+    match = _STATUS_RE.search(str(exc))
+    if match:
+        return int(match.group(1))
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        status = getattr(cause, "status", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+        response = getattr(cause, "response", None)
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+        cause = cause.__cause__ or cause.__context__
+    return None
+
+
 def is_transient_error(exc: BaseException) -> bool:
     """True when a failed review attempt is worth retrying."""
     if isinstance(exc, NonRetriableLLMError):

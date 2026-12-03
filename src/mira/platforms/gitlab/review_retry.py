@@ -128,6 +128,8 @@ async def run_gitlab_mr_review(
             bound: str = head,
             first_visibility: bool | None = visibility,
             full: bool = restarts > 0,
+            sender: str = who,
+            push_flag: bool = push,
         ) -> Any:
             # A delayed attempt does not replay the event's visibility: a
             # project made public during the backoff must not get a review
@@ -157,6 +159,9 @@ async def run_gitlab_mr_review(
                 expected_base_branch=target_branch,
                 # A restart on a new head reviews the whole MR, not a compare.
                 full_diff=full,
+                # Kept with a parked review: its replay re-checks author filters.
+                sender=sender,
+                push_triggered=push_flag,
             )
 
         async def _still_current(

@@ -592,6 +592,8 @@ class TestAdminEndpoints:
             nf.REVIEW_HIGH_SEVERITY,
             nf.REVIEW_FAILED,
             nf.INDEXING_COMPLETED,
+            nf.LLM_OUTAGE,
+            nf.LLM_RECOVERED,
         }
 
     def test_get_by_id_returns_full_url(self, in_memory_db: AppDatabase):

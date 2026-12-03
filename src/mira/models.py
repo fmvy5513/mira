@@ -197,6 +197,9 @@ class ChunkFailure:
     reason: str = ""
     hops: int | None = None
     excerpt: str = ""
+    # The model error's catalog code (e.g. ``all_models_failed``) when the
+    # chunk failed because the model service did; empty otherwise.
+    code: str = ""
 
 
 @dataclass
@@ -551,6 +554,8 @@ class PRInfo:
     # "open" / "closed" / "merged"; empty when the platform did not say. Used
     # to drop a pending review retry for a PR that is no longer open.
     pr_state: str = ""
+    # Current labels when the platform reports them (GitLab); ``None`` = unknown.
+    labels: list[str] | None = None
 
 
 @dataclass

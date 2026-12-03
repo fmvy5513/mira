@@ -15,9 +15,15 @@ from datetime import datetime
 from functools import partial
 from typing import Any, Protocol
 
-from mira import review_jobs
+from mira import llm_outage, review_jobs
 from mira.config import load_config
-from mira.core.review_retry import RetryAttempt, RetryPolicy, RetryState, run_with_retry
+from mira.core.review_retry import (
+    RetryAttempt,
+    RetryPolicy,
+    RetryState,
+    is_terminal_error,
+    run_with_retry,
+)
 from mira.core.review_status import tracker as review_tracker
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
@@ -657,6 +663,12 @@ async def dispatch_github_event(
 _SLOT_WAIT_SECONDS = 1800.0
 _SLOT_POLL_SECONDS = 15.0
 
+# What ``handle_pull_request`` reports (the outage worker reads it).
+PR_REVIEWED = "reviewed"
+PR_NOT_RUN = "not_run"
+PR_FAILED = "failed"  # raised, and a retry could succeed
+PR_TERMINAL = "terminal"  # raised, and a retry would fail the same way
+
 
 async def handle_pull_request(
     payload: dict[str, Any],
@@ -665,8 +677,17 @@ async def handle_pull_request(
     *,
     full_diff: bool = False,
     job_id: int | None = None,
-) -> None:
+    push_triggered: bool | None = None,
+) -> str:
     """Handle a pull_request event by running a full review.
+
+    ``push_triggered`` says whether the review stands for a push (gated on
+    ``review_on_synchronize``). Left out, it is read from the event's action;
+    a replayed review passes the original value (its payload always says
+    ``synchronize``).
+
+    Returns ``PR_REVIEWED`` when a review ran, ``PR_NOT_RUN`` when none did
+    (slot busy, retry dropped, head moved) and ``PR_FAILED`` when it raised.
 
     ``full_diff`` reviews the whole PR diff even when a later round would
     otherwise review only the commits since the last reviewed head (a PR
@@ -687,7 +708,7 @@ async def handle_pull_request(
     if claim == review_jobs.CLOSED:
         # A newer head superseded it (or it finished) before this task started.
         logger.info("Review job %s closed before it started; skipped", job_id)
-        return
+        return PR_NOT_RUN
     owned = claim == review_jobs.CLAIMED
     unclaimed = claim == review_jobs.UNCLAIMED
     # The check run this attempt starts is recorded on the row it owns.
@@ -719,6 +740,7 @@ async def handle_pull_request(
         sender = payload.get("sender", {}).get("login", "")
 
         visibility: list[bool | None] = [is_private]
+        push = payload.get("action") == "synchronize" if push_triggered is None else push_triggered
 
         async def _attempt(retry: RetryAttempt) -> Any:
             return await run_pr_review(
@@ -736,6 +758,8 @@ async def handle_pull_request(
                 # Bind every attempt to the head this event was about.
                 expected_head_sha=head_sha,
                 full_diff=full_diff,
+                installation_id=installation_id,
+                push_triggered=push,
             )
 
         async def _pr_info_if_current() -> Any:
@@ -780,6 +804,9 @@ async def handle_pull_request(
             if any(filters) and (not sender or author_is_filtered(sender, *filters)):
                 return False
             if branch_off:
+                return False
+            # A push review is only retried while push reviews are on.
+            if push and not cfg.review.review_on_synchronize:
                 return False
             return not await _ignored(info)
 
@@ -880,8 +907,10 @@ async def handle_pull_request(
                 deferred = True
                 break
             filters = (strict.filter.allowed_authors, strict.filter.blocked_authors)
-            if branch_off or (
-                any(filters) and (not sender or author_is_filtered(sender, *filters))
+            if (
+                branch_off
+                or (push and not strict.review.review_on_synchronize)
+                or (any(filters) and (not sender or author_is_filtered(sender, *filters)))
             ):
                 break
             visibility[0] = ref.private
@@ -904,19 +933,22 @@ async def handle_pull_request(
                 not_run=review_jobs.not_run_code(result),
                 unclaimed_since=claim_tried if unclaimed else None,
             )
+        return PR_NOT_RUN if deferred or review_jobs.not_run_code(result) else PR_REVIEWED
     except Exception as exc:
         if owned or unclaimed:
             review_jobs.complete_job(
                 job_id, exc, unclaimed_since=claim_tried if unclaimed else None
             )
         logger.exception("Error handling pull_request event")
-        if pr_url:
+        # A review parked for a retry after a model outage is not a final failure.
+        if pr_url and not llm_outage.is_parked(exc):
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event
 
             await dispatch_event(
                 REVIEW_FAILED,
                 {"repo": repo_full, "pr_url": pr_url, "number": number, "error": str(exc)},
             )
+        return PR_TERMINAL if is_terminal_error(exc) else PR_FAILED
 
 
 async def handle_comment(

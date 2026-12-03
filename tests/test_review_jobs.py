@@ -219,6 +219,23 @@ class TestRecovery:
         assert "review" in provider.finished[0][2]
         assert _status(db, jid) == "queued"  # the handler's begin marks it running
 
+    @pytest.mark.parametrize(
+        "source,expected",
+        [(review_jobs.RETARGET_SOURCE, False), ("webhook", None)],
+    )
+    async def test_recovery_reports_the_original_trigger(
+        self, db, app_auth, monkeypatch, source, expected
+    ):
+        jid = _job(db, source=source)
+        review_jobs.mark_running(db, jid)
+        monkeypatch.setattr(runner, "_provider", lambda *_: FakeProvider(open_pr=_ref()))
+        handler = AsyncMock()
+        await runner.recover_interrupted_jobs(
+            app_auth, "mira", cfg=JobsConfig(), db=db, handler=handler
+        )
+        # A retarget was never a push; others keep the conservative reading.
+        assert handler.await_args.kwargs.get("push_triggered") is expected
+
     async def test_superseded_head_is_abandoned_and_check_closed(self, db, app_auth, monkeypatch):
         jid = _job(db)
         provider = FakeProvider(open_pr=_ref(sha="b" * 40))  # PR moved on
@@ -290,7 +307,11 @@ class TestRecovery:
         )
 
         assert stats["resumed"] == 1
-        assert handler.await_args.kwargs == {"full_diff": True, "job_id": jid}
+        assert handler.await_args.kwargs == {
+            "full_diff": True,
+            "job_id": jid,
+            "push_triggered": False,
+        }
         job = review_jobs.get_job(db, jid)
         assert job is not None and job.source == review_jobs.RETARGET_SOURCE
 
