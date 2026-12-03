@@ -21,7 +21,7 @@ from mira.core.review_retry import (
     RetryAttempt,
     RetryPolicy,
     RetryState,
-    is_transient_error,
+    is_terminal_error,
     run_with_retry,
 )
 from mira.core.review_status import tracker as review_tracker
@@ -934,7 +934,7 @@ async def handle_pull_request(
                 REVIEW_FAILED,
                 {"repo": repo_full, "pr_url": pr_url, "number": number, "error": str(exc)},
             )
-        return PR_FAILED if is_transient_error(exc) else PR_TERMINAL
+        return PR_TERMINAL if is_terminal_error(exc) else PR_FAILED
 
 
 async def handle_comment(

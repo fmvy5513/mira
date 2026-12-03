@@ -1538,3 +1538,76 @@ class TestRound5:
             )
         events = [c.args[0] for c in dispatch.await_args_list]
         assert REVIEW_FAILED in events and REVIEW_COMPLETED not in events
+
+
+class TestRound6:
+    def test_terminal_means_a_mira_error_a_retry_cannot_fix(self):
+        import sqlite3
+
+        from mira.core.review_retry import is_terminal_error
+
+        assert is_terminal_error(LLMError("no_api_key", api_key_env="K"))
+        assert not is_terminal_error(_all_failed())
+        assert not is_terminal_error(sqlite3.OperationalError("database is locked"))
+
+    async def test_a_database_error_during_setup_is_failed_not_terminal(self):
+        import sqlite3
+
+        from mira.platforms.github import webhook
+
+        payload = {
+            "pull_request": {"number": 5, "title": "t", "head": {"sha": "a" * 40}},
+            "repository": {"owner": {"login": "o"}, "name": "r", "private": False},
+            "installation": {"id": 7},
+            "sender": {"login": "u"},
+        }
+        with (
+            patch.object(
+                webhook, "run_with_retry", AsyncMock(side_effect=sqlite3.OperationalError("x"))
+            ),
+            patch.object(webhook, "create_provider", return_value=MagicMock()),
+            patch.object(webhook, "_record_pr_contribution"),
+            patch("mira.outbound_webhooks.dispatch_event", new=AsyncMock()),
+        ):
+            assert await webhook.handle_pull_request(payload, MagicMock(), "mira") == "failed"
+
+    async def test_gitlab_permanent_failure_ends_the_row_a_transient_one_keeps_it(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        provider = MagicMock()
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="u",
+            number=5,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+            pr_state="open",
+            labels=[],
+        )
+        provider.get_pr_info = AsyncMock(return_value=info)
+        entry = TestHooksRound1()._entry(platform="gitlab")
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", return_value=MiraConfig()),
+            patch("mira.platforms.base_branch_policy.repo_policy_json_strict", return_value=None),
+            patch(
+                "mira.platforms.handlers.run_pr_review",
+                AsyncMock(side_effect=LLMError("no_api_key", api_key_env="K")),
+            ),
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            assert await hooks["gitlab"].redispatch(entry) is True
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", return_value=MiraConfig()),
+            patch("mira.platforms.base_branch_policy.repo_policy_json_strict", return_value=None),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock(side_effect=_all_failed())),
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            with pytest.raises(LLMError):
+                await hooks["gitlab"].redispatch(entry)

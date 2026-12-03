@@ -112,6 +112,13 @@ class RetryAttempt:
         return self.next_delay is not None
 
 
+def is_terminal_error(exc: BaseException) -> bool:
+    """True when a failed review would fail the same way again: one of Mira's
+    own errors that retrying cannot fix (a refusal, a bad credential). Anything
+    unclassified (a database or network hiccup) is not terminal."""
+    return isinstance(exc, MiraError) and not is_transient_error(exc)
+
+
 def is_transient_error(exc: BaseException) -> bool:
     """True when a failed review attempt is worth retrying."""
     if isinstance(exc, NonRetriableLLMError):
