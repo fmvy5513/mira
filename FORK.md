@@ -74,8 +74,12 @@ These upstream files have the most fork changes. A change to them needs the most
    ```bash
    set -euo pipefail
    BASE=<base sha from the check>
-   BRANCH=$(git symbolic-ref --short HEAD)  # the sync branch, conflicts resolved
+   BRANCH=$(git symbolic-ref --short HEAD)  # the sync branch
+   # The merge must be committed, with nothing left over, or SYNC is the base.
+   ! git rev-parse -q --verify MERGE_HEAD >/dev/null || { echo "merge not committed"; exit 1; }
+   git diff --quiet HEAD || { echo "uncommitted changes"; exit 1; }
    SYNC=$(git rev-parse HEAD)
+   [ "$SYNC" != "$BASE" ] || { echo "the sync branch has no merge commit"; exit 1; }
    trap 'git checkout -q "$BRANCH"' EXIT    # always end back on the sync branch
    failing() {                              # $1 commit, $2 output file
      git checkout -q --detach "$1"
@@ -84,7 +88,8 @@ These upstream files have the most fork changes. A change to them needs the most
      if [ "$rc" -gt 1 ] || ! tail -1 run.log | grep -qE "[0-9]+ passed"; then
        echo "pytest did not run fully on $1 (exit $rc)"; exit 1
      fi
-     { grep -E "^(FAILED|ERROR) " run.log || true; } | cut -d" " -f2 | sort > "$2"
+     # Whole test ids: a parametrized id may contain spaces; drop " - reason".
+     { grep -E "^(FAILED|ERROR) " run.log || true; }        | sed -E 's/^(FAILED|ERROR) //; s/ - .*$//' | sort > "$2"
    }
    failing "$BASE" before.txt
    failing "$SYNC" after.txt

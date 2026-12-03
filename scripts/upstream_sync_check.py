@@ -1,8 +1,9 @@
 """Trial-merge miracodeai/mira into this fork's production branch and report.
 
-Read-only for the current checkout: the merge runs in a temporary detached
-worktree of the production branch, which is removed afterwards. Nothing is
-committed or pushed.
+Read-only for the current checkout: the merge runs with ``git merge-tree``
+in the object database (git 2.38 or newer), so no working tree is touched.
+Nothing is committed or pushed; the fetched refs are private to the run and
+removed afterwards.
 
     python scripts/upstream_sync_check.py [--remote upstream] [--branch main]
                                           [--base-remote origin] [--base rhet-production]
@@ -24,8 +25,10 @@ from pathlib import Path
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 
 
-def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
-    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+def git(*args: str, cwd: str | None = None, check: bool = True, stdin: str | None = None) -> str:
+    out = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", input=stdin
+    )
     if check and out.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {out.stderr.strip()}")
     return out.stdout.strip()
@@ -45,7 +48,14 @@ def fetch(remote: str, branch: str, name: str) -> str:
     if remote not in git("remote").split():
         raise RuntimeError(f"no remote named {remote!r}")
     ref = f"{_RUN_REFS}/{name}"
-    git("fetch", "-q", "--no-tags", remote, f"+refs/heads/{branch}:{ref}")
+    git(
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--no-write-fetch-head",
+        remote,
+        f"+refs/heads/{branch}:{ref}",
+    )
     return git("rev-parse", "--verify", f"{ref}^{{commit}}")
 
 
@@ -106,31 +116,33 @@ def run(opts: argparse.Namespace) -> int:
     for path in both:
         print(f"  {path}")
 
+    # merge-tree merges in the object database only: no worktree, no checkout,
+    # no hooks, no smudge/clean filters, no rerere. Attributes come from the
+    # empty tree and no attributes file, so no custom merge driver runs either.
+    empty_tree = git("hash-object", "-t", "tree", "-w", "--stdin", check=True, stdin="")
     with tempfile.TemporaryDirectory(prefix="mira-sync-") as tmpdir:
-        tree = str(Path(tmpdir) / "wt")
-        # No hooks: fetched code must not run during the checkout or merge.
-        no_hooks = ["-c", f"core.hooksPath={Path(tmpdir) / 'no-hooks'}"]
-        try:
-            git(*no_hooks, "worktree", "add", "-q", "--detach", tree, base_sha)
-        except RuntimeError as exc:
-            print(exc, file=sys.stderr)
-            return 2
-        try:
-            # rerere off: a recorded resolution must not hide a conflict.
-            merged = subprocess.run(
-                ["git", *no_hooks, "-c", "rerere.enabled=false"]
-                + ["merge", "--no-commit", "--no-ff", "-q", theirs_sha],
-                cwd=tree,
-                capture_output=True,
-                text=True,
-            )
-            conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=tree).splitlines()
-            if merged.returncode != 0 and not conflicts:
-                print(merged.stderr.strip(), file=sys.stderr)
-                return 2
-        finally:
-            git("merge", "--abort", cwd=tree, check=False)
-            git("worktree", "remove", "--force", tree, check=False)
+        merged = subprocess.run(
+            [
+                "git",
+                f"--attr-source={empty_tree}",
+                "-c",
+                f"core.attributesFile={Path(tmpdir) / 'none'}",
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                base_sha,
+                theirs_sha,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+    if merged.returncode not in (0, 1):
+        print(merged.stderr.strip(), file=sys.stderr)
+        return 2
+    # First line is the merged tree; the rest are conflicted paths.
+    conflicts = sorted(set(merged.stdout.splitlines()[1:])) if merged.returncode == 1 else []
 
     if conflicts:
         print(f"\nTrial merge CONFLICTS ({len(conflicts)}):")
