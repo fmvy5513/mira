@@ -73,6 +73,7 @@ These upstream files have the most fork changes. A change to them needs the most
    ```
 
    - Run it once on `origin/rhet-production` (`before.txt`) and once on the sync branch (`after.txt`).
+   - First check that both runs really ran: each must end with a pytest summary line that counts passed tests, and pytest's exit code must be 0 or 1. Exit code 2 to 5 means the run was interrupted, could not collect or found no tests. In that case the comparison means nothing and the merge is blocked.
    - `comm -13 before.txt after.txt` lists the tests that fail only after the merge. If it lists any test, the merge is blocked. This holds in every file, including the seven that already fail on Windows: `test_local_review`, `test_codex_cli_provider`, `test_default_admin`, `test_index_context`, `test_index_indexer`, `test_org_wide_store` and `test_package_search_groups`.
 5. Open a PR against `rhet-production`. Let Mira review it, then merge and deploy as usual.
 

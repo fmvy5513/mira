@@ -13,6 +13,7 @@ Exit codes: 0 up to date or merges cleanly, 1 conflicts, 2 setup error.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -29,16 +30,26 @@ def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
     return out.stdout.strip()
 
 
-def fetch(remote: str, branch: str) -> str:
+_RUN_REFS = f"refs/sync-check/{os.getpid()}"
+
+
+def fetch(remote: str, branch: str, name: str) -> str:
     """Fetch exactly ``remote``'s ``branch`` and return the commit it points at.
 
-    The refspec is explicit, so the result never depends on a remote's
-    configured fetch refspec (a stale tracking ref would test old code).
+    The refspec is explicit and the target is a ref private to this run, so
+    the result depends neither on a remote's configured fetch refspec (a
+    stale tracking ref would test old code) nor on a concurrent fetch.
     """
     if remote not in git("remote").split():
         raise RuntimeError(f"no remote named {remote!r}")
-    git("fetch", "-q", "--no-tags", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
-    return git("rev-parse", "--verify", f"refs/remotes/{remote}/{branch}^{{commit}}")
+    ref = f"{_RUN_REFS}/{name}"
+    git("fetch", "-q", "--no-tags", remote, f"+refs/heads/{branch}:{ref}")
+    return git("rev-parse", "--verify", f"{ref}^{{commit}}")
+
+
+def drop_run_refs() -> None:
+    for ref in git("for-each-ref", "--format=%(refname)", _RUN_REFS, check=False).splitlines():
+        git("update-ref", "-d", ref, check=False)
 
 
 def main() -> int:
@@ -54,9 +65,16 @@ def main() -> int:
             return 2
 
     try:
-        theirs_sha = fetch(opts.remote, opts.branch)
+        return run(opts)
+    finally:
+        drop_run_refs()
+
+
+def run(opts: argparse.Namespace) -> int:
+    try:
+        theirs_sha = fetch(opts.remote, opts.branch, "theirs")
         # Trial on the branch the real sync merges into, not this checkout.
-        base_sha = fetch(opts.base_remote, opts.base)
+        base_sha = fetch(opts.base_remote, opts.base, "base")
         merge_base = git("merge-base", base_sha, theirs_sha)
         ahead, behind = git(
             "rev-list", "--left-right", "--count", f"{base_sha}...{theirs_sha}"
@@ -88,15 +106,17 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="mira-sync-") as tmpdir:
         tree = str(Path(tmpdir) / "wt")
+        # No hooks: fetched code must not run during the checkout or merge.
+        no_hooks = ["-c", f"core.hooksPath={Path(tmpdir) / 'no-hooks'}"]
         try:
-            git("worktree", "add", "-q", "--detach", tree, base_sha)
+            git(*no_hooks, "worktree", "add", "-q", "--detach", tree, base_sha)
         except RuntimeError as exc:
             print(exc, file=sys.stderr)
             return 2
         try:
             # rerere off: a recorded resolution must not hide a conflict.
             merged = subprocess.run(
-                ["git", "-c", "rerere.enabled=false"]
+                ["git", *no_hooks, "-c", "rerere.enabled=false"]
                 + ["merge", "--no-commit", "--no-ff", "-q", theirs_sha],
                 cwd=tree,
                 capture_output=True,
@@ -109,7 +129,6 @@ def main() -> int:
         finally:
             git("merge", "--abort", cwd=tree, check=False)
             git("worktree", "remove", "--force", tree, check=False)
-            git("worktree", "prune", check=False)
 
     if conflicts:
         print(f"\nTrial merge CONFLICTS ({len(conflicts)}):")
