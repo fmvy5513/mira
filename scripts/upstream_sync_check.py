@@ -140,8 +140,8 @@ def run(opts: argparse.Namespace) -> int:
     # The exact commits the trial used, so the real merge is the one tested.
     print(
         "\nReal merge, on the commits tested above (see FORK.md):\n"
-        f"  git checkout -b sync/upstream-<date> {base_sha}\n"
-        f"  git merge {theirs_sha}"
+        # One line joined by &&: the merge never runs if the checkout failed.
+        f"  git checkout -b sync/upstream-<date> {base_sha} && git merge {theirs_sha}"
     )
     return 1 if conflicts else 0
 

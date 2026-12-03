@@ -58,9 +58,10 @@ These upstream files have the most fork changes. A change to them needs the most
 2. Merge on a branch, never directly into `rhet-production`. Use the two commit SHAs the check printed, not branch names, so the merge is exactly the one the trial tested:
 
    ```
-   git checkout -b sync/upstream-YYYYMMDD <base sha from the check>
-   git merge <upstream sha from the check>
+   git checkout -b sync/upstream-YYYYMMDD <base sha> && git merge <upstream sha>
    ```
+
+   The `&&` matters: if the checkout fails, the merge must not run on the branch you are on.
 
    If `rhet-production` moved after the check ran, run the check again first.
 
@@ -74,7 +75,7 @@ These upstream files have the most fork changes. A change to them needs the most
    pytest -q -p no:cacheprovider -rfE | grep -E "^(FAILED|ERROR) " | cut -d" " -f2 | sort > after.txt
    ```
 
-   - Run it once on `origin/rhet-production` (`before.txt`) and once on the sync branch (`after.txt`).
+   - Run it once on the base SHA the check printed (`git checkout --detach <base sha>`, giving `before.txt`) and once on the sync branch (`after.txt`). Do not use `origin/rhet-production` for the baseline: it may have moved since the sync branch was built.
    - First check that both runs really ran: each must end with a pytest summary line that counts passed tests, and pytest's exit code must be 0 or 1. Exit code 2 to 5 means the run was interrupted, could not collect or found no tests. In that case the comparison means nothing and the merge is blocked.
    - `comm -13 before.txt after.txt` lists the tests that fail only after the merge. If it lists any test, the merge is blocked. This holds in every file, including the seven that already fail on Windows: `test_local_review`, `test_codex_cli_provider`, `test_default_admin`, `test_index_context`, `test_index_indexer`, `test_org_wide_store` and `test_package_search_groups`.
 5. Open a PR against `rhet-production`. Let Mira review it, then merge and deploy as usual.
