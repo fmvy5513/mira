@@ -99,6 +99,15 @@ class TestFormatDetection:
         # Discord's own schema isn't emitted — generic makes the 400 visible.
         assert nf.detect_format("https://discord.com/api/webhooks/123/tok") == "generic"
 
+    def test_mattermost_incoming_webhook(self):
+        hook = "https://chat.example.com/hooks/" + "a1" * 13
+        assert nf.detect_format(hook) == "mattermost"
+        assert nf.detect_format(hook + "/") == "mattermost"
+
+    def test_other_hooks_paths_are_generic(self):
+        assert nf.detect_format("https://chat.example.com/hooks/short") == "generic"
+        assert nf.detect_format("https://x.example.com/api/hooks/" + "a" * 26) == "generic"
+
     def test_discord_lookalike_host_is_not_slack(self):
         assert nf.detect_format("https://evildiscord.com/api/webhooks/1/t/slack") == "generic"
 
@@ -118,6 +127,32 @@ class TestRender:
         body = nf.render(nf.REVIEW_HIGH_SEVERITY, nf.sample_data(nf.REVIEW_COMPLETED), "teams")
         assert body["@type"] == "MessageCard"
         assert "title" in body and "themeColor" in body
+
+    def test_mattermost_payload_is_markdown_text(self):
+        data = nf.sample_data(nf.REVIEW_COMPLETED)
+        body = nf.render(nf.REVIEW_COMPLETED, data, "mattermost")
+        assert list(body) == ["text"]
+        text = body["text"]
+        assert text.startswith("**✅ Mira reviewed")
+        # Slack's <url|label> link and *bold* are rewritten to Markdown.
+        assert f"({data['pr_url']})" in text
+        assert "<http" not in text and "|" not in text
+
+    def test_mattermost_outage_alert(self):
+        data = {
+            "since": "2026-12-03T19:00:00Z",
+            "failures": 2,
+            "endpoints": ["m"],
+            "error_class": "server_error",
+            "pending_reviews": 1,
+        }
+        text = nf.render(nf.LLM_OUTAGE, data, "mattermost")["text"]
+        assert text.startswith("**🚨 Mira cannot reach its model service**\n")
+        assert "server_error" in text
+
+    def test_slack_to_markdown_leaves_plain_asterisks(self):
+        assert nf._slack_to_markdown("a * b * c") == "a * b * c"
+        assert nf._slack_to_markdown("*bold* x") == "**bold** x"
 
     def test_generic_envelope(self):
         data = nf.sample_data(nf.INDEXING_COMPLETED)

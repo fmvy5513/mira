@@ -43,6 +43,7 @@ type EventOption = { value: string; label: string; description: string }
 const FORMAT_LABEL: Record<string, string> = {
   slack: "Slack",
   teams: "Teams",
+  mattermost: "Mattermost",
   generic: "Webhook",
 }
 
@@ -85,8 +86,8 @@ export function WebhooksPage() {
           <h1 className="text-2xl font-semibold tracking-tight">Webhooks</h1>
           <p className="text-sm text-muted-foreground">
             Send a webhook to any HTTPS endpoint when Mira reviews a PR or
-            finishes indexing. Slack, Teams, and Discord (…/slack) URLs are
-            auto-formatted.
+            finishes indexing. Slack, Teams, Mattermost (…/hooks/…), and Discord
+            (…/slack) URLs are auto-formatted.
           </p>
         </div>
         {webhooks.length > 0 && (

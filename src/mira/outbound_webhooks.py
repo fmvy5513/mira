@@ -1,4 +1,4 @@
-"""Outbound webhook notifications (Slack / Microsoft Teams / generic JSON).
+"""Outbound webhook notifications (Slack / Microsoft Teams / Mattermost / generic JSON).
 
 Mira can POST to user-configured endpoints when interesting things happen —
 a PR review finishes, a review errors out, a repo finishes indexing. Webhooks
@@ -15,6 +15,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 import socket
 import time
 from typing import Any
@@ -120,8 +121,12 @@ class WebhookConfig(BaseModel):
         return v
 
 
+_MATTERMOST_HOOK_PATH = re.compile(r"/hooks/[a-z0-9]{26}")
+
+
 def detect_format(url: str) -> str:
-    """Classify a webhook URL as ``"slack"``, ``"teams"`` or ``"generic"``."""
+    """Classify a webhook URL as ``"slack"``, ``"teams"``, ``"mattermost"`` or
+    ``"generic"``."""
     parsed = _parse_http_url(url)
     if parsed is None:
         return "generic"
@@ -143,6 +148,10 @@ def detect_format(url: str) -> str:
         or host.endswith(".logic.azure.com")
     ):
         return "teams"
+    # Mattermost incoming webhooks are self-hosted (any host): ``/hooks/<id>``
+    # with Mattermost's 26-character id. They refuse a body without ``text``.
+    if _MATTERMOST_HOOK_PATH.fullmatch(parsed.path.rstrip("/")):
+        return "mattermost"
     return "generic"
 
 
@@ -217,6 +226,16 @@ def _message(event: str, data: dict[str, Any]) -> tuple[str, str, str]:
     return f"Mira: {event}", f"Event `{event}` for {repo or 'Mira'}.", "5B6770"
 
 
+_SLACK_LINK = re.compile(r"<(https?://[^|>\s]+)\|([^>]*)>")
+_SLACK_BOLD = re.compile(r"(?<![*\w])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![*\w])")
+
+
+def _slack_to_markdown(text: str) -> str:
+    """Slack mrkdwn (``*bold*``, ``<url|label>``) to standard Markdown."""
+    text = _SLACK_LINK.sub(lambda m: f"[{m.group(2)}]({m.group(1)})", text)
+    return _SLACK_BOLD.sub(r"**\1**", text)
+
+
 def render(event: str, data: dict[str, Any], fmt: str) -> dict[str, Any]:
     """Build the HTTP JSON body for ``event`` in the destination ``fmt``."""
     title, body, color = _message(event, data)
@@ -229,6 +248,11 @@ def render(event: str, data: dict[str, Any], fmt: str) -> dict[str, Any]:
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"*{title}*\n{body}"}}
             ],
         }
+
+    if fmt == "mattermost":
+        # Mattermost renders standard Markdown in ``text``: Slack's ``*bold*``
+        # and ``<url|label>`` links are rewritten.
+        return {"text": f"**{title}**\n{_slack_to_markdown(body)}"}
 
     if fmt == "teams":
         # MessageCard renders on both classic connectors and Workflows.
