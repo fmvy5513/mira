@@ -693,7 +693,7 @@ class TestRunPrReviewWiring:
 def test_config_defaults():
     cfg = MiraConfig().outage
     assert cfg.enabled and cfg.probe_interval_minutes == 15
-    assert cfg.max_wait_hours == 24 and cfg.alert_after_failures == 2
+    assert cfg.max_wait_hours == 24 and cfg.alert_after_failures == 5
 
 
 def test_probe_reports_error_class_only():
