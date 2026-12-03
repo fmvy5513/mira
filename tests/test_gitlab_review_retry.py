@@ -467,3 +467,37 @@ async def test_exhausted_partial_review_posts_a_failure_note(auth):
     await _run(auth, provider, review)
     body = _note(provider)
     assert "could not be reviewed" in body
+
+
+@pytest.mark.asyncio
+async def test_security_only_failure_posts_a_failure_note(auth):
+    from mira.models import ChunkFailure, ReviewResult
+
+    provider = _provider()
+    partial = ReviewResult(
+        security_failures=[ChunkFailure(chunk_index=0, paths=["a.py"], reason="timeout")]
+    )
+    await _run(auth, provider, AsyncMock(return_value=partial))
+    assert "could not be reviewed" in _note(provider)
+
+
+@pytest.mark.asyncio
+async def test_confirmed_internal_project_is_cached_as_not_public(auth):
+    provider = _provider()
+    provider.get_project_private = AsyncMock(return_value=None)
+    review = AsyncMock(side_effect=[httpx.ConnectTimeout(""), None])
+    with patch("mira.platforms.gitlab.review_retry.mark_not_public") as mark:
+        await _run(auth, provider, review)
+    mark.assert_called_once_with("g", "p")
+    # The MR itself is reviewed with unknown visibility (known-public only).
+    assert review.await_args_list[1].args[5] is None
+
+
+def test_mark_not_public_writes_private_to_the_cache(monkeypatch):
+    from mira.dashboard import api
+    from mira.platforms.gitlab.review_retry import mark_not_public
+
+    db = MagicMock()
+    monkeypatch.setattr(api, "_app_db", db)
+    mark_not_public("g", "p")
+    db.set_repo_visibility.assert_called_once_with("g", "p", True, platform="gitlab")

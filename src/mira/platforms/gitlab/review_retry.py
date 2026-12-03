@@ -137,6 +137,10 @@ async def run_gitlab_mr_review(
                 private = first_visibility
             else:
                 private = await provider.get_project_private(owner, repo)
+                if private is None:
+                    # Confirmed "internal": a stale "public" cache entry
+                    # must not let it be named on public MRs as a dependent.
+                    mark_not_public(owner, repo)
             return await run_pr_review(
                 provider,
                 owner,
@@ -176,7 +180,11 @@ async def run_gitlab_mr_review(
             if result is None:
                 return
             if not getattr(result, "superseded", False):
-                if getattr(result, "failed_paths", None) or getattr(result, "failed_chunks", None):
+                if (
+                    getattr(result, "failed_paths", None)
+                    or getattr(result, "failed_chunks", None)
+                    or getattr(result, "security_failures", None)
+                ):
                     # The last attempt still left files unreviewed: say so on
                     # the MR even when no walkthrough reports it.
                     raise RetryAbandoned(_INCOMPLETE)
@@ -197,6 +205,20 @@ async def run_gitlab_mr_review(
         push = True
         who = ""
         logger.info("Head of %s moved; reviewing %s afresh", mr_url, head[:7])
+
+
+def mark_not_public(owner: str, repo: str) -> None:
+    """Record a GitLab ``internal`` project as not public in the repo cache.
+
+    The cache is what decides whether a project may be named as a dependent
+    on another, public MR; ``internal`` is readable only by instance users.
+    """
+    try:
+        from mira.dashboard.api import _app_db
+
+        _app_db.set_repo_visibility(owner, repo, True, platform="gitlab")
+    except Exception as exc:  # noqa: BLE001 — best effort, never fails a review
+        logger.warning("Could not record %s/%s as not public: %s", owner, repo, type(exc).__name__)
 
 
 def _check_restart_allowed(restarts: int) -> None:

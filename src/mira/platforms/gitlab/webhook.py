@@ -23,7 +23,11 @@ from mira.platforms.auth import PlatformAuth
 from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.fetch import _next_link, make_fetcher
-from mira.platforms.gitlab.review_retry import RetryAbandoned, run_gitlab_mr_review
+from mira.platforms.gitlab.review_retry import (
+    RetryAbandoned,
+    mark_not_public,
+    run_gitlab_mr_review,
+)
 from mira.platforms.mentions import (
     author_is_filtered,
     has_mention,
@@ -123,6 +127,8 @@ async def handle_merge_request(payload: dict[str, Any], auth: PlatformAuth, bot_
         # when we see an MR for it. Register it (idempotent; preserves status)
         # so it shows up in the dashboard, ready to index.
         _get_app_db().register_repo(owner, repo, platform="gitlab")
+        if project.get("visibility") == "internal":
+            mark_not_public(owner, repo)
         token = await auth.get_token()
         provider = create_provider("gitlab", token)
     except Exception:

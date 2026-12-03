@@ -160,11 +160,15 @@ async def test_missing_revision_metadata_is_not_a_move(head, target):
 async def test_old_target_version_at_the_same_source_sha_is_rejected():
     # Retargeted without a push: the version matched by source SHA is the
     # old target's diff, which the MR no longer shows.
-    from mira.exceptions import RevisionChanged
+    # The source did not move, so it is not a new-commits supersede: it is a
+    # transient "not collected yet", retried rather than reported as moved.
+    from mira.core.review_retry import is_transient_error
 
     provider, _ = provider_for(final_refs=("c" * 40, "c" * 40))
-    with pytest.raises(RevisionChanged):
+    with pytest.raises(ProviderError) as info:
         await provider.get_pr_diff(pr())
+    assert not isinstance(info.value, RevisionChanged)
+    assert is_transient_error(info.value)
 
 
 @pytest.mark.asyncio

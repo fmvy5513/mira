@@ -295,7 +295,12 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
                 if not isinstance(refs, dict) or not refs.get("base_sha"):
                     raise ProviderError("MR revision could not be verified during diff retrieval")
                 if (refs.get("base_sha"), refs.get("start_sha")) != version_refs:
-                    raise RevisionChanged("MR diff version does not match the current target")
+                    # The source SHA did not move: GitLab has not finished
+                    # collecting the current target's diff yet. Transient
+                    # (retried), not a new-commits supersede.
+                    raise ProviderError(
+                        "MR diff version check failed: the current target diff is not collected yet"
+                    )
 
         await require_current_revision()
         version = None
