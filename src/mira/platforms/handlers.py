@@ -12,7 +12,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
-from mira import llm_outage
+from mira import llm_outage, review_jobs
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_retry import RetryAttempt, result_needs_retry, safe_failure_reason
@@ -208,6 +208,7 @@ async def run_pr_review(
                 installation_id=installation_id,
                 error_class=outage,
                 full_diff=full_diff,
+                sender=review_jobs.attempt_sender(),
             )
         raise
 
@@ -236,6 +237,7 @@ async def run_pr_review(
             installation_id=installation_id,
             error_class=result_outage,
             full_diff=full_diff,
+            sender=review_jobs.attempt_sender(),
         )
     elif llm_outage.result_proves_model_up(result):
         # A partial review ends the outage but leaves the parked review be, and

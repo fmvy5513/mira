@@ -53,6 +53,73 @@ def _api_detail(body: object) -> str | None:
     return None
 
 
+# Phrases providers use for an exhausted quota, a throttled key or a bad key.
+# Only the matching hint is kept; the body itself never leaves the exception.
+_BODY_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "quota",
+        (
+            "insufficient_quota",
+            "exceeded your current quota",
+            "quota exceeded",
+            "credit balance",
+            "insufficient credit",
+            "insufficient_balance",
+            "billing",
+        ),
+    ),
+    ("rate_limit", ("rate limit", "rate_limit", "too many requests")),
+    (
+        "auth",
+        (
+            "invalid api key",
+            "invalid_api_key",
+            "incorrect api key",
+            "invalid x-api-key",
+            "authentication_error",
+            "unauthorized",
+        ),
+    ),
+)
+
+
+def body_hint(body: object) -> str | None:
+    """``quota``, ``rate_limit`` or ``auth`` when an error body says so, else None.
+
+    Returns a fixed label, never any of the body's text.
+    """
+    if not isinstance(body, str):
+        return None
+    text = body[:4000].lower()
+    for hint, phrases in _BODY_HINTS:
+        if any(phrase in text for phrase in phrases):
+            return hint
+    return None
+
+
+def api_identifiers(body: object) -> dict[str, str]:
+    """Every ``code`` / ``type`` of an API error body that is a bare identifier.
+
+    ``_api_detail`` keeps only the first field that passes; a caller that
+    filters against a list of public names needs to see both.
+    """
+    if not isinstance(body, str) or not body.lstrip().startswith("{"):
+        return {}
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in ("code", "type"):
+        value = error.get(key)
+        if isinstance(value, str) and len(value) <= 60 and _WORD_RE.match(value):
+            out[key] = value
+    return out
+
+
 def refused_param(body: object) -> str | None:
     """The request field an API error body says was refused, if it says so."""
     detail = _api_detail(body)
@@ -83,6 +150,10 @@ class LLMError(MiraError):
         # read from the error JSON and kept only when it is a bare
         # identifier: never the error text, which can echo a key or a prompt.
         self.api_detail = _api_detail(kwargs.get("body"))
+        # A fixed label (quota / rate_limit / auth) read from the body, for
+        # sorting a failure without keeping the body.
+        self.body_hint = body_hint(kwargs.get("body"))
+        self.api_idents = api_identifiers(kwargs.get("body"))
         self._full, self._safe = get_error_message(code, **kwargs)
         super().__init__(self._full)
 

@@ -660,7 +660,7 @@ def test_probe_reports_error_class_only():
     llm = MagicMock()
     llm.complete = AsyncMock(side_effect=_all_failed())
     with (
-        patch("mira.llm.create_llm", return_value=llm),
+        patch("mira.llm._create_single", return_value=llm),
         patch("mira.dashboard.models_config.llm_config_for"),
     ):
         import asyncio
@@ -724,7 +724,7 @@ async def test_probe_reaches_a_healthy_backup_after_a_hung_primary():
     base.fallbacks = [MagicMock(api_key="k", api_key_env="")]
     with (
         patch("mira.dashboard.models_config.llm_config_for", return_value=base),
-        patch("mira.llm.create_llm", return_value=hung),
+        patch("mira.llm._create_single", return_value=hung),
         patch("mira.llm.fallback_chain.create_backup", return_value=healthy),
     ):
         assert await lo.probe_model_service(timeout=0.05) == (True, "")
@@ -955,7 +955,7 @@ class TestProbeCredentialGuard:
         primary.complete = AsyncMock(side_effect=_all_failed())
         with (
             patch("mira.dashboard.models_config.llm_config_for", return_value=llm_cfg),
-            patch("mira.llm.create_llm", return_value=primary),
+            patch("mira.llm._create_single", return_value=primary),
             patch("mira.llm.fallback_chain.create_backup") as backup,
         ):
             ok, code = await lo.probe_model_service(timeout=1)
@@ -1191,3 +1191,177 @@ class TestParkedReviewEvents:
             )
         assert result is not None
         dispatch.assert_not_awaited()
+
+
+# ── review round 3 (independent review) ─────────────────────────────────
+
+
+class TestProbeRequest:
+    async def test_empty_reply_counts_as_reachable_and_uses_the_health_probe_ping(self):
+        from mira.llm.health_probe import PROBE_MAX_TOKENS
+
+        llm = MagicMock()
+        llm.complete = AsyncMock(side_effect=LLMError("empty_response", detail="reasoning only"))
+        base = MagicMock()
+        base.fallbacks = []
+        with (
+            patch("mira.dashboard.models_config.llm_config_for", return_value=base),
+            patch("mira.llm._create_single", return_value=llm),
+            patch("mira.llm.create_llm", side_effect=AssertionError("recording wrapper used")),
+        ):
+            assert await lo.probe_model_service(timeout=1) == (True, "")
+        assert llm.complete.await_args.kwargs["max_tokens"] == PROBE_MAX_TOKENS >= 256
+
+
+class TestStoredSender:
+    def test_sender_is_stored_and_read_back(self, db):
+        _defer(db, sender="pusher")
+        assert lo.list_deferrals(db)[0].sender == "pusher"
+
+    async def test_github_replay_reapplies_author_filters_to_the_stored_sender(self):
+        from mira.config import FilterConfig
+
+        provider = MagicMock()
+        provider.get_open_pr = AsyncMock(
+            return_value=MagicMock(
+                head_sha="a" * 40,
+                author="someone",
+                labels_known=True,
+                labels=[],
+                base_ref="main",
+                body="",
+            )
+        )
+        auth = MagicMock()
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        handler = AsyncMock(return_value="reviewed")
+        cfg = MiraConfig(filter=FilterConfig(blocked_authors=["blocked-user"]))
+        entry = TestPlatformHooks()._entry()
+        import dataclasses
+
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch.object(lo, "load_config", return_value=cfg),
+            patch("mira.review_job_runner.build_payload", return_value={}),
+            patch("mira.review_job_runner._visibility", return_value=False),
+            patch.object(lo, "_app_db", return_value=MagicMock()),
+            patch("mira.platforms.github.webhook.handle_pull_request", handler),
+        ):
+            hooks = lo.build_hooks(app_auth=auth, bot_name="mira")
+            ok = dataclasses.replace(entry, sender="fine-user")
+            assert await hooks["github"].redispatch(ok) is True
+            bad = dataclasses.replace(entry, sender="blocked-user")
+            assert await hooks["github"].redispatch(bad) is False
+            unknown = dataclasses.replace(entry, sender="")
+            # Filters set and the pusher unknown: not guessed, dropped.
+            cfg.filter.allowed_authors = ["x"]
+            assert await hooks["github"].redispatch(unknown) is False
+
+
+class TestHasDeferralDeadline:
+    def test_a_row_past_its_deadline_does_not_suppress_the_sweep(self, db):
+        _defer(db, number=1, now=time.time() - 3 * 86400)
+        assert not lo.has_deferral(db, "github", "o", "r", 1, "a" * 40)
+        _defer(db, number=2)
+        assert lo.has_deferral(db, "github", "o", "r", 2, "a" * 40)
+
+
+class TestRunForever:
+    async def test_survives_a_failed_config_read_and_a_disabled_phase(self):
+        import asyncio
+
+        reads = iter(
+            [
+                RuntimeError("read failed"),
+                MiraConfig(outage=OutageConfig(enabled=False)),
+                MiraConfig(outage=OutageConfig(enabled=True)),
+                MiraConfig(outage=OutageConfig(enabled=True)),
+            ]
+        )
+
+        def load():
+            v = next(reads, None)
+            if isinstance(v, Exception):
+                raise v
+            return v or MiraConfig()
+
+        sleeps: list[float] = []
+
+        async def sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 4:
+                raise asyncio.CancelledError
+
+        ticks = []
+
+        async def fake_tick(*a, **k):
+            ticks.append(1)
+            return {"expired": 0, "retried": 0, "probe_failed": 0}
+
+        with (
+            patch.object(lo, "load_config", load),
+            patch.object(lo, "tick", fake_tick),
+            patch.object(lo, "_app_db", return_value=MagicMock()),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await lo.run_forever({}, sleep=sleep)
+        assert ticks  # it ran once re-enabled, instead of exiting at the failure/disabled read
+
+
+class TestGitlabFullDiff:
+    async def test_full_diff_is_carried_to_the_replayed_review(self):
+        auth = MagicMock()
+        auth.get_token = AsyncMock(return_value="tok")
+        auth.get_bot_identity = AsyncMock(return_value=None)
+        provider = MagicMock()
+        info = PRInfo(
+            title="t",
+            description="",
+            base_branch="main",
+            head_branch="f",
+            url="u",
+            number=5,
+            owner="o",
+            repo="r",
+            head_sha="a" * 40,
+            pr_state="open",
+            labels=[],
+        )
+        provider.get_pr_info = AsyncMock(return_value=info)
+        entry = TestHooksRound1()._entry(platform="gitlab", full_diff=True)
+        with (
+            patch("mira.providers.create_provider", return_value=provider),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock()) as review,
+        ):
+            hooks = lo.build_hooks(gitlab_auth=auth, bot_name="mira")
+            await hooks["gitlab"].redispatch(entry)
+        assert review.await_args.kwargs["full_diff"] is True
+
+
+class TestStateCompareAndSet:
+    def test_a_stale_writer_loses_and_the_alert_is_sent_once(self, db):
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 2}
+        lo.note_failure(db, **kw)
+        # Two servers read the same state (one failure, below the threshold)...
+        state, version = lo._read_state(db)
+        # ...one of them writes first and gets the alert...
+        assert lo.note_failure(db, **kw) is not None
+        # ...the other's stale write is refused instead of overwriting it.
+        assert lo._swap_state(db, version, dict(state, failures=2, alerted=True)) is False
+        assert lo.load_state(db)["alerted"] is True
+        assert lo.note_failure(db, **kw) is None
+
+    def test_retries_a_lost_swap_without_losing_the_increment(self, db):
+        kw = {"error_class": "all_models_failed", "endpoints": ["m"], "threshold": 9}
+        real = lo._swap_state
+        calls = []
+
+        def racing(db_, version, state):
+            if not calls:
+                calls.append(1)
+                real(db_, version, dict(state, failures=5))  # another server wrote first
+            return real(db_, version, state)
+
+        with patch.object(lo, "_swap_state", racing):
+            lo.note_failure(db, **kw)
+        assert lo.load_state(db)["failures"] == 6

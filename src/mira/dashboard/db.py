@@ -1560,16 +1560,26 @@ class AppDatabase:
     # ReviewConfig / FilterConfig grow new fields.
     _GLOBAL_OVERRIDES_KEY = "global_review_overrides"
 
-    def get_global_review_overrides(self) -> dict[str, Any]:
-        """Return the admin-set runtime overrides, or {} if none."""
+    def get_global_review_overrides(self, *, strict: bool = False) -> dict[str, Any]:
+        """Return the admin-set runtime overrides, or {} if none.
+
+        ``strict``: a stored value that is not a JSON object raises instead of
+        reading as "no overrides" (a malformed policy is not an empty one).
+        """
         raw = self.get_setting(self._GLOBAL_OVERRIDES_KEY)
-        if not raw:
-            return {}
+        if raw is None or (not raw and not strict):
+            return {}  # strict: an empty stored value is not an empty policy
         try:
             data = json.loads(raw)
-            return data if isinstance(data, dict) else {}
         except json.JSONDecodeError:
+            if strict:
+                raise ValueError("stored review overrides are not valid JSON") from None
             return {}
+        if isinstance(data, dict):
+            return data
+        if strict:
+            raise ValueError("stored review overrides are not an object")
+        return {}
 
     def set_global_review_overrides(self, overrides: dict[str, Any]) -> None:
         """Replace the admin-set runtime overrides. Pass `{}` to clear."""

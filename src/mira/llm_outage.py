@@ -33,7 +33,7 @@ from functools import partial
 from typing import Any
 
 from mira.config import OutageConfig, load_config
-from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
+from mira.exceptions import LLMError
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,6 @@ logger = logging.getLogger(__name__)
 OUTAGE_CODES = frozenset({"all_models_failed"})
 # Platforms whose reviews the worker knows how to start again.
 SUPPORTED_PLATFORMS = frozenset({"github", "gitlab"})
-STATE_KEY = "llm_outage_state"
 
 _SQLITE_DDL = """
 CREATE TABLE IF NOT EXISTS review_deferrals (
@@ -57,6 +56,7 @@ CREATE TABLE IF NOT EXISTS review_deferrals (
     error_class TEXT NOT NULL DEFAULT '',
     epoch INTEGER NOT NULL DEFAULT 0,
     full_diff INTEGER NOT NULL DEFAULT 0,
+    sender TEXT NOT NULL DEFAULT '',
     claimed_by TEXT NOT NULL DEFAULT '',
     claimed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -65,12 +65,17 @@ CREATE TABLE IF NOT EXISTS review_deferrals (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_review_deferrals_pr
     ON review_deferrals (platform, owner, repo, pr_number);
+CREATE TABLE IF NOT EXISTS llm_outage_state (
+    id INTEGER PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 0
+);
 """
 _PG_DDL = _SQLITE_DDL.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
 
 _COLS = (
     "id, platform, owner, repo, pr_number, head_sha, installation_id, pr_title, pr_url, "
-    "error_class, epoch, created_at, expires_at, full_diff"
+    "error_class, epoch, created_at, expires_at, full_diff, sender"
 )
 
 # A claim older than this is a worker that died: another may take the row.
@@ -95,6 +100,9 @@ class Deferral:
     created_at: float
     expires_at: float
     full_diff: bool = False
+    # Login of the event's sender (the pusher), re-checked against the author
+    # filters when the review is replayed. Empty = unknown.
+    sender: str = ""
 
 
 # ── classification ──────────────────────────────────────────────────────
@@ -112,27 +120,10 @@ _EXHAUSTED_CODES = frozenset(
         "codex_timeout",
     }
 )
-# What an upstream-service / transport failure at the root looks like.
-_UPSTREAM_CODES = frozenset({"api_error", "bedrock_api_error", "codex_timeout"})
-
-
-def _is_upstream_failure(exc: BaseException) -> bool:
-    """True when ``exc`` or a cause is a server/transport failure (a 5xx, a 429,
-    a timeout, a dropped connection), not a refusal or a malformed answer."""
-    import httpx
-
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, (StructuredOutputError, NonRetriableLLMError)):
-            return False
-        if isinstance(cur, (httpx.TransportError, TimeoutError)):
-            return True
-        if isinstance(cur, LLMError) and cur.code in _UPSTREAM_CODES:
-            return True
-        cur = cur.__cause__
-    return False
+# ``health.describe_failure`` categories that mean the service or the route to
+# it failed (so a later retry can succeed), as opposed to a refusal, a bad
+# request, a bad credential or a malformed answer.
+_OUTAGE_CATEGORIES = frozenset({"quota", "rate_limit", "server_error", "timeout", "network"})
 
 
 def exception_outage_class(exc: BaseException) -> str:
@@ -147,8 +138,11 @@ def exception_outage_class(exc: BaseException) -> str:
         return ""
     if exc.code in OUTAGE_CODES:
         return exc.code
-    if exc.code in _EXHAUSTED_CODES and _is_upstream_failure(exc):
-        return "all_models_failed"
+    if exc.code in _EXHAUSTED_CODES:
+        from mira.llm.health import describe_failure
+
+        if describe_failure(exc)[1] in _OUTAGE_CATEGORIES:
+            return "all_models_failed"
     return ""
 
 
@@ -196,7 +190,29 @@ def _ensure(db: Any) -> None:
                 if stmt.strip():
                     cur.execute(stmt)
         db._pg_commit()
+    _add_missing_columns(db)
     db._review_deferrals_ready = True
+
+
+def _add_missing_columns(db: Any) -> None:
+    """A table made before the ``sender`` column existed gets it (best effort)."""
+    try:
+        if _is_sqlite(db):
+            cols = {r[1] for r in db._sqlite_conn.execute("PRAGMA table_info(review_deferrals)")}
+            if "sender" not in cols:
+                db._sqlite_conn.execute(
+                    "ALTER TABLE review_deferrals ADD COLUMN sender TEXT NOT NULL DEFAULT ''"
+                )
+                db._sqlite_conn.commit()
+        else:
+            with db._pg_cursor() as cur:
+                cur.execute(
+                    "ALTER TABLE review_deferrals ADD COLUMN IF NOT EXISTS "
+                    "sender TEXT NOT NULL DEFAULT ''"
+                )
+            db._pg_commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("review deferral schema update failed: %s", type(exc).__name__)
 
 
 def _run(db: Any, sql: str, params: tuple[Any, ...] = (), *, fetch: bool = False) -> list[Any]:
@@ -236,6 +252,7 @@ def defer_review(
     pr_url: str = "",
     error_class: str = "",
     full_diff: bool = False,
+    sender: str = "",
     max_wait_seconds: float = 86400.0,
     now: float | None = None,
 ) -> bool:
@@ -252,13 +269,13 @@ def defer_review(
         _run(
             db,
             "INSERT INTO review_deferrals (platform, owner, repo, pr_number, head_sha, "
-            "installation_id, pr_title, pr_url, error_class, epoch, full_diff, created_at, "
-            "expires_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?) "
+            "installation_id, pr_title, pr_url, error_class, epoch, full_diff, sender, "
+            "created_at, expires_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,?) "
             "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
             "head_sha=excluded.head_sha, installation_id=excluded.installation_id, "
             "pr_title=excluded.pr_title, pr_url=excluded.pr_url, "
             "error_class=excluded.error_class, "
-            "full_diff=excluded.full_diff, claimed_by='', claimed_at=0, "
+            "full_diff=excluded.full_diff, sender=excluded.sender, claimed_by='', claimed_at=0, "
             "epoch=review_deferrals.epoch + 1, "
             "created_at=CASE WHEN review_deferrals.head_sha=excluded.head_sha "
             "THEN review_deferrals.created_at ELSE excluded.created_at END, "
@@ -276,6 +293,7 @@ def defer_review(
                 pr_url,
                 error_class[:64],
                 1 if full_diff else 0,
+                (sender or "")[:100],
                 t,
                 t + max_wait_seconds,
                 t,
@@ -289,7 +307,7 @@ def defer_review(
 
 def list_deferrals(db: Any) -> list[Deferral]:
     rows = _run(db, f"SELECT {_COLS} FROM review_deferrals ORDER BY id", fetch=True)
-    return [Deferral(*r[:-1], bool(r[-1])) for r in rows]
+    return [Deferral(*r[:-2], bool(r[-2]), str(r[-1] or "")) for r in rows]
 
 
 def count_deferrals(db: Any) -> int:
@@ -356,15 +374,23 @@ def release_deferral(db: Any, entry: Deferral, token: str) -> None:
 
 
 def has_deferral(
-    db: Any, platform: str, owner: str, repo: str, pr_number: int, head_sha: str
+    db: Any,
+    platform: str,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    now: float | None = None,
 ) -> bool:
-    """True when this head of the PR waits for a retry after a model outage."""
+    """True when this head of the PR still waits for a retry after a model
+    outage (a row past its deadline is the worker's to expire, not a reason
+    to skip the PR for ever)."""
     try:
         rows = _run(
             db,
             "SELECT 1 FROM review_deferrals WHERE platform=? AND owner=? AND repo=? "
-            "AND pr_number=? AND head_sha=? LIMIT 1",
-            (platform, owner, repo, int(pr_number), head_sha),
+            "AND pr_number=? AND head_sha=? AND expires_at>? LIMIT 1",
+            (platform, owner, repo, int(pr_number), head_sha, time.time() if now is None else now),
             fetch=True,
         )
         return bool(rows)
@@ -391,17 +417,53 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _read_state(db: Any) -> tuple[dict[str, Any], int]:
+    """The shared outage state and its version (the compare-and-set token)."""
+    _exec(
+        db,
+        "INSERT INTO llm_outage_state (id, state, version) VALUES (1, '{}', 0) "
+        "ON CONFLICT (id) DO NOTHING",
+    )
+    rows, _ = _exec(db, "SELECT state, version FROM llm_outage_state WHERE id=1", fetch=True)
+    raw, version = (rows[0][0], int(rows[0][1])) if rows else ("{}", 0)
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}
+    return (data if isinstance(data, dict) else {}), version
+
+
 def load_state(db: Any) -> dict[str, Any]:
     try:
-        raw = db.get_setting(STATE_KEY)
-        data = json.loads(raw) if raw else {}
-        return data if isinstance(data, dict) else {}
+        return _read_state(db)[0]
     except Exception:  # noqa: BLE001
         return {}
 
 
-def _save_state(db: Any, state: dict[str, Any]) -> None:
-    db.set_setting(STATE_KEY, json.dumps(state))
+def _swap_state(db: Any, version: int, state: dict[str, Any]) -> bool:
+    """Write ``state`` only if nobody changed it since ``version`` was read."""
+    _, n = _exec(
+        db,
+        "UPDATE llm_outage_state SET state=?, version=version+1 WHERE id=1 AND version=?",
+        (json.dumps(state), version),
+    )
+    return n > 0
+
+
+def _transition(
+    db: Any, step: Callable[[dict[str, Any]], tuple[dict[str, Any], Any]], attempts: int = 8
+) -> Any:
+    """Read-modify-write the shared state atomically: ``step(state)`` returns
+    ``(new_state, result)``; the result of the one writer that wins the
+    compare-and-set is returned, so a transition (alert, recovery) happens once
+    however many servers share the database."""
+    for _ in range(attempts):
+        state, version = _read_state(db)
+        new_state, result = step(dict(state))
+        if _swap_state(db, version, new_state):
+            return result
+    logger.warning("outage state update gave up after repeated conflicts")
+    return None
 
 
 def note_failure(
@@ -415,50 +477,53 @@ def note_failure(
     """Count one more failure. Returns the ``llm.outage`` payload exactly when
     the threshold is reached for the first time in this outage, else ``None``."""
     t = time.time() if now is None else now
-    state = load_state(db)
-    failures = int(state.get("failures", 0) or 0) + 1
-    state.update(
-        failures=failures,
-        since=state.get("since") or t,
-        last_failure_at=t,
-        error_class=error_class,
-        endpoints=list(endpoints),
-    )
-    payload = None
-    if failures >= threshold and not state.get("alerted"):
-        state["alerted"] = True
-        payload = {
-            "since": _iso(float(state["since"])),
-            "occurred_at": _iso(t),
-            "failures": failures,
-            "endpoints": list(endpoints),
-            "error_class": error_class,
-            "pending_reviews": count_deferrals(db),
-        }
-    _save_state(db, state)
-    return payload
+
+    def step(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        failures = int(state.get("failures", 0) or 0) + 1
+        state.update(
+            failures=failures,
+            since=state.get("since") or t,
+            last_failure_at=t,
+            error_class=error_class,
+            endpoints=list(endpoints),
+        )
+        payload = None
+        if failures >= threshold and not state.get("alerted"):
+            state["alerted"] = True
+            payload = {
+                "since": _iso(float(state["since"])),
+                "occurred_at": _iso(t),
+                "failures": failures,
+                "endpoints": list(endpoints),
+                "error_class": error_class,
+                "pending_reviews": count_deferrals(db),
+            }
+        return state, payload
+
+    return _transition(db, step)
 
 
 def note_success(db: Any, *, now: float | None = None) -> dict[str, Any] | None:
     """Reset the failure streak. Returns the ``llm.recovered`` payload when an
     alert had been sent for this outage (once), else ``None``."""
     t = time.time() if now is None else now
-    state = load_state(db)
-    if not state:
-        return None
-    alerted = bool(state.get("alerted"))
-    payload = None
-    if alerted:
-        payload = {
-            "since": _iso(float(state.get("since") or t)),
-            "occurred_at": _iso(t),
-            "failures": int(state.get("failures", 0) or 0),
-            "endpoints": list(state.get("endpoints") or []),
-            "error_class": str(state.get("error_class") or ""),
-            "pending_reviews": count_deferrals(db),
-        }
-    _save_state(db, {})
-    return payload
+
+    def step(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        if not state:
+            return state, None
+        payload = None
+        if state.get("alerted"):
+            payload = {
+                "since": _iso(float(state.get("since") or t)),
+                "occurred_at": _iso(t),
+                "failures": int(state.get("failures", 0) or 0),
+                "endpoints": list(state.get("endpoints") or []),
+                "error_class": str(state.get("error_class") or ""),
+                "pending_reviews": count_deferrals(db),
+            }
+        return {}, payload
+
+    return _transition(db, step)
 
 
 def configured_endpoints() -> list[str]:
@@ -500,6 +565,7 @@ async def on_review_outage(
     installation_id: int = 0,
     error_class: str,
     full_diff: bool = False,
+    sender: str = "",
     cfg: OutageConfig | None = None,
     db: Any = None,
 ) -> None:
@@ -527,6 +593,7 @@ async def on_review_outage(
             pr_url=pr_url,
             error_class=error_class,
             full_diff=full_diff,
+            sender=sender,
             max_wait_seconds=cfg.max_wait_hours * 3600,
         )
         payload = note_failure(
@@ -588,14 +655,11 @@ class PlatformHooks:
 
 
 async def _probe_one(llm: Any, timeout: float) -> None:
-    await asyncio.wait_for(
-        llm.complete(
-            [{"role": "user", "content": "Reply with the word ok."}],
-            json_mode=False,
-            max_tokens=16,
-        ),
-        timeout,
-    )
+    # The health probe's own request: room for a reasoning model's hidden
+    # tokens, and an empty reply still counts as an answer.
+    from mira.llm.health_probe import _ping
+
+    await asyncio.wait_for(_ping(llm), timeout)
 
 
 async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
@@ -609,10 +673,18 @@ async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
     last = ""
     try:
         from mira.dashboard.models_config import llm_config_for
-        from mira.llm import create_llm
-        from mira.llm.fallback_chain import backup_key_missing, create_backup
+        from mira.llm import _create_single
+        from mira.llm.fallback_chain import (
+            backup_key_missing,
+            build_or_unavailable,
+            create_backup,
+        )
+        from mira.llm.health_probe import _probe_config
 
-        base = llm_config_for("review", load_config().llm)
+        # Built without ``create_llm``: its recording wrapper would file the
+        # probe as the endpoint's most recent real call.
+        configured = llm_config_for("review", load_config().llm)
+        base = _probe_config(configured)
 
         def _guarded(b: Any) -> Callable[[], Any]:
             def build() -> Any:
@@ -625,9 +697,9 @@ async def probe_model_service(timeout: float = 45.0) -> tuple[bool, str]:
             return build
 
         endpoints: list[Callable[[], Any]] = [
-            lambda: create_llm(base.model_copy(update={"fallbacks": []}))
+            lambda: build_or_unavailable(base, lambda: _create_single(base))
         ]
-        endpoints += [_guarded(b) for b in base.fallbacks]
+        endpoints += [_guarded(b) for b in configured.fallbacks]
     except Exception as exc:  # noqa: BLE001
         return False, str(getattr(exc, "code", "") or type(exc).__name__)[:64]
     for build in endpoints:
@@ -764,20 +836,25 @@ async def tick(
 async def run_forever(
     hooks: dict[str, PlatformHooks], *, db: Any = None, sleep: Callable[[float], Any] | None = None
 ) -> None:
-    """The recovery loop. Never raises."""
+    """The recovery loop. Never raises, and never stops: the setting is read
+    again every round, so turning outage handling on later takes effect."""
+    pause = sleep or asyncio.sleep
     while True:
-        cfg = load_config().outage
-        if not cfg.enabled:
-            return
-        await (sleep or asyncio.sleep)(cfg.probe_interval_minutes * 60)
+        wait = 60.0
         try:
-            stats = await tick(db or _app_db(), hooks, cfg=load_config().outage, pause=1.0)
-            if stats["expired"] or stats["retried"] or stats["probe_failed"]:
-                logger.info("LLM outage worker: %s", stats)
+            cfg = load_config().outage
+            wait = max(1.0, cfg.probe_interval_minutes * 60)
+            if cfg.enabled:
+                await pause(wait)
+                stats = await tick(db or _app_db(), hooks, cfg=load_config().outage, pause=1.0)
+                if stats["expired"] or stats["retried"] or stats["probe_failed"]:
+                    logger.info("LLM outage worker: %s", stats)
+                continue
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("LLM outage worker crashed: %s", type(exc).__name__)
+        await pause(wait)
 
 
 # ── platform hooks ──────────────────────────────────────────────────────
@@ -836,7 +913,9 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
             names = mention_names(bot_name, await app_auth.get_bot_identity())
         except Exception:  # noqa: BLE001
             names = [bot_name]
-        if runner._policy_reason(ref, entry.owner, entry.repo, cfg, names, bot_name, sender=False):
+        if runner._policy_reason(
+            ref, entry.owner, entry.repo, cfg, names, bot_name, sender=entry.sender
+        ):
             return False
         db = _app_db()
         payload = runner.build_payload(
@@ -845,6 +924,7 @@ def _github_hooks(app_auth: Any, bot_name: str) -> PlatformHooks:
             entry.repo,
             entry.installation_id,
             runner._visibility(ref, db, entry.owner, entry.repo),
+            entry.sender,
         )
         if entry.full_diff:
             outcome = await handle_pull_request(payload, app_auth, bot_name, full_diff=True)
@@ -909,6 +989,7 @@ def _gitlab_hooks(auth: Any, bot_name: str) -> PlatformHooks:
             platform="gitlab",
             pr_title=entry.pr_title,
             expected_head_sha=entry.head_sha,
+            full_diff=entry.full_diff,
         )
         if result is None:
             # Another review holds the PR's slot: not started, try again later.

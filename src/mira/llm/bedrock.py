@@ -15,6 +15,7 @@ from tenacity import (
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, StructuredOutputError
+from mira.llm.health import failure_summary, note_failover, note_fallback_failure
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 
 logger = logging.getLogger(__name__)
@@ -298,10 +299,11 @@ class BedrockProvider:
             )
         except Exception as primary_err:
             if self.config.fallback_model:
+                note_failover(primary_err)
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     self.config.model,
-                    primary_err,
+                    failure_summary(primary_err),
                     self.config.fallback_model,
                 )
                 try:
@@ -313,6 +315,7 @@ class BedrockProvider:
                         max_tokens=max_tokens,
                     )
                 except Exception as fallback_err:
+                    note_fallback_failure(fallback_err)
                     raise LLMError(
                         "both_models_failed",
                         primary_model=self.config.model,
@@ -373,6 +376,13 @@ class BedrockProvider:
         if self.config.fallback_model and self.config.fallback_model != self.config.model:
             models.append(self.config.fallback_model)
 
+        def _note_attempt_failure(index: int, error: Exception) -> None:
+            # Index 0 is the primary model; a later one is the legacy fallback.
+            if index == 0 and len(models) > 1:
+                note_failover(error)
+            elif index > 0:
+                note_fallback_failure(error)
+
         last_error: Exception | None = None
         for index, model in enumerate(models):
             try:
@@ -384,6 +394,7 @@ class BedrockProvider:
                 )
             except Exception as exc:
                 last_error = exc
+                _note_attempt_failure(index, exc)
             else:
                 tool_json = self._extract_tool_use(response)
                 if tool_json:
@@ -396,11 +407,12 @@ class BedrockProvider:
                     tool=force_tool,
                     excerpt=excerpt or "(empty response)",
                 )
+                _note_attempt_failure(index, last_error)
             if index + 1 < len(models):
                 logger.warning(
                     "Primary model %s failed (%s), trying fallback %s",
                     model,
-                    last_error,
+                    failure_summary(last_error),
                     models[index + 1],
                 )
 

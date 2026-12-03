@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt, parse_verify_fixes_response
 from mira.llm.provider import LLMProvider
@@ -112,8 +113,13 @@ async def resolve_verified_threads(
     pr_info: PRInfo,
     bot_name: str | None,
     dry_run: bool,
+    before_resolve: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[int, int, list[UnresolvedThread], list[ThreadDecision]]:
     """Resolve unresolved bot threads the LLM confirms as fixed.
+
+    Files are read at the head commit, not the (moving) branch.
+    ``before_resolve`` runs after verification and before any thread is
+    resolved; it raises to stop the resolution (the head moved).
 
     Returns (threads_checked, threads_resolved, remaining_unresolved, decisions).
     """
@@ -132,7 +138,7 @@ async def resolve_verified_threads(
     for t in threads:
         if t.path not in file_contents:
             file_contents[t.path] = await provider.get_file_content(
-                pr_info, t.path, pr_info.head_branch
+                pr_info, t.path, pr_info.head_sha or pr_info.head_branch
             )
 
     threads_by_path: dict[str, list[UnresolvedThread]] = {}
@@ -155,6 +161,10 @@ async def resolve_verified_threads(
 
     verified_ids = await verify_fixes(llm, file_groups)
     verified_set = set(verified_ids)
+    if before_resolve is not None and not dry_run:
+        # Re-check the head even when nothing was verified: a push during
+        # verification means the caller's diff is stale too.
+        await before_resolve()
 
     decisions = [
         ThreadDecision(
