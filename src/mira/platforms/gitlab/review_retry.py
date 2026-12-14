@@ -29,7 +29,11 @@ from typing import Any
 
 from mira.config import load_config
 from mira.core.review_retry import RetryAttempt, RetryPolicy, run_with_retry
-from mira.platforms.base_branch_policy import base_branch_is_filtered, repo_policy_json_strict
+from mira.platforms.base_branch_policy import (
+    base_branch_is_filtered,
+    namespace_allows_auto_review,
+    repo_policy_json_strict,
+)
 from mira.platforms.mentions import author_is_filtered
 
 logger = logging.getLogger(__name__)
@@ -94,6 +98,10 @@ async def run_gitlab_mr_review(
             return None
         cfg = load_config(require_dashboard=True)
         if push and not cfg.review.review_on_synchronize:
+            return None
+        # Only automatic reviews come through here: re-check the namespace
+        # allowlist in case it changed during backoff.
+        if not namespace_allows_auto_review(f"{owner}/{repo}", cfg):
             return None
         filters = (cfg.filter.allowed_authors, cfg.filter.blocked_authors)
         if any(filters) and (not who or author_is_filtered(who, *filters)):

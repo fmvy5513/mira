@@ -595,3 +595,151 @@ def test_push_review_is_recorded_for_dashboard_charts(tmp_path, monkeypatch):
     assert event.pr_url.endswith(f"/-/commit/{head}")
     assert (event.blockers, event.lines_changed, event.tokens_used) == (1, 4, 42)
     assert event.author == "alice" and event.categories == "bug"
+
+
+# --- filter.auto_review_namespaces ---------------------------------------
+
+
+def _ns_cfg(namespaces):
+    return MiraConfig(filter=FilterConfig(auto_review_namespaces=namespaces))
+
+
+async def _dispatch_mr(gitlab_auth, path, namespaces, event="Merge Request Hook", payload=None):
+    from unittest.mock import Mock
+
+    from mira.platforms.gitlab import webhook
+
+    payload = payload or _mr_payload(action="open")
+    payload["project"]["path_with_namespace"] = path
+    tasks = Mock()
+    with patch.object(webhook, "load_config", return_value=_ns_cfg(namespaces)):
+        status = await webhook.dispatch_gitlab_event(event, payload, gitlab_auth, BOT, tasks)
+    return status, tasks
+
+
+@pytest.mark.parametrize(
+    "path,namespaces,expected",
+    [
+        ("joechang/lvban-android", [], "processing"),
+        ("rhet/plane", ["rhet"], "processing"),
+        ("rhet/a/b", ["rhet"], "processing"),
+        ("RHET/Plane", ["rhet"], "processing"),
+        ("rhet/team/x", ["rhet/team"], "processing"),
+        ("rhetoric/x", ["rhet"], "ignored"),
+        ("joechang/lvban-android", ["rhet"], "ignored"),
+    ],
+)
+async def test_mr_open_auto_review_namespaces(gitlab_auth, path, namespaces, expected):
+    status, tasks = await _dispatch_mr(gitlab_auth, path, namespaces)
+    assert status == expected
+    fn = tasks.add_task.call_args.args[0].__name__
+    assert fn == ("handle_merge_request" if expected == "processing" else "_register_gitlab_project")
+
+
+def test_namespace_gate_matches_namespace_not_project_path():
+    from mira.platforms.base_branch_policy import namespace_allows_auto_review
+
+    cfg = _ns_cfg(["org/team"])
+    # A project named "team" directly under "org" lives in namespace "org".
+    assert not namespace_allows_auto_review("org/team", cfg)
+    assert namespace_allows_auto_review("org/team/app", cfg)
+    assert not namespace_allows_auto_review("", cfg)
+
+
+async def test_register_gitlab_project_registers_without_review():
+    from unittest.mock import Mock
+
+    from mira.platforms.gitlab import webhook
+
+    db = Mock()
+    with patch("mira.platforms.index_handlers._get_app_db", return_value=db):
+        await webhook._register_gitlab_project({"path_with_namespace": "joechang/lvban-android"})
+    db.register_repo.assert_called_once_with("joechang", "lvban-android", platform="gitlab")
+
+
+async def test_mr_merge_ignores_namespaces(gitlab_auth):
+    status, tasks = await _dispatch_mr(
+        gitlab_auth, "joechang/lvban-android", ["rhet"], payload=_mr_payload(action="merge")
+    )
+    assert status == "processing"
+    tasks.add_task.assert_called_once()
+
+
+async def test_note_mention_outside_namespaces_still_reviews(gitlab_auth):
+    payload = _note_payload("@mira-bot review")
+    payload["project"]["path_with_namespace"] = "joechang/lvban-android"
+    status, tasks = await _dispatch_mr(
+        gitlab_auth, "joechang/lvban-android", ["rhet"], event="Note Hook", payload=payload
+    )
+    assert status == "processing"
+    tasks.add_task.assert_called_once()
+    assert tasks.add_task.call_args.args[0].__name__ == "handle_gitlab_note"
+
+
+@pytest.mark.parametrize(
+    "path,namespaces,expected_fn",
+    [
+        ("joechang/lvban-android", ["rhet"], "handle_gitlab_push"),
+        ("joechang/lvban-android", [], "_review_and_index_push"),
+        ("rhet/sub/app", ["rhet"], "_review_and_index_push"),
+    ],
+)
+async def test_push_default_branch_namespace_gate(gitlab_auth, path, namespaces, expected_fn):
+    from unittest.mock import Mock
+
+    from mira.platforms.gitlab import push_review, webhook
+
+    payload = {
+        "ref": "refs/heads/main",
+        "before": "a" * 40,
+        "after": "b" * 40,
+        "project": {"path_with_namespace": path, "default_branch": "main"},
+    }
+    tasks = Mock()
+    # Force push-review eligibility so only the namespace gate decides.
+    with (
+        patch.object(webhook, "load_config", return_value=_ns_cfg(namespaces)),
+        patch.object(push_review, "matches", return_value=True),
+    ):
+        status = await webhook.dispatch_gitlab_event("Push Hook", payload, gitlab_auth, BOT, tasks)
+    assert status == "processing"
+    tasks.add_task.assert_called_once()
+    assert tasks.add_task.call_args.args[0].__name__ == expected_fn
+
+
+async def test_push_non_default_outside_namespaces_ignored(gitlab_auth):
+    from unittest.mock import Mock
+
+    from mira.platforms.gitlab import push_review, webhook
+
+    payload = {
+        "ref": "refs/heads/dev",
+        "before": "a" * 40,
+        "after": "b" * 40,
+        "project": {"path_with_namespace": "joechang/x", "default_branch": "main"},
+    }
+    tasks = Mock()
+    with (
+        patch.object(webhook, "load_config", return_value=_ns_cfg(["rhet"])),
+        patch.object(push_review, "matches", return_value=True),
+    ):
+        status = await webhook.dispatch_gitlab_event("Push Hook", payload, gitlab_auth, BOT, tasks)
+    assert status == "ignored"
+    tasks.add_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["rhet", [""], [" rhet"], ["rhet "], ["/rhet"], ["rhet/"], ["org//team"], ["org/ team"], [1], [None]],
+)
+def test_auto_review_namespaces_validation_rejects_bad(bad):
+    with pytest.raises(ValueError):
+        FilterConfig(auto_review_namespaces=bad)
+
+
+def test_auto_review_namespaces_validation_accepts_good():
+    assert FilterConfig(auto_review_namespaces=["rhet", "a/b"]).auto_review_namespaces == [
+        "rhet",
+        "a/b",
+    ]
+    assert FilterConfig().auto_review_namespaces == []

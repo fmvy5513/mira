@@ -20,7 +20,10 @@ from mira.core.review_retry import safe_failure_reason
 from mira.models import PRInfo
 from mira.platforms import profiles
 from mira.platforms.auth import PlatformAuth
-from mira.platforms.base_branch_policy import base_branch_is_filtered_for_repo
+from mira.platforms.base_branch_policy import (
+    base_branch_is_filtered_for_repo,
+    namespace_allows_auto_review,
+)
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.fetch import _next_link, make_fetcher
 from mira.platforms.gitlab.review_retry import (
@@ -390,6 +393,23 @@ async def handle_gitlab_note(payload: dict[str, Any], auth: PlatformAuth, bot_na
         logger.exception("Error handling GitLab note on %s/%s!%s", owner, repo, iid)
 
 
+async def _register_gitlab_project(project: dict[str, Any]) -> None:
+    """Make a project known to the dashboard without reviewing anything.
+
+    Async so it runs on the event loop like ``handle_merge_request``'s own
+    registration, never in a worker thread on the shared SQLite connection.
+    """
+    from mira.platforms.index_handlers import _get_app_db
+
+    owner, repo = _split_project_path(project.get("path_with_namespace", ""))
+    if not owner or not repo:
+        return
+    try:
+        _get_app_db().register_repo(owner, repo, platform="gitlab")
+    except Exception:
+        logger.exception("Could not register GitLab project %s/%s", owner, repo)
+
+
 async def dispatch_gitlab_event(
     event: str,
     payload: dict[str, Any],
@@ -420,6 +440,16 @@ async def dispatch_gitlab_event(
             cfg = load_config()
             if author_is_filtered(actor, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
                 logger.debug("MR skipped — author %s filtered by author filter", actor)
+                return "ignored"
+            if not namespace_allows_auto_review(project.get("path_with_namespace", ""), cfg):
+                logger.info(
+                    "MR %s!%s skipped — project outside filter.auto_review_namespaces",
+                    project.get("path_with_namespace", ""),
+                    attrs.get("iid", 0),
+                )
+                # Still register the project, as handle_merge_request would have,
+                # so it shows up in the dashboard ready to index.
+                background_tasks.add_task(_register_gitlab_project, project)
                 return "ignored"
             # Destination-branch gate (see dispatch_github_event).
             owner, repo = _split_project_path(
@@ -471,6 +501,16 @@ async def dispatch_gitlab_event(
         if review or index:
             cfg = load_config()
             if author_is_filtered(actor, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
+                return "ignored"
+            if review and not namespace_allows_auto_review(
+                project.get("path_with_namespace", ""), cfg
+            ):
+                logger.info(
+                    "Push review for %s skipped — project outside filter.auto_review_namespaces",
+                    project.get("path_with_namespace", ""),
+                )
+                review = False
+            if not review and not index:
                 return "ignored"
             if review and index:
                 background_tasks.add_task(_review_and_index_push, payload, auth, bot_name)

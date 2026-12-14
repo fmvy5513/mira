@@ -80,6 +80,12 @@ filter:
   # allowed_base_branch_overrides:
   #   org/website: ["main"]
   #   org/mobile: ["develop", "release/*"]
+  # GitLab only: auto-review (MR and push reviews) just projects under these
+  # namespaces. "rhet" covers rhet/plane and rhet/sub/group/x. Empty = every
+  # project. Manual @bot mentions, indexing and merge handling still work in
+  # all projects.
+  # auto_review_namespaces:
+  #   - rhet
   # Skip deleted files
   exclude_deleted: true
   # Maximum number of files to review

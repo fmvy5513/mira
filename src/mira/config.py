@@ -277,6 +277,18 @@ class FilterConfig(BaseModel):
     # (case-insensitive). An override replaces the deployment default for
     # that repo; [] disables auto-review there.
     allowed_base_branch_overrides: dict[str, list[str]] = Field(default_factory=dict)
+    # GitLab only: auto-review (MR open/update and push reviews) just the
+    # projects under these namespaces — e.g. ["rhet"] covers rhet/plane and
+    # rhet/sub/group/x. Empty (default) = auto-review every project. Manual
+    # `@bot review` mentions, indexing and merge handling are not affected.
+    auto_review_namespaces: list[str] = Field(default_factory=list)
+
+    @field_validator("auto_review_namespaces")
+    @classmethod
+    def _validate_auto_review_namespaces(cls, v: list[str]) -> list[str]:
+        from mira.platforms.base_branch_policy import validate_namespaces
+
+        return validate_namespaces(v)
 
     @field_validator("allowed_base_branches")
     @classmethod
