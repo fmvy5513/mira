@@ -711,6 +711,35 @@ class ReviewEngine:
         await self.provider.post_comment(pr_info, placeholder)
         return await self.provider.find_bot_comment(pr_info, WALKTHROUGH_MARKER)
 
+    @staticmethod
+    def _note_oversized_paths(
+        result: ReviewResult, oversized: list[str], *, all_withheld: bool = True
+    ) -> None:
+        """Say which files the host withheld for size and so were not reviewed."""
+        # Paths come from the MR author: a backtick or line break could escape
+        # the code span and render as Markdown, so drop them from the display.
+        shown = ", ".join(
+            "`" + "".join(ch for ch in path if ch != "`" and ch.isprintable()) + "`"
+            for path in oversized[:8]
+        )
+        if len(oversized) > 8:
+            shown += f" and {len(oversized) - 8} more"
+        notice = f"Not reviewed \u2014 diff too large for the code host to return: {shown}"
+        # Only an empty diff means every file was withheld; other empty
+        # outcomes (exclusion rules, size limits) keep their own reason.
+        if all_withheld and result.skipped_reason == "No files to review" and not result.comments:
+            # Nothing was reviewable: say so instead of "No files to review".
+            result.skipped_reason = (
+                "No file could be reviewed because every changed file's diff was too large "
+                f"for the code host to return: {shown}"
+            )
+            result.summary = result.skipped_reason
+        else:
+            result.summary = (result.summary + "\n\n" + notice).strip()
+            if result.walkthrough is not None:
+                result.walkthrough.summary = (result.walkthrough.summary + "\n\n" + notice).strip()
+        result.audit.append({"stage": "oversized_unreviewable", "paths": oversized})
+
     async def _finalize_placeholder(self, pr_info: PRInfo, comment_id: int, reason: str) -> None:
         """Replace the in-progress placeholder with a short final note.
 
@@ -1449,6 +1478,20 @@ class ReviewEngine:
                         ).strip()
                     result.audit.append(
                         {"stage": "metadata_unreviewable", "paths": sorted(excluded)}
+                    )
+            oversized_hook = getattr(type(self.provider), "get_oversized_paths", None)
+            if callable(oversized_hook):
+                oversized = sorted(set(oversized_hook(self.provider, pr_info)))
+                if oversized:
+                    # Only a full (not incremental) diff with nothing else
+                    # unreviewed can prove every changed file was withheld.
+                    full_diff_all_withheld = (
+                        not incremental_since and not already_reviewed_sha
+                    ) and not (
+                        callable(exclusion_hook) and excluded
+                    )
+                    self._note_oversized_paths(
+                        result, oversized, all_withheld=full_diff_all_withheld
                     )
             result.incremental_since = incremental_since
             result.pr_file_count = pr_file_count

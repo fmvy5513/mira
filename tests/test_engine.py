@@ -865,6 +865,78 @@ class TestReviewEngine:
         assert not any("Reviewing this PR" in b for b in update_bodies)
 
     @pytest.mark.asyncio
+    async def test_oversized_paths_are_named_in_the_walkthrough(
+        self, mock_llm: LLMProvider, mock_provider: AsyncMock
+    ):
+        """Files the host withheld for size are listed as not reviewed."""
+        type(mock_provider).get_oversized_paths = lambda self, pr_info: ["big/STPhrases.txt"]
+        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
+        result = await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        assert result.reviewed_files > 0
+        notice = "Not reviewed \u2014 diff too large for the code host to return: `big/STPhrases.txt`"
+        assert notice in result.summary
+        assert notice in result.walkthrough.summary
+
+    @pytest.mark.asyncio
+    async def test_all_files_oversized_posts_note_without_llm_review(
+        self, mock_llm: LLMProvider, mock_provider: AsyncMock
+    ):
+        mock_provider.get_pr_diff.return_value = ""
+        type(mock_provider).get_oversized_paths = lambda self, pr_info: ["a.txt", "b.txt"]
+        mock_provider.find_bot_comment = AsyncMock(side_effect=[None, 7])
+        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
+        result = await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        assert result.walkthrough is None and not result.comments
+        assert "No file could be reviewed" in result.skipped_reason
+        bodies = [c[0][2] for c in mock_provider.update_comment.call_args_list]
+        assert any("`a.txt`, `b.txt`" in b and "too large" in b for b in bodies)
+        assert not any("Reviewing this PR" in b for b in bodies)
+        mock_provider.post_review.assert_not_called()
+
+    def test_oversized_list_is_capped(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(summary="ok", reviewed_paths=["x"])
+        ReviewEngine._note_oversized_paths(result, [f"f{i:02d}" for i in range(10)])
+        assert "`f07`" in result.summary and "`f08`" not in result.summary
+        assert "and 2 more" in result.summary
+
+    def test_oversized_note_keeps_exclusion_reason(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(
+            summary="All files matched exclusion rules.",
+            skipped_reason="All files matched exclusion rules",
+        )
+        ReviewEngine._note_oversized_paths(result, ["big.txt"])
+        assert result.skipped_reason == "All files matched exclusion rules"
+        assert "Not reviewed" in result.summary
+
+    def test_oversized_note_incremental_does_not_claim_all_withheld(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(summary="No files to review.", skipped_reason="No files to review")
+        ReviewEngine._note_oversized_paths(result, ["big.txt"], all_withheld=False)
+        assert result.skipped_reason == "No files to review"
+        assert "Not reviewed" in result.summary
+
+    def test_oversized_note_drops_line_breaks(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(summary="ok", reviewed_paths=["x"])
+        ReviewEngine._note_oversized_paths(result, ["a\n\n[x](http://e).txt"])
+        assert "`a[x](http://e).txt`" in result.summary
+
+    def test_oversized_note_strips_backticks_from_paths(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(summary="ok", reviewed_paths=["x"])
+        ReviewEngine._note_oversized_paths(result, ["a`[x](http://e)`.txt"])
+        assert "`a[x](http://e).txt`" in result.summary
+
+    @pytest.mark.asyncio
     async def test_walkthrough_upsert_failure_does_not_block_review(
         self, mock_llm: LLMProvider, mock_provider: AsyncMock
     ):

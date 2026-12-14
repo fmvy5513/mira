@@ -38,6 +38,10 @@ class BaseProvider(abc.ABC):
         """Verified input metadata that was not source-reviewed."""
         return []
 
+    def get_oversized_paths(self, pr_info: PRInfo) -> list[str]:
+        """Changed paths whose diff the host withheld for size (not reviewed)."""
+        return []
+
     def requires_full_delivery_review(self, pr_info: PRInfo) -> bool:
         return False
 
