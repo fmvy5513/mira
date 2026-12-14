@@ -131,6 +131,11 @@ def gitlab_visibility_private(visibility: object) -> bool | None:
     return {"public": False, "private": True}.get(visibility)  # type: ignore[call-overload]
 
 
+def _is_size_withheld(item: Any) -> bool:
+    """GitLab left this file's diff out because it is too large."""
+    return isinstance(item, dict) and bool(item.get("too_large") or item.get("collapsed"))
+
+
 class GitLabProvider(DeliveryReviewMixin, BaseProvider):
     """GitLab code hosting provider (REST v4)."""
 
@@ -392,11 +397,11 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
             or int(data["real_size"]) != len(changes)
             or any(
                 not isinstance(item, dict)
-                or item.get("collapsed")
-                or item.get("too_large")
-                or not isinstance(item.get("diff"), str)
                 or not isinstance(item.get("new_path"), str)
                 or not item["new_path"]
+                # GitLab withholds the diff of a size-limited file: that file
+                # is skipped below, every other item must carry its diff.
+                or not (_is_size_withheld(item) or isinstance(item.get("diff"), str))
                 for item in changes
             )
         ):
@@ -404,6 +409,10 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         paths = [item["new_path"] for item in changes]
         if len(set(paths)) != len(paths):
             raise ProviderError("The exact input diff version contains duplicate paths")
+        # Counted above (real_size), so the file list is proven complete; only
+        # the withheld files' content is missing.
+        oversized_paths = [item["new_path"] for item in changes if _is_size_withheld(item)]
+        changes = [item for item in changes if not _is_size_withheld(item)]
         if any(
             not re.fullmatch(r"[0-9a-f]{40}", str(data.get(field, "")))
             for field in ("base_commit_sha", "start_commit_sha")
@@ -413,6 +422,7 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
         await require_current_revision((data["base_commit_sha"], data["start_commit_sha"]))
         return {
             "changes": changes,
+            "oversized_paths": oversized_paths,
             **partition,
             "diff_refs": {
                 "head_sha": pr_info.head_sha,
@@ -518,6 +528,10 @@ class GitLabProvider(DeliveryReviewMixin, BaseProvider):
     def get_unreviewable_paths(self, pr_info: PRInfo) -> list[str]:
         data = getattr(self, "_review_inputs", {}).get(self._delivery_key(pr_info), {})
         return list(data.get("unreviewable_paths", []))
+
+    def get_oversized_paths(self, pr_info: PRInfo) -> list[str]:
+        data = getattr(self, "_review_inputs", {}).get(self._delivery_key(pr_info), {})
+        return list(data.get("oversized_paths", []))
 
     async def get_pr_diff(self, pr_info: PRInfo) -> str:
         try:

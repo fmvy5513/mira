@@ -711,6 +711,26 @@ class ReviewEngine:
         await self.provider.post_comment(pr_info, placeholder)
         return await self.provider.find_bot_comment(pr_info, WALKTHROUGH_MARKER)
 
+    @staticmethod
+    def _note_oversized_paths(result: ReviewResult, oversized: list[str]) -> None:
+        """Say which files the host withheld for size and so were not reviewed."""
+        shown = ", ".join(f"`{path}`" for path in oversized[:8])
+        if len(oversized) > 8:
+            shown += f" and {len(oversized) - 8} more"
+        notice = f"Not reviewed \u2014 diff too large for the code host to return: {shown}"
+        if not result.reviewed_paths and not result.comments and result.walkthrough is None:
+            # Nothing was reviewable: say so instead of "No files to review".
+            result.skipped_reason = (
+                "No file could be reviewed because every changed file's diff was too large "
+                f"for the code host to return: {shown}"
+            )
+            result.summary = result.skipped_reason
+        else:
+            result.summary = (result.summary + "\n\n" + notice).strip()
+            if result.walkthrough is not None:
+                result.walkthrough.summary = (result.walkthrough.summary + "\n\n" + notice).strip()
+        result.audit.append({"stage": "oversized_unreviewable", "paths": oversized})
+
     async def _finalize_placeholder(self, pr_info: PRInfo, comment_id: int, reason: str) -> None:
         """Replace the in-progress placeholder with a short final note.
 
@@ -1450,6 +1470,11 @@ class ReviewEngine:
                     result.audit.append(
                         {"stage": "metadata_unreviewable", "paths": sorted(excluded)}
                     )
+            oversized_hook = getattr(type(self.provider), "get_oversized_paths", None)
+            if callable(oversized_hook):
+                oversized = sorted(set(oversized_hook(self.provider, pr_info)))
+                if oversized:
+                    self._note_oversized_paths(result, oversized)
             result.incremental_since = incremental_since
             result.pr_file_count = pr_file_count
             result.already_reviewed_sha = already_reviewed_sha

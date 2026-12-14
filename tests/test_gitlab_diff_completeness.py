@@ -107,12 +107,31 @@ async def test_normal_review_uses_exact_complete_version_not_collapsed_legacy_ch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "defect", ["collapsed", "too_large", "empty", "count", "duplicate", "wrong_version", "overflow"]
+    "defect",
+    [
+        "empty",
+        "count",
+        "count_with_skipped",
+        "duplicate",
+        "wrong_version",
+        "overflow",
+        "overflow_with_skipped",
+        "non_string_diff",
+        "skipped_without_path",
+    ],
 )
 async def test_incomplete_pinned_version_never_produces_partial_success(defect):
     data = version()
-    if defect in {"collapsed", "too_large"}:
-        data["diffs"][1][defect] = True
+    if defect in {"count_with_skipped", "overflow_with_skipped", "skipped_without_path"}:
+        data["diffs"][1].update(diff="", too_large=True)
+    if defect == "non_string_diff":
+        data["diffs"][1]["diff"] = None
+    elif defect == "skipped_without_path":
+        data["diffs"][1]["new_path"] = ""
+    elif defect == "count_with_skipped":
+        data["real_size"] = "3"
+    elif defect == "overflow_with_skipped":
+        data["overflow"] = True
     elif defect == "empty":
         data["diffs"][1]["diff"] = ""
     elif defect == "count":
@@ -126,6 +145,31 @@ async def test_incomplete_pinned_version_never_produces_partial_success(defect):
     provider, _ = provider_for(data)
     with pytest.raises(ProviderError):
         await provider.get_pr_diff(pr())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["too_large", "collapsed"])
+async def test_size_withheld_file_is_skipped_not_fatal(flag):
+    data = version()
+    data["diffs"][1].update(diff="", **{flag: True})
+    provider, _ = provider_for(data)
+    text = await provider.get_pr_diff(pr())
+    assert {file.path for file in parse_diff(text).files} == {"CAPABILITIES.md"}
+    assert provider.get_oversized_paths(pr()) == ["TDD.md"]
+    assert provider.get_unreviewable_paths(pr()) == []
+    assert [c["new_path"] for c in (await provider._changes(pr()))["changes"]] == [
+        "CAPABILITIES.md"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_every_file_size_withheld_yields_empty_diff_and_all_paths():
+    data = version()
+    for item in data["diffs"]:
+        item.update(diff="", too_large=True)
+    provider, _ = provider_for(data)
+    assert await provider.get_pr_diff(pr()) == ""
+    assert provider.get_oversized_paths(pr()) == ["CAPABILITIES.md", "TDD.md"]
 
 
 @pytest.mark.asyncio
