@@ -903,6 +903,24 @@ class TestReviewEngine:
         assert "`f07`" in result.summary and "`f08`" not in result.summary
         assert "and 2 more" in result.summary
 
+    def test_oversized_note_keeps_exclusion_reason(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(
+            summary="All files matched exclusion rules.",
+            skipped_reason="All files matched exclusion rules",
+        )
+        ReviewEngine._note_oversized_paths(result, ["big.txt"])
+        assert result.skipped_reason == "All files matched exclusion rules"
+        assert "Not reviewed" in result.summary
+
+    def test_oversized_note_strips_backticks_from_paths(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(summary="ok", reviewed_paths=["x"])
+        ReviewEngine._note_oversized_paths(result, ["a`[x](http://e)`.txt"])
+        assert "`a[x](http://e).txt`" in result.summary
+
     @pytest.mark.asyncio
     async def test_walkthrough_upsert_failure_does_not_block_review(
         self, mock_llm: LLMProvider, mock_provider: AsyncMock

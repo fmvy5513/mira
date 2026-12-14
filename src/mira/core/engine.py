@@ -714,11 +714,15 @@ class ReviewEngine:
     @staticmethod
     def _note_oversized_paths(result: ReviewResult, oversized: list[str]) -> None:
         """Say which files the host withheld for size and so were not reviewed."""
-        shown = ", ".join(f"`{path}`" for path in oversized[:8])
+        # Paths come from the MR author: a backtick could break out of a code
+        # span and render the rest as Markdown, so drop it from the display.
+        shown = ", ".join(f"`{path.replace('`', '')}`" for path in oversized[:8])
         if len(oversized) > 8:
             shown += f" and {len(oversized) - 8} more"
         notice = f"Not reviewed \u2014 diff too large for the code host to return: {shown}"
-        if not result.reviewed_paths and not result.comments and result.walkthrough is None:
+        # Only an empty diff means every file was withheld; other empty
+        # outcomes (exclusion rules, size limits) keep their own reason.
+        if result.skipped_reason == "No files to review" and not result.comments:
             # Nothing was reviewable: say so instead of "No files to review".
             result.skipped_reason = (
                 "No file could be reviewed because every changed file's diff was too large "
