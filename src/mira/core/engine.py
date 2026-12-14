@@ -1485,7 +1485,9 @@ class ReviewEngine:
                 if oversized:
                     # Only a full (not incremental) diff with nothing else
                     # unreviewed can prove every changed file was withheld.
-                    full_diff_all_withheld = not incremental_since and not (
+                    full_diff_all_withheld = (
+                        not incremental_since and not already_reviewed_sha
+                    ) and not (
                         callable(exclusion_hook) and excluded
                     )
                     self._note_oversized_paths(
