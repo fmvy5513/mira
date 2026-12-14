@@ -914,6 +914,21 @@ class TestReviewEngine:
         assert result.skipped_reason == "All files matched exclusion rules"
         assert "Not reviewed" in result.summary
 
+    def test_oversized_note_incremental_does_not_claim_all_withheld(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(summary="No files to review.", skipped_reason="No files to review")
+        ReviewEngine._note_oversized_paths(result, ["big.txt"], all_withheld=False)
+        assert result.skipped_reason == "No files to review"
+        assert "Not reviewed" in result.summary
+
+    def test_oversized_note_drops_line_breaks(self):
+        from mira.models import ReviewResult
+
+        result = ReviewResult(summary="ok", reviewed_paths=["x"])
+        ReviewEngine._note_oversized_paths(result, ["a\n\n[x](http://e).txt"])
+        assert "`a[x](http://e).txt`" in result.summary
+
     def test_oversized_note_strips_backticks_from_paths(self):
         from mira.models import ReviewResult
 
