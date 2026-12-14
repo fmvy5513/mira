@@ -393,8 +393,12 @@ async def handle_gitlab_note(payload: dict[str, Any], auth: PlatformAuth, bot_na
         logger.exception("Error handling GitLab note on %s/%s!%s", owner, repo, iid)
 
 
-def _register_gitlab_project(project: dict[str, Any]) -> None:
-    """Make a project known to the dashboard without reviewing anything."""
+async def _register_gitlab_project(project: dict[str, Any]) -> None:
+    """Make a project known to the dashboard without reviewing anything.
+
+    Async so it runs on the event loop like ``handle_merge_request``'s own
+    registration, never in a worker thread on the shared SQLite connection.
+    """
     from mira.platforms.index_handlers import _get_app_db
 
     owner, repo = _split_project_path(project.get("path_with_namespace", ""))

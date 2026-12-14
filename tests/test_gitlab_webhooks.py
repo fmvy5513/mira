@@ -646,14 +646,14 @@ def test_namespace_gate_matches_namespace_not_project_path():
     assert not namespace_allows_auto_review("", cfg)
 
 
-def test_register_gitlab_project_registers_without_review():
+async def test_register_gitlab_project_registers_without_review():
     from unittest.mock import Mock
 
     from mira.platforms.gitlab import webhook
 
     db = Mock()
     with patch("mira.platforms.index_handlers._get_app_db", return_value=db):
-        webhook._register_gitlab_project({"path_with_namespace": "joechang/lvban-android"})
+        await webhook._register_gitlab_project({"path_with_namespace": "joechang/lvban-android"})
     db.register_repo.assert_called_once_with("joechang", "lvban-android", platform="gitlab")
 
 
