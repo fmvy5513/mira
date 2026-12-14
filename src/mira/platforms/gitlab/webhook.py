@@ -393,6 +393,19 @@ async def handle_gitlab_note(payload: dict[str, Any], auth: PlatformAuth, bot_na
         logger.exception("Error handling GitLab note on %s/%s!%s", owner, repo, iid)
 
 
+def _register_gitlab_project(project: dict[str, Any]) -> None:
+    """Make a project known to the dashboard without reviewing anything."""
+    from mira.platforms.index_handlers import _get_app_db
+
+    owner, repo = _split_project_path(project.get("path_with_namespace", ""))
+    if not owner or not repo:
+        return
+    try:
+        _get_app_db().register_repo(owner, repo, platform="gitlab")
+    except Exception:
+        logger.exception("Could not register GitLab project %s/%s", owner, repo)
+
+
 async def dispatch_gitlab_event(
     event: str,
     payload: dict[str, Any],
@@ -430,6 +443,9 @@ async def dispatch_gitlab_event(
                     project.get("path_with_namespace", ""),
                     attrs.get("iid", 0),
                 )
+                # Still register the project, as handle_merge_request would have,
+                # so it shows up in the dashboard ready to index.
+                background_tasks.add_task(_register_gitlab_project, project)
                 return "ignored"
             # Destination-branch gate (see dispatch_github_event).
             owner, repo = _split_project_path(

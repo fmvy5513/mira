@@ -165,6 +165,16 @@ async def test_confirmed_ineligibility_drops_retry_silently(auth, provider):
 
 
 @pytest.mark.asyncio
+async def test_retry_dropped_when_namespace_leaves_allowlist(auth):
+    provider = _provider()
+    review = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    with patch(f"{RR}.namespace_allows_auto_review", return_value=False):
+        await _run(auth, provider, review)
+    assert review.await_count == 1
+    provider.post_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_target_branch_change_is_reported(auth):
     provider = _provider(_info(base="develop"))
     review = AsyncMock(side_effect=httpx.ConnectTimeout(""))

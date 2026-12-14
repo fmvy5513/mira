@@ -185,12 +185,12 @@ def validate_namespaces(namespaces: object) -> list[str]:
     ``path_with_namespace`` and would quietly disable auto-review.
     """
     if not isinstance(namespaces, list) or any(
-        not isinstance(n, str) or not n or n != n.strip() or n.startswith("/") or n.endswith("/")
+        not isinstance(n, str) or any(not part or part.split() != [part] for part in n.split("/"))
         for n in namespaces
     ):
         raise ValueError(
             "auto_review_namespaces must be a list of non-empty namespace paths "
-            "without leading/trailing slashes or whitespace"
+            "without empty components or whitespace (e.g. 'rhet' or 'rhet/team')"
         )
     return list(namespaces)
 
@@ -199,12 +199,18 @@ def namespace_allows_auto_review(path_with_namespace: str, config: MiraConfig) -
     """True when automatic reviews are allowed for this GitLab project.
 
     Empty ``filter.auto_review_namespaces`` (default) allows every project.
-    Otherwise the project path must equal an entry or live beneath it
+    Otherwise the project's namespace must equal an entry or live beneath it
     (``rhet`` matches ``rhet/plane`` and ``rhet/a/b`` but not ``rhetoric/x``),
     case-insensitively. Mention-triggered reviews never consult this gate.
     """
     namespaces = config.filter.auto_review_namespaces
     if not namespaces:
         return True
-    path = path_with_namespace.casefold()
-    return any(path == n.casefold() or path.startswith(n.casefold() + "/") for n in namespaces)
+    # Match the project's namespace (path minus the project slug), so an
+    # entry naming a group never matches a project that happens to share it.
+    namespace = path_with_namespace.rpartition("/")[0].casefold()
+    if not namespace:
+        return False
+    return any(
+        namespace == n.casefold() or namespace.startswith(n.casefold() + "/") for n in namespaces
+    )

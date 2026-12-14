@@ -632,7 +632,29 @@ async def _dispatch_mr(gitlab_auth, path, namespaces, event="Merge Request Hook"
 async def test_mr_open_auto_review_namespaces(gitlab_auth, path, namespaces, expected):
     status, tasks = await _dispatch_mr(gitlab_auth, path, namespaces)
     assert status == expected
-    assert tasks.add_task.called == (expected == "processing")
+    fn = tasks.add_task.call_args.args[0].__name__
+    assert fn == ("handle_merge_request" if expected == "processing" else "_register_gitlab_project")
+
+
+def test_namespace_gate_matches_namespace_not_project_path():
+    from mira.platforms.base_branch_policy import namespace_allows_auto_review
+
+    cfg = _ns_cfg(["org/team"])
+    # A project named "team" directly under "org" lives in namespace "org".
+    assert not namespace_allows_auto_review("org/team", cfg)
+    assert namespace_allows_auto_review("org/team/app", cfg)
+    assert not namespace_allows_auto_review("", cfg)
+
+
+def test_register_gitlab_project_registers_without_review():
+    from unittest.mock import Mock
+
+    from mira.platforms.gitlab import webhook
+
+    db = Mock()
+    with patch("mira.platforms.index_handlers._get_app_db", return_value=db):
+        webhook._register_gitlab_project({"path_with_namespace": "joechang/lvban-android"})
+    db.register_repo.assert_called_once_with("joechang", "lvban-android", platform="gitlab")
 
 
 async def test_mr_merge_ignores_namespaces(gitlab_auth):
@@ -707,7 +729,8 @@ async def test_push_non_default_outside_namespaces_ignored(gitlab_auth):
 
 
 @pytest.mark.parametrize(
-    "bad", ["rhet", [""], [" rhet"], ["rhet "], ["/rhet"], ["rhet/"], [1], [None]]
+    "bad",
+    ["rhet", [""], [" rhet"], ["rhet "], ["/rhet"], ["rhet/"], ["org//team"], ["org/ team"], [1], [None]],
 )
 def test_auto_review_namespaces_validation_rejects_bad(bad):
     with pytest.raises(ValueError):
