@@ -175,3 +175,36 @@ def base_branch_is_filtered_for_repo(
         config,
         _repo_policy_json(owner, repo, platform),
     )
+
+
+def validate_namespaces(namespaces: object) -> list[str]:
+    """Reject malformed namespace entries instead of silently matching nothing.
+
+    Entries are GitLab group paths such as ``rhet`` or ``rhet/team``. A
+    leading/trailing slash or stray whitespace can never match a real
+    ``path_with_namespace`` and would quietly disable auto-review.
+    """
+    if not isinstance(namespaces, list) or any(
+        not isinstance(n, str) or not n or n != n.strip() or n.startswith("/") or n.endswith("/")
+        for n in namespaces
+    ):
+        raise ValueError(
+            "auto_review_namespaces must be a list of non-empty namespace paths "
+            "without leading/trailing slashes or whitespace"
+        )
+    return list(namespaces)
+
+
+def namespace_allows_auto_review(path_with_namespace: str, config: MiraConfig) -> bool:
+    """True when automatic reviews are allowed for this GitLab project.
+
+    Empty ``filter.auto_review_namespaces`` (default) allows every project.
+    Otherwise the project path must equal an entry or live beneath it
+    (``rhet`` matches ``rhet/plane`` and ``rhet/a/b`` but not ``rhetoric/x``),
+    case-insensitively. Mention-triggered reviews never consult this gate.
+    """
+    namespaces = config.filter.auto_review_namespaces
+    if not namespaces:
+        return True
+    path = path_with_namespace.casefold()
+    return any(path == n.casefold() or path.startswith(n.casefold() + "/") for n in namespaces)
